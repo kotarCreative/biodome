@@ -17,7 +17,7 @@ plan.deployment = {
     requiredProcesses: ["web"],
     capabilities: [{ capability: "exec.inplace", level: "required", reason: "runs checks" }],
     resources: { cpu: 1024, memoryMiB: 2048, diskMiB: 4096 },
-    network: { mode: "egress", allow: ["registry.npmjs.org"] },
+    network: { egress: ["registry.npmjs.org"], ingress: [] },
     workspace: { strategy: "clone", repository: "app", ref: "main", path: "/workspace" },
     validationCommands: [["npm", "test"]],
   },

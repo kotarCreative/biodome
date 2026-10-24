@@ -9,7 +9,6 @@ import type {
 } from "./execution-plan.js";
 
 export type WorkspaceStrategy = "bind" | "clone" | "upload" | "snapshot";
-export type NetworkMode = "isolated" | "egress" | "unrestricted";
 
 export interface ResourceBounds {
   cpu?: number;
@@ -26,8 +25,16 @@ export interface ProviderProfile {
   workspaceFields?: readonly (keyof Omit<WorkspaceRequirement, "strategy">)[];
   serviceKinds?: readonly string[];
   processServiceKinds?: readonly string[];
-  networkModes?: readonly NetworkMode[];
+  /** Provider can guarantee that the guest has no egress. */
+  networkOff?: boolean;
+  /** Provider enforces destination allowlists (anything other than ["*"]). */
   networkAllowlist?: boolean;
+  /** Provider can forward host ports into the guest. */
+  ingressPorts?: boolean;
+  /** Provider can bind forwards beyond loopback. */
+  ingressBind?: boolean;
+  /** Provider can pin an explicit host port. */
+  ingressHostPort?: boolean;
   secretExposures?: readonly SecretExposure[];
   artifactTransports?: readonly ArtifactTransport[];
 }
@@ -157,26 +164,62 @@ function serviceIssues(
   });
 }
 
+function isLoopbackBind(bind: string | undefined): boolean {
+  if (!bind) return true;
+  return bind === "127.0.0.1" || bind === "localhost" || bind === "::1";
+}
+
 function networkIssues(
   network: ExecutionPlan["task"]["network"],
   provider: ProviderProfile,
 ): CompatibilityIssue[] {
   if (!network) return [];
   const issues: CompatibilityIssue[] = [];
-  if (provider.networkModes && !provider.networkModes.includes(network.mode)) {
+  if (network.egress.length === 0 && provider.networkOff === false) {
     issues.push({
       kind: "network",
       level: "required",
-      subject: `network mode "${network.mode}"`,
-      reason: `provider supports ${provider.networkModes.join(", ")}`,
+      subject: "egress disabled",
+      reason: "provider cannot guarantee a sandbox with no outbound network",
     });
   }
-  if (network.allow.length > 0 && provider.networkAllowlist === false) {
+  const allowAll = network.egress.length === 1 && network.egress[0] === "*";
+  if (network.egress.length > 0 && !allowAll && provider.networkAllowlist === false) {
     issues.push({
       kind: "network",
       level: "required",
       subject: "network allowlist",
       reason: "provider does not enforce destination allowlists",
+    });
+  }
+  if (network.ingress.length > 0 && provider.ingressPorts === false) {
+    issues.push({
+      kind: "network",
+      level: "required",
+      subject: "ingress ports",
+      reason: "provider does not forward host ports into the sandbox",
+    });
+  }
+  if (
+    network.ingress.some((rule) => !isLoopbackBind(rule.bind)) &&
+    provider.ingressBind === false
+  ) {
+    issues.push({
+      kind: "network",
+      level: "required",
+      subject: "ingress bind address",
+      reason: "provider only supports loopback ingress",
+    });
+  }
+  if (
+    network.ingress.some((rule) => rule.hostPort !== undefined) &&
+    provider.ingressHostPort === false
+  ) {
+    issues.push({
+      kind: "network",
+      level: "required",
+      subject: "ingress host port",
+      reason: "provider cannot pin host ports",
     });
   }
   return issues;
@@ -262,10 +305,6 @@ function isWorkspaceStrategy(value: string): value is WorkspaceStrategy {
   return ["bind", "clone", "upload", "snapshot"].includes(value);
 }
 
-function isNetworkMode(value: string): value is NetworkMode {
-  return ["isolated", "egress", "unrestricted"].includes(value);
-}
-
 /**
  * Target-level preflight: check the target's declared plan requirements
  * against the provider profile before any rendering, building, or provider
@@ -302,20 +341,6 @@ export function preflightTargetCompatibility(
       level: "required",
       subject: `workspace strategy "${strategy}"`,
       reason: `provider supports ${provider.workspaceStrategies.join(", ")}`,
-    });
-  }
-
-  const mode = optionString(options, "networkMode");
-  if (
-    mode &&
-    provider.networkModes &&
-    (!isNetworkMode(mode) || !provider.networkModes.includes(mode))
-  ) {
-    issues.push({
-      kind: "network",
-      level: "required",
-      subject: `network mode "${mode}"`,
-      reason: `provider supports ${provider.networkModes.join(", ")}`,
     });
   }
 

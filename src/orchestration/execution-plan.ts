@@ -22,9 +22,22 @@ export interface ResourceRequirements {
   diskMiB?: number;
 }
 
+export interface IngressRule {
+  /** Guest port the service listens on. */
+  port: number;
+  /** Optional stable host port; otherwise the runtime allocates one. */
+  hostPort?: number;
+  /** Host interface to bind; defaults to loopback. */
+  bind?: string;
+  /** Block start until the guest port accepts connections. */
+  wait?: boolean;
+}
+
 export interface NetworkRequirement {
-  mode: "isolated" | "egress" | "unrestricted";
-  allow: string[];
+  /** Outbound allowlist. Empty means no egress; ["*"] means all public. */
+  egress: string[];
+  /** Host-to-guest TCP forwards. Empty means no ingress. */
+  ingress: IngressRule[];
 }
 
 export type SecretExposure = "request-proxy" | "environment" | "file" | "agent-forwarding";
@@ -102,9 +115,21 @@ const ResourceRequirementsSchema = Schema.Struct({
   memoryMiB: Schema.optional(Schema.Number.check(Schema.isGreaterThan(0))),
   diskMiB: Schema.optional(Schema.Number.check(Schema.isGreaterThan(0))),
 });
+const IngressRuleSchema = Schema.Struct({
+  port: Schema.Number.check(
+    Schema.isInt(),
+    Schema.isGreaterThan(0),
+    Schema.isLessThanOrEqualTo(65535),
+  ),
+  hostPort: Schema.optional(
+    Schema.Number.check(Schema.isInt(), Schema.isGreaterThan(0), Schema.isLessThanOrEqualTo(65535)),
+  ),
+  bind: Schema.optional(Schema.String.check(Schema.isMinLength(1))),
+  wait: Schema.optional(Schema.Boolean),
+});
 const NetworkRequirementSchema = Schema.Struct({
-  mode: Schema.Literals(["isolated", "egress", "unrestricted"]),
-  allow: Schema.Array(Schema.String),
+  egress: Schema.Array(Schema.String),
+  ingress: Schema.Array(IngressRuleSchema),
 });
 const SecretRequirementSchema = Schema.Struct({
   name: Schema.String.check(Schema.isMinLength(1)),

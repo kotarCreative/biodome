@@ -551,7 +551,7 @@ describe.skipIf(!RUN)("aws-ecs opt-in integration", () => {
             artifacts: [artifactPath],
             timeout: "10m",
             cleanup: "never",
-            network: { mode: "egress" },
+            network: { egress: ["*"], ingress: [] },
             workspace: { strategy: "upload" },
           },
         };

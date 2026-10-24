@@ -1,0 +1,401 @@
+import { mkdirSync, rmSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
+import { Effect } from "effect";
+import { generateCompose } from "../docker/generators/compose.js";
+import { RuntimeError } from "../core/errors.js";
+import { capabilitiesOf } from "../core/capabilities.js";
+import type { EventStore } from "../core/events.js";
+import type { Plan, RuntimeTarget } from "../core/plan.js";
+import { runtimeLayout } from "./layout.js";
+import { renderCommonArtifacts, writeArtifacts } from "./artifacts.js";
+import {
+  captureTimedExec,
+  collectArtifactsByCopying,
+  ensureCliAvailable,
+  workloadUser,
+} from "./driver-kit.js";
+import {
+  captureCommandOutput,
+  hostIdentityMappingEnv,
+  imageRefFromLocalDigest,
+  platformErrorMessage,
+  runProcess,
+  stagingImageRef,
+} from "./proc.js";
+import type {
+  Artifact,
+  ArtifactDriver,
+  AvailableDriver,
+  BuildResult,
+  BuildableDriver,
+  CommandResult,
+  DeploymentState,
+  ExecutableDriver,
+  RenderableDriver,
+  RuntimeDriver,
+  RuntimeOperationInput,
+  StartInput,
+  StartableDriver,
+  StatusDriver,
+  StatusResult,
+  StoppableDriver,
+} from "./driver.js";
+
+/**
+ * Options for the local Firecracker runtime. The root filesystem is baked from
+ * the target's dev image once per build; each start is a fork of that warm
+ * snapshot, so the sandbox keeps an isolated copy-on-write state.
+ */
+export interface MicrovmNetwork {
+  /** Outbound allowlist. Empty means no egress; ["*"] means all public. */
+  egress?: string[];
+  /** Host-to-guest TCP forwards. */
+  ingress?: Array<{ port: number; hostPort?: number; bind?: string; wait?: boolean }>;
+}
+
+export interface MicrovmOptions {
+  /** Guest RAM. Snapshot size follows this, so keep it close to what the workload needs. */
+  memoryMiB?: number;
+  /** Guest vCPUs per sandbox. */
+  cpus?: number;
+  /** Extra directory pushed into /workspace in addition to the project root. */
+  workspacePath?: string;
+  /** Baseline network policy for every sandbox in this target. */
+  network?: MicrovmNetwork;
+}
+
+function microvmBin(): string {
+  return process.env.BIODOME_MICROVM_BIN ?? "microvm";
+}
+
+function options(target: RuntimeTarget): MicrovmOptions {
+  return (target.options ?? {}) as MicrovmOptions;
+}
+
+function imageName(deploymentId: string, digest: string, agentHash: string): string {
+  const short = digest.replace(/^sha256:/, "").slice(0, 12);
+  return `${deploymentId}-${short}-${agentHash}`.replace(/[^A-Za-z0-9-]/g, "-");
+}
+
+function composePath(outputDir: string): string {
+  return join(outputDir, "docker-compose.yaml");
+}
+
+/** Fork a sandbox from a baked image snapshot. */
+export function buildMicrovmCreateArgs(name: string, image: string, policyPath?: string): string[] {
+  const args = ["create", name, "--image", image];
+  if (policyPath) args.push("--network", policyPath);
+  return args;
+}
+
+/**
+ * Target policy is the baseline; a task may add egress destinations and
+ * ingress forwards but cannot remove them.
+ */
+export function mergeMicrovmNetwork(
+  target: MicrovmNetwork | undefined,
+  task: MicrovmNetwork | undefined,
+): Required<MicrovmNetwork> {
+  const egress = [...new Set([...(target?.egress ?? []), ...(task?.egress ?? [])])];
+  const byPort = new Map<number, NonNullable<MicrovmNetwork["ingress"]>[number]>();
+  for (const rule of [...(target?.ingress ?? []), ...(task?.ingress ?? [])]) {
+    byPort.set(rule.port, rule);
+  }
+  return { egress, ingress: [...byPort.values()] };
+}
+
+/** Push the project workspace into the sandbox as the workload user. */
+export function buildMicrovmPushArgs(name: string, workspace: string, user: string): string[] {
+  return ["push", name, workspace, "--dest", "/workspace", "--chown", user];
+}
+
+export function buildMicrovmExecArgs(
+  name: string,
+  command: string[],
+  user: string,
+  timeoutMs?: number,
+): string[] {
+  const args = ["exec", name, "--user", user, "--cwd", "/workspace", "--env", `HOME=/home/${user}`];
+  if (timeoutMs !== undefined) args.push("--timeout-ms", String(timeoutMs));
+  return [...args, "--", ...command];
+}
+
+export const microvmDriver: RuntimeDriver &
+  AvailableDriver &
+  RenderableDriver &
+  BuildableDriver &
+  StartableDriver &
+  StoppableDriver &
+  ExecutableDriver &
+  ArtifactDriver &
+  StatusDriver = {
+  id: "microvm",
+
+  capabilities: capabilitiesOf(
+    "lifecycle.build",
+    "lifecycle.start",
+    "lifecycle.stop",
+    "exec.inplace",
+    "status.read",
+    "artifact.collect",
+  ),
+
+  render(input: {
+    rootDir: string;
+    outputDir: string;
+    plan: Plan;
+    target: RuntimeTarget;
+  }): Effect.Effect<string[], RuntimeError, never> {
+    return Effect.try({
+      try: () => {
+        const layout = runtimeLayout(input.rootDir, input.target.name);
+        const buildContext = relative(input.outputDir, input.rootDir) || ".";
+        const dockerfile = relative(input.rootDir, layout.host.dockerfile);
+        return Array.from(
+          Effect.runSync(
+            writeArtifacts(input.rootDir, [
+              ...renderCommonArtifacts(input.plan, layout),
+              {
+                relativePath: relative(input.rootDir, layout.host.composeFile),
+                content: generateCompose(input.plan, {
+                  buildContext,
+                  dockerfile,
+                  workspace: buildContext,
+                }),
+              },
+            ]),
+          ),
+        );
+      },
+      catch: (error) =>
+        new RuntimeError({
+          message: `Failed to render microVM target: ${platformErrorMessage(error)}`,
+        }),
+    });
+  },
+
+  ensureAvailable(): Effect.Effect<void, RuntimeError, EventStore> {
+    return ensureCliAvailable(
+      microvmBin(),
+      "microVM runtime is not available. Build bin/microvm and put it on PATH (or set BIODOME_MICROVM_BIN).",
+    );
+  },
+
+  build(input: RuntimeOperationInput): Effect.Effect<BuildResult, RuntimeError, EventStore> {
+    return Effect.gen(function* () {
+      const targetOptions = options(input.target);
+      const stagingImage = stagingImageRef(input);
+      yield* runProcess({
+        command: "docker",
+        args: ["compose", "-f", composePath(input.outputDir), "-p", input.deploymentId, "build"],
+        cwd: input.outputDir,
+        env: { BIODOME_DEV_IMAGE: stagingImage, ...hostIdentityMappingEnv() },
+      });
+      const digest = yield* captureCommandOutput({
+        command: "docker",
+        args: ["image", "inspect", "--format", "{{.Id}}", stagingImage],
+      }).pipe(
+        Effect.mapError(
+          (error) =>
+            new RuntimeError({
+              message: `Failed to inspect Docker image ${stagingImage}: ${error.message}`,
+            }),
+        ),
+      );
+      const imageRef = imageRefFromLocalDigest(digest);
+      // The guest agent is baked into the rootfs; include its hash so an agent
+      // change invalidates the cached image instead of silently reusing it.
+      const agentHash = (yield* captureCommandOutput({
+        command: microvmBin(),
+        args: ["agent-hash"],
+      }))
+        .trim()
+        .slice(0, 8);
+      const image = imageName(input.deploymentId, digest, agentHash);
+      yield* runProcess({
+        command: microvmBin(),
+        args: [
+          "image",
+          "import",
+          "--docker",
+          imageRef,
+          "--name",
+          image,
+          "--mem",
+          String(targetOptions.memoryMiB ?? 2048),
+          "--vcpu",
+          String(targetOptions.cpus ?? 2),
+        ],
+        cwd: input.rootDir,
+      });
+      return { imageRef, digest, provider: { image } };
+    });
+  },
+
+  start(input: StartInput): Effect.Effect<DeploymentState, RuntimeError, EventStore> {
+    return Effect.gen(function* () {
+      const image = input.buildManifest.provider.image;
+      if (!image) {
+        return yield* new RuntimeError({
+          message: "microVM build manifest is missing its baked image identity",
+        });
+      }
+      const user = workloadUser(input.plan);
+      const network = mergeMicrovmNetwork(
+        options(input.target).network,
+        input.executionPlan?.task.network,
+      );
+      const policyPath = join(input.outputDir, "microvm-network.json");
+      // The runtime's own `wait` blocks create, which would deadlock: services
+      // start only after the workspace is uploaded. The driver waits instead.
+      const policy = {
+        egress: network.egress,
+        ingress: network.ingress.map(({ wait: _wait, ...rule }) => rule),
+      };
+      writeFileSync(policyPath, JSON.stringify(policy, null, 2));
+      yield* runProcess({ command: microvmBin(), args: ["rm", input.deploymentId] }).pipe(
+        Effect.catch(() => Effect.void),
+      );
+      yield* runProcess({
+        command: microvmBin(),
+        args: buildMicrovmCreateArgs(input.deploymentId, image, policyPath),
+        cwd: input.rootDir,
+      });
+      yield* runProcess({
+        command: microvmBin(),
+        args: buildMicrovmPushArgs(
+          input.deploymentId,
+          options(input.target).workspacePath ?? input.rootDir,
+          user,
+        ),
+        cwd: input.rootDir,
+      });
+      // Start the image's supervised processes only after the workspace exists.
+      yield* runProcess({
+        command: microvmBin(),
+        args: [
+          "exec",
+          input.deploymentId,
+          "--cwd",
+          "/",
+          "--",
+          "sh",
+          "-c",
+          "if [ -x /etc/sbx/entrypoint.sh ]; then nohup /etc/sbx/entrypoint.sh >/var/log/entrypoint.log 2>&1 & fi",
+        ],
+        cwd: input.rootDir,
+      });
+      const mappings = yield* captureCommandOutput({
+        command: microvmBin(),
+        args: ["ports", input.deploymentId, "--json"],
+        cwd: input.rootDir,
+      });
+      const ports = JSON.parse(mappings) as Array<{
+        guest_port: number;
+        host_port: number;
+        bind: string;
+      }>;
+      if (network.ingress.some((rule) => rule.wait)) {
+        const waiting = network.ingress.filter((candidate) => candidate.wait === true);
+        for (const rule of waiting) {
+          const mapping = ports.find((candidate) => candidate.guest_port === rule.port);
+          if (!mapping) continue;
+          const deadline = Date.now() + 30_000;
+          while (Date.now() < deadline) {
+            const probe = yield* captureCommandOutput({
+              command: "sh",
+              args: [
+                "-c",
+                `curl -fsS --max-time 1 http://127.0.0.1:${mapping.host_port}/ >/dev/null 2>&1`,
+              ],
+            }).pipe(Effect.result);
+            if (probe._tag === "Success") break;
+            yield* Effect.sleep("100 millis");
+          }
+        }
+      }
+      const resourceIds: Record<string, string> = { sandbox: input.deploymentId, image };
+      for (const mapping of ports) {
+        resourceIds[`ingress.${mapping.guest_port}`] = `${mapping.bind}:${mapping.host_port}`;
+      }
+      return {
+        driver: "microvm",
+        deploymentId: input.deploymentId,
+        resourceIds,
+        createdAt: new Date().toISOString(),
+      };
+    });
+  },
+
+  stop(input: RuntimeOperationInput): Effect.Effect<void, RuntimeError, EventStore> {
+    return runProcess({
+      command: microvmBin(),
+      args: ["rm", input.deploymentId],
+      cwd: input.rootDir,
+    }).pipe(Effect.catch(() => Effect.void));
+  },
+
+  exec(
+    input: RuntimeOperationInput & { command: string[]; timeoutMs?: number },
+  ): Effect.Effect<CommandResult, RuntimeError, EventStore> {
+    return captureTimedExec({
+      command: microvmBin(),
+      args: buildMicrovmExecArgs(
+        input.deploymentId,
+        input.command,
+        workloadUser(input.plan),
+        input.timeoutMs,
+      ),
+      cwd: input.rootDir,
+      timeoutMs: input.timeoutMs,
+    });
+  },
+
+  collectArtifacts(
+    input: RuntimeOperationInput & { paths: string[]; artifactDir?: string },
+  ): Effect.Effect<Artifact[], RuntimeError, EventStore> {
+    const id = input.deploymentId;
+    return collectArtifactsByCopying({
+      outputDir: input.outputDir,
+      artifactDir: input.artifactDir,
+      paths: input.paths,
+      copy: (path, localPath) =>
+        Effect.gen(function* () {
+          const tmp = join(input.outputDir, ".microvm-pull");
+          rmSync(tmp, { recursive: true, force: true });
+          mkdirSync(tmp, { recursive: true });
+          yield* captureCommandOutput({
+            command: microvmBin(),
+            args: ["pull", id, path, tmp],
+            cwd: input.rootDir,
+          });
+          mkdirSync(dirname(localPath), { recursive: true });
+          renameSync(join(tmp, path), localPath);
+          rmSync(tmp, { recursive: true, force: true });
+          return localPath;
+        }),
+      describeMissing: (path) => `Artifact "${path}" was not found in the microVM workspace`,
+    });
+  },
+
+  status(input: RuntimeOperationInput): Effect.Effect<StatusResult, RuntimeError, EventStore> {
+    return Effect.gen(function* () {
+      const output = yield* captureCommandOutput({
+        command: microvmBin(),
+        args: ["ls", "--json"],
+        cwd: input.rootDir,
+      }).pipe(
+        Effect.mapError(
+          (error) =>
+            new RuntimeError({ message: `Failed to query microVM status: ${error.message}` }),
+        ),
+      );
+      const rows = JSON.parse(output) as Array<{ name: string; status: string }>;
+      const row = rows.find((candidate) => candidate.name === input.deploymentId);
+      if (!row) return { state: "unknown" as const, message: "Sandbox not found" };
+      if (row.status === "running")
+        return { state: "running" as const, message: "Sandbox running" };
+      return { state: "stopped" as const, message: "Sandbox stopped" };
+    });
+  },
+};

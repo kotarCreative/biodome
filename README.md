@@ -5,8 +5,9 @@ services, applications, and hooks; Biodome generates the image and startup
 configuration. External agents can invoke commands with explicit intent, JSON
 input, and expected output files—without installing an agent in the container.
 
-Targets select Docker Compose, Docker Sandboxes, or AWS ECS. AWS ECS remains
-experimental until its credentialed live acceptance workflow passes.
+Targets select Docker Compose, Docker Sandboxes, local Firecracker microVMs, or
+AWS ECS. AWS ECS remains experimental until its credentialed live acceptance
+workflow passes.
 
 See the [docs](docs/index.md) for full documentation.
 

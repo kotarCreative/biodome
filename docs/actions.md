@@ -26,6 +26,38 @@ export default function e2e(ctx) {
 }
 ```
 
+## Network policy
+
+Actions declare outbound and inbound networking independently. Omitting a list
+means that direction is off.
+
+```javascript
+ctx.addAction({
+  command: ["npm", "test"],
+  intent: "Run the suite against the candidate branch",
+  network: {
+    egress: ["registry.npmjs.org:443", "*.githubusercontent.com:443"],
+    ingress: [{ port: 3000, wait: true }],
+  },
+});
+```
+
+- `egress` entries are `host`, `host:port`, `*.domain[:port]`, or CIDR. `["*"]`
+  allows every public destination. Cloud metadata and private ranges stay
+  blocked unless an explicit IP or CIDR allows them.
+- `ingress` forwards a host TCP port into the guest. It binds loopback by
+  default; `hostPort` pins the host port and `wait` blocks startup until the
+  guest port accepts. Use `bind: "0.0.0.0"` deliberately.
+- Target options can declare a baseline `network`; task entries are added, never
+  removed.
+- `biodome plan <target> <action> --json` shows the resolved policy before
+  anything starts. Unsupported combinations fail preflight for the provider.
+
+The local microVM runtime proxies egress over vsock and enforces the allowlist
+on the host, so the guest never gets a raw route. Docker Compose and ECS cannot
+disable networking or enforce destination lists; they reject policies they
+cannot honor.
+
 The command receives these environment variables:
 
 | Variable                 | Value                                                  |

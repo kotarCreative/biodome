@@ -5,15 +5,18 @@
 // exposures, and artifact transports before any provider call.
 
 import type { ArtifactTransport, SecretExposure, WorkspaceRequirement } from "./execution-plan.js";
-import type { NetworkMode, ResourceBounds, WorkspaceStrategy } from "./compatibility.js";
+import type { ResourceBounds, WorkspaceStrategy } from "./compatibility.js";
 
 export interface DriverSupportDeclaration {
   readonly workspaceStrategies?: readonly WorkspaceStrategy[];
   readonly workspaceFields?: readonly (keyof Omit<WorkspaceRequirement, "strategy">)[];
   /** In-container service kinds this provider can host in the dev image. */
   readonly processServiceKinds?: readonly string[];
-  readonly networkModes?: readonly NetworkMode[];
+  readonly networkOff?: boolean;
   readonly networkAllowlist?: boolean;
+  readonly ingressPorts?: boolean;
+  readonly ingressBind?: boolean;
+  readonly ingressHostPort?: boolean;
   readonly secretExposures?: readonly SecretExposure[];
   readonly artifactTransports?: readonly ArtifactTransport[];
   readonly maxResources?: ResourceBounds;
@@ -25,8 +28,11 @@ export const DRIVER_SUPPORT: Readonly<Record<string, DriverSupportDeclaration>> 
     workspaceStrategies: ["bind"],
     // Only types with an in-container process implementation are supported.
     processServiceKinds: ["postgres", "redis"],
-    networkModes: ["egress", "unrestricted"],
+    networkOff: false,
     networkAllowlist: false,
+    ingressPorts: true,
+    ingressBind: true,
+    ingressHostPort: true,
     secretExposures: ["environment", "file"],
     artifactTransports: ["local"],
     // Task resource requirements are not rendered into the Compose file.
@@ -35,11 +41,29 @@ export const DRIVER_SUPPORT: Readonly<Record<string, DriverSupportDeclaration>> 
   "docker-sandbox": {
     workspaceStrategies: ["clone", "bind"],
     processServiceKinds: ["postgres", "redis"],
-    networkModes: ["egress", "unrestricted"],
+    networkOff: false,
     networkAllowlist: false,
+    ingressPorts: false,
+    ingressBind: false,
+    ingressHostPort: false,
     secretExposures: ["environment", "file", "agent-forwarding"],
     artifactTransports: ["local"],
     // sbx target options are not portable task resource requirements.
+    supportsTaskResources: false,
+  },
+  microvm: {
+    // The project root is pushed into /workspace; there is no host bind mount.
+    workspaceStrategies: ["upload"],
+    workspaceFields: [],
+    processServiceKinds: ["postgres", "redis"],
+    networkOff: true,
+    networkAllowlist: true,
+    ingressPorts: true,
+    ingressBind: true,
+    ingressHostPort: true,
+    secretExposures: ["environment"],
+    artifactTransports: ["local"],
+    // Sandbox resources are baked into the image snapshot, not per task.
     supportsTaskResources: false,
   },
   "aws-ecs": {
@@ -49,9 +73,12 @@ export const DRIVER_SUPPORT: Readonly<Record<string, DriverSupportDeclaration>> 
     workspaceStrategies: ["upload"],
     workspaceFields: [],
     // Fargate awsvpc tasks always have egress; no host networking exists.
-    networkModes: ["egress"],
+    networkOff: false,
     // Security groups cannot express per-destination allowlists.
     networkAllowlist: false,
+    ingressPorts: false,
+    ingressBind: false,
+    ingressHostPort: false,
     // The single-container ECS driver supports native environment injection.
     // Request proxies and per-agent forwarding are not cloud-wired yet.
     secretExposures: ["environment"],

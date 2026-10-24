@@ -15,7 +15,7 @@ const document = {
     requiredServices: ["postgres"],
     requiredProcesses: ["api"],
     capabilities: [{ capability: "artifact.collect", level: "required" }],
-    network: { mode: "egress", allow: ["api.openai.com:443"] },
+    network: { egress: ["api.openai.com:443"], ingress: [] },
     secrets: [
       {
         name: "openai",

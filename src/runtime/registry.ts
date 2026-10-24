@@ -106,3 +106,4 @@ registerDriver("aws-ecs", () => import("./aws-ecs.js").then(({ awsEcsDriver }) =
 registerDriver("docker-sandbox", () =>
   import("./docker-sandbox.js").then(({ dockerSandboxDriver }) => dockerSandboxDriver),
 );
+registerDriver("microvm", () => import("./microvm.js").then(({ microvmDriver }) => microvmDriver));

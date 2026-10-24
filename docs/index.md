@@ -26,6 +26,7 @@ npx @kotarcreative/biodome up local
 - **Applications:** Implicit modules in `.biodome/apps/` that expand a local app or npm-distributed recipe into ordinary primitives.
 - **Features:** JavaScript modules in `.biodome/features/` that export a default function receiving the biodome context and extend the base plan after applications.
 - **Services:** Backing dependencies declared in `.biodome/services.mjs`. Built-in Postgres and Redis run ephemerally as supervised processes inside the dev container.
+- **Targets:** Named runtime selections in `.biodome/targets/`. Local targets can use Docker Compose, Docker Sandboxes, or Firecracker microVMs (`microvm`) for hardware-isolated, copy-on-write sandboxes. See [Local microVM runtime](design/10-microvm-runtime.md).
 - **Actions:** On-demand command hooks in `.biodome/actions/`, with input, intent, outputs, timeout, and cleanup policy. See [Environment actions](actions.md).
 - **Profiles:** Named feature selections and environment overrides in `.biodome/profiles/`, selected with `--profile`. See [Environment profiles](profiles.md).
 

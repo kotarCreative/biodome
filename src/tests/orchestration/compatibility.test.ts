@@ -22,7 +22,7 @@ function plan(requirements: ExecutionPlan["task"]["capabilities"]): ExecutionPla
       requiredServices: [],
       requiredProcesses: [],
       capabilities: requirements,
-      network: { mode: "egress", allow: ["api.example.test:443"] },
+      network: { egress: ["api.example.test:443"], ingress: [] },
       secrets: [],
       workspace: { strategy: "clone", repository: "https://example.test/demo.git" },
       artifacts: [],
@@ -102,7 +102,7 @@ describe("validateCompatibility", () => {
     const executionPlan = plan([]);
     executionPlan.task.workspace = { strategy: "upload" };
     executionPlan.task.resources = { cpu: 1 };
-    executionPlan.task.network.allow = ["api.example.test:443"];
+    executionPlan.task.network.egress = ["api.example.test:443"];
     executionPlan.services.push({
       name: "legacy-db",
       kind: "mysql",
@@ -123,7 +123,7 @@ describe("validateCompatibility", () => {
 
   it("accepts the generated PostgreSQL process service locally", () => {
     const executionPlan = plan([]);
-    executionPlan.task.network.allow = [];
+    executionPlan.task.network.egress = ["*"];
     executionPlan.services.push({
       name: "postgres",
       kind: "postgres",
@@ -137,7 +137,7 @@ describe("validateCompatibility", () => {
   it("rejects secret exposures a provider cannot honor", () => {
     const executionPlan = plan([]);
     executionPlan.task.workspace = { strategy: "bind" };
-    executionPlan.task.network.allow = [];
+    executionPlan.task.network.egress = ["*"];
     executionPlan.task.secrets = [
       {
         name: "REPO_TOKEN",
@@ -171,7 +171,7 @@ describe("validateCompatibility", () => {
   it("reports unsupported artifact transports as warnings when optional", () => {
     const executionPlan = plan([]);
     executionPlan.task.workspace = { strategy: "bind" };
-    executionPlan.task.network.allow = [];
+    executionPlan.task.network.egress = ["*"];
     executionPlan.task.artifacts = [
       { path: "review.md", required: false, transport: "s3" },
       { path: "notes.txt", required: false, transport: "local" },
@@ -193,7 +193,7 @@ describe("validateCompatibility", () => {
   it("blocks required artifacts whose transport the provider lacks", () => {
     const executionPlan = plan([]);
     executionPlan.task.workspace = { strategy: "upload" };
-    executionPlan.task.network.allow = [];
+    executionPlan.task.network.egress = ["*"];
     executionPlan.task.artifacts = [{ path: "review.md", required: true, transport: "local" }];
 
     const report = validateCompatibility(executionPlan, providerProfile(createAwsEcsDriver()));
@@ -212,7 +212,7 @@ describe("validateCompatibility", () => {
   it("rejects network allowlists and bind workspaces on AWS ECS before any call", () => {
     const executionPlan = plan([]);
     executionPlan.task.workspace = { strategy: "bind" };
-    executionPlan.task.network.allow = ["api.example.test:443"];
+    executionPlan.task.network.egress = ["api.example.test:443"];
 
     const report = validateCompatibility(executionPlan, providerProfile(createAwsEcsDriver()));
 
@@ -232,7 +232,7 @@ describe("validateCompatibility", () => {
   it("accepts an upload workspace with plain egress networking on AWS ECS", () => {
     const executionPlan = plan([]);
     executionPlan.task.workspace = { strategy: "upload" };
-    executionPlan.task.network.allow = [];
+    executionPlan.task.network.egress = ["*"];
 
     expect(
       validateCompatibility(executionPlan, providerProfile(createAwsEcsDriver())).compatible,
@@ -247,7 +247,7 @@ describe("validateCompatibility", () => {
       repository: "https://example.test/other.git",
       ref: "main",
     };
-    executionPlan.task.network.allow = [];
+    executionPlan.task.network.egress = ["*"];
 
     const report = validateCompatibility(executionPlan, providerProfile(createAwsEcsDriver()));
     expect(report.compatible).toBe(false);
@@ -261,7 +261,7 @@ describe("validateCompatibility", () => {
   it("rejects proxy and agent-forwarded secrets that ECS does not scope", () => {
     const executionPlan = plan([]);
     executionPlan.task.workspace = { strategy: "upload" };
-    executionPlan.task.network.allow = [];
+    executionPlan.task.network.egress = ["*"];
     executionPlan.task.secrets = [
       {
         name: "PROVIDER_TOKEN",
@@ -290,7 +290,7 @@ describe("validateCompatibility", () => {
   it("rejects portable task resources that the ECS target sizing does not enforce", () => {
     const executionPlan = plan([]);
     executionPlan.task.workspace = { strategy: "upload" };
-    executionPlan.task.network.allow = [];
+    executionPlan.task.network.egress = ["*"];
     executionPlan.task.resources = { cpu: 2, memoryMiB: 4096, diskMiB: 20480 };
 
     const report = validateCompatibility(executionPlan, providerProfile(createAwsEcsDriver()));

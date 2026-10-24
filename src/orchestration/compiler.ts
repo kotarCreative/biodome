@@ -75,8 +75,8 @@ export function compileExecutionPlan(plan: Plan): ExecutionPlan {
       capabilities,
       resources: task.resources,
       network: {
-        mode: task.network?.mode ?? "egress",
-        allow: task.network?.allow ?? [],
+        egress: task.network?.egress ?? defaultEgress(driverId),
+        ingress: task.network?.ingress ?? [],
       },
       secrets: compileSecrets(plan),
       workspace,
@@ -99,12 +99,20 @@ export function compileExecutionPlan(plan: Plan): ExecutionPlan {
 }
 
 /** The execution capability that actually applies to a driver's task path. */
+function defaultEgress(driverId: string): string[] {
+  // The microVM runtime can turn networking off, so it defaults to offline.
+  // Container and cloud providers cannot, so their native "network is on"
+  // behavior is represented explicitly instead of pretending otherwise.
+  return driverId === "microvm" ? [] : ["*"];
+}
+
 function executionCapability(driverId: string): Capability {
   switch (driverId) {
     case "aws-ecs":
       return "job.run";
     case "docker-sandbox":
     case "docker-compose":
+    case "microvm":
     default:
       return "exec.inplace";
   }
@@ -120,6 +128,7 @@ export function defaultWorkspaceStrategy(driverId: string): WorkspaceRequirement
     "docker-sandbox": "clone",
     "docker-compose": "bind",
     "aws-ecs": "upload",
+    microvm: "upload",
   };
   const strategy = supported?.[0] ?? fallback[driverId];
   if (!strategy) {

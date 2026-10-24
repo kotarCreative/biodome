@@ -86,7 +86,10 @@ export interface TaskSpec {
     reason?: string;
   }>;
   resources?: { cpu?: number; memoryMiB?: number; diskMiB?: number };
-  network?: { mode: "isolated" | "egress" | "unrestricted"; allow?: string[] };
+  network?: {
+    egress?: string[];
+    ingress?: Array<{ port: number; hostPort?: number; bind?: string; wait?: boolean }>;
+  };
   workspace?: {
     strategy: "bind" | "clone" | "upload" | "snapshot";
     repository?: string;
@@ -992,8 +995,17 @@ export const TaskSpecSchema = Schema.Struct({
   ),
   network: Schema.optional(
     Schema.Struct({
-      mode: Schema.Literals(["isolated", "egress", "unrestricted"]),
-      allow: Schema.optional(Schema.Array(Schema.String)),
+      egress: Schema.optional(Schema.Array(Schema.String)),
+      ingress: Schema.optional(
+        Schema.Array(
+          Schema.Struct({
+            port: Schema.Number,
+            hostPort: Schema.optional(Schema.Number),
+            bind: Schema.optional(Schema.String),
+            wait: Schema.optional(Schema.Boolean),
+          }),
+        ),
+      ),
     }),
   ),
   workspace: Schema.optional(
