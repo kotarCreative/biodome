@@ -43,6 +43,11 @@ import type {
 } from "../runtime/driver.js";
 import type { ExecutionPlan } from "../orchestration/execution-plan.js";
 import { actionCommand } from "./action-command.js";
+import {
+  isolatedActionIdentity,
+  startIsolatedAction,
+  type TaskExecutionOptions,
+} from "./isolated-action.js";
 export { actionCommand } from "./action-command.js";
 
 export interface TaskResult {
@@ -75,6 +80,7 @@ interface TaskRunContext {
   readonly target: RuntimeTarget;
   readonly deploymentId: string;
   readonly executionPlan?: ExecutionPlan;
+  readonly isolated?: boolean;
 }
 
 interface TaskCommandInput extends RuntimeOperationInput {
@@ -321,13 +327,18 @@ function createCleanupEffect(
       target: context.target.name,
       provider: driver.id,
     };
-    if (supportsStop(driver) && existsSync(statePath(context.rootDir, context.target.name))) {
+    const stateDir = context.isolated ? context.outputDir : undefined;
+    if (
+      supportsStop(driver) &&
+      existsSync(statePath(context.rootDir, context.target.name, stateDir))
+    ) {
       try {
         const validatedState = readState(
           context.rootDir,
           context.target.name,
           context.deploymentId,
           driver.id,
+          stateDir,
         );
         yield* instrumentOperation(
           store,
@@ -337,12 +348,17 @@ function createCleanupEffect(
           driver.stop({ ...context, state: validatedState }),
         );
       } catch (readError) {
+        if (context.isolated) {
+          return yield* new RuntimeError({
+            message: `Cannot validate isolated cleanup state: ${String(readError)}`,
+          });
+        }
         yield* Effect.logWarning(
           `Failed to read deployment state during cleanup: ${readError instanceof Error ? readError.message : String(readError)}`,
         );
       }
     }
-    removeState(context.rootDir, context.target.name);
+    removeState(context.rootDir, context.target.name, stateDir);
   });
 }
 
@@ -402,19 +418,32 @@ export function executeTask(
   driver: RuntimeDriver,
   executionPlan?: ExecutionPlan,
   onPhase?: (phase: string) => Effect.Effect<void, RuntimeError>,
+  options: TaskExecutionOptions = {},
 ): Effect.Effect<TaskResult, RuntimeError, EventStore> {
   const deployment = plan.deployment;
   const task = deployment?.task;
   if (!deployment || !task) {
     return Effect.fail(new RuntimeError({ message: "No task declared in plan" }));
   }
+  if (options.isolated && driver.id !== "microvm") {
+    return Effect.fail(
+      new RuntimeError({ message: "Isolated actions currently require the microvm runtime" }),
+    );
+  }
 
   const target = deployment.target;
   const targetName = target.name;
-  const outputDir = runtimeLayout(rootDir, targetName).host.root;
-  const deploymentId = deployment.deploymentId;
+  let outputDir = runtimeLayout(rootDir, targetName).host.root;
   const startTime = Date.now();
-  const context: TaskRunContext = { rootDir, outputDir, plan, target, deploymentId, executionPlan };
+  let context: TaskRunContext = {
+    rootDir,
+    outputDir,
+    plan,
+    target,
+    deploymentId: deployment.deploymentId,
+    executionPlan,
+  };
+  let ownsIsolated = false;
   let evidenceInput: TaskCommandInput | undefined;
   let collectionAttempted = false;
   let cleanupFailed = false;
@@ -453,6 +482,11 @@ export function executeTask(
     const timeoutSeconds = parseDuration(task.timeout);
     const timeoutMs = timeoutSeconds * 1000;
     const store = yield* EventStore;
+    if (options.isolated) {
+      const identity = isolatedActionIdentity(rootDir, targetName, store.runId);
+      outputDir = identity.outputDir;
+      context = { ...context, ...identity, isolated: true };
+    }
     const scope: EventScope = {
       runId: store.runId,
       target: targetName,
@@ -469,11 +503,26 @@ export function executeTask(
       scope,
     );
 
-    const deployed = yield* ensureDeployed(driverOps, context, store, scope);
+    const deployed = yield* options.isolated
+      ? instrumentOperation(
+          store,
+          scope,
+          "start",
+          { isolated: true, deploymentId: context.deploymentId },
+          startIsolatedAction(context, driverOps, () => {
+            ownsIsolated = true;
+          }),
+        )
+      : ensureDeployed(driverOps, context, store, scope);
     yield* phase("ready");
     yield* store.emit(
       "environment.ready",
-      { imageRef: deployed.buildManifest.imageRef, digest: deployed.buildManifest.digest },
+      {
+        imageRef: deployed.buildManifest.imageRef,
+        digest: deployed.buildManifest.digest,
+        deploymentId: context.deploymentId,
+        isolated: Boolean(options.isolated),
+      },
       scope,
     );
     const commandInput: TaskCommandInput = {
@@ -621,20 +670,24 @@ export function executeTask(
     ),
   );
 
-  const cleanup = createCleanupEffect(context, driver);
+  const cleanup = Effect.suspend(() =>
+    options.isolated && !ownsIsolated ? Effect.void : createCleanupEffect(context, driver),
+  );
+  const runCleanup = () =>
+    phase("cleaning-up").pipe(
+      Effect.ignore,
+      Effect.andThen(
+        suppressCleanupFailure(cleanup, task.name, targetName, () => {
+          cleanupFailed = true;
+        }),
+      ),
+    );
   return applyCleanupPolicy(
     withEvidence,
-    () =>
-      phase("cleaning-up").pipe(
-        Effect.ignore,
-        Effect.andThen(
-          suppressCleanupFailure(cleanup, task.name, targetName, () => {
-            cleanupFailed = true;
-          }),
-        ),
-      ),
-    task.cleanup,
+    runCleanup,
+    options.isolated ? "always" : task.cleanup,
   ).pipe(
+    Effect.onInterrupt(() => (options.isolated ? runCleanup() : Effect.void)),
     Effect.map((result) => ({ ...result, cleanupFailed })),
     Effect.mapError(
       (error) =>

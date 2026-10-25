@@ -86,7 +86,7 @@ biodome run local e2e --input '{"journey":"guest-checkout"}' \
 `--input` shallow-merges into defaults. `--intent` replaces the declared intent.
 `--output results/e2e.json results/checkout.png` replaces the output list; the
 command must honor the new paths. Planning validates the action and target without
-starting resources. Running builds and starts the environment if necessary, or
+starting resources. Running normally builds and starts the environment if necessary, or
 reuses a running target. Required services/processes and provider compatibility
 are checked before execution.
 
@@ -110,6 +110,39 @@ Input, intent, command arguments, and output contents are not secrets. They may
 appear in explicit plan output or generated configuration; `--json` command output
 can contain sensitive application data. Use `addEnv()` references for credentials,
 test accounts, and appropriate retention controls for results.
+
+## Disposable parallel actions (microVM)
+
+Build the environment once, then let your external agent launch independent runs:
+
+```bash
+biodome build local
+biodome run local review --isolated --json
+biodome run local e2e --isolated --json
+```
+
+The two `run` commands can execute concurrently from the same checkout. Each gets
+its own VM, workspace, network listeners, state, and artifact directory under
+`.biodome-build/targets/<target>/runs/`. They consume the prebuilt image without
+rebuilding or reusing/stopping a persistent `biodome up` environment.
+
+`--isolated` currently requires the `microvm` provider and a successful prior
+`build`. It overrides the action's cleanup policy to `always`. Evidence is collected
+before teardown on command failure or timeout; cleanup failures are reported
+separately and retain the run's state file. In-process cancellation/interruption
+also attempts teardown, but SIGKILL or host failure still needs manual recovery.
+
+The native runtime lives in this repo at `runtime/microvm/`. From the Biodome root,
+run `npm run microvm:build` and `npm run microvm:rootfs` before building fresh
+images after a guest-agent update; see [native setup](../runtime/microvm/README.md).
+The driver locates the bundled CLI automatically. Prefer allocated host ports over pinned `hostPort` values when running
+concurrently. There is not yet an admission queue or memory budget for fan-out.
+
+This first slice uploads the current checkout, not an immutable Git archive. Keep
+it unchanged during the runs, or use a dedicated checkout of the desired revision.
+Host-side configuration remains trusted JavaScript: do not load arbitrary PR
+configuration or expose production credentials. Browser-QA acceptance and stronger
+untrusted-PR boundaries remain follow-up work.
 
 ## Live event log for external agents
 
@@ -245,7 +278,8 @@ ignored `.biodome/.env`, and installed recipe dependencies are not copied; prepa
 those in the new checkout as needed. Targets are scoped to the checkout path, so
 two worktrees do not share container identities or cleanup ownership. Fixed host
 ports can still conflict: stop the other environment or choose distinct ports.
-Simultaneous actions against the same target in one checkout are not isolated.
+Simultaneous actions against the same target in one checkout are not isolated
+unless they use the microVM `--isolated` mode described above.
 
 For an interactive session from that branch:
 

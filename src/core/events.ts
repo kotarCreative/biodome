@@ -121,7 +121,12 @@ export interface EventData {
     features: string[];
     environmentKeys: string[];
   };
-  "environment.ready": { imageRef?: string; digest?: string };
+  "environment.ready": {
+    imageRef?: string;
+    digest?: string;
+    deploymentId?: string;
+    isolated?: boolean;
+  };
   "source.resolved": { revision?: string; trackedChanges?: boolean; untrackedFiles?: number };
   "action.phase": { phase: string; action: string; message?: string };
   "action.report": { operation: string; reported: true; report: ActionReport };

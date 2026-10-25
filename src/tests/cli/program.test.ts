@@ -156,6 +156,20 @@ describe("CLI program parsing", () => {
     });
   });
 
+  it("passes isolated execution through the run command", async () => {
+    const runTask = vi.fn(() => Effect.fail(new RuntimeError({ message: "Stop after parsing" })));
+    const { program } = testProgram({ runTask });
+    await expect(
+      program.parseAsync(["node", "biodome", "--no-events", "run", "local", "qa", "--isolated"]),
+    ).rejects.toThrow();
+    expect(runTask).toHaveBeenCalledWith(
+      "/project",
+      "local",
+      "qa",
+      expect.objectContaining({ isolated: true }),
+    );
+  });
+
   it.each(["[]", "null", "not-json"])(
     "rejects non-object action input %s before calling a workflow",
     async (input) => {

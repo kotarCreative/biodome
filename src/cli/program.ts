@@ -438,6 +438,7 @@ export function createProgram(dependencies: ProgramDependencies = {}): Command {
     .option("--input <json>", "Merge JSON input into the action defaults", parseActionInput)
     .option("--intent <text>", "Describe the purpose of this invocation")
     .option("--output <paths...>", "Override the workspace-relative output files")
+    .option("--isolated", "Use a fresh prebuilt microVM for this run and always clean it up")
     .option("--json", "Print the run result as JSON")
     .option("--stream", "Stream the persisted event log as JSON Lines")
     .action((target, task, options) => {
@@ -452,6 +453,7 @@ export function createProgram(dependencies: ProgramDependencies = {}): Command {
           input: options.input,
           intent: options.intent,
           outputs: options.output,
+          isolated: options.isolated,
         }).pipe(
           Effect.catch((error) =>
             Effect.gen(function* () {

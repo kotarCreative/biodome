@@ -26,8 +26,8 @@ export interface DeploymentState {
 
 const CURRENT_SCHEMA_VERSION = 1;
 
-export function statePath(rootDir: string, targetName: string): string {
-  return join(targetBuildDir(rootDir, targetName), "state.json");
+export function statePath(rootDir: string, targetName: string, outputDir?: string): string {
+  return join(outputDir ?? targetBuildDir(rootDir, targetName), "state.json");
 }
 
 export function readState(
@@ -35,8 +35,9 @@ export function readState(
   targetName: string,
   expectedDeploymentId: string,
   expectedDriver: string,
+  outputDir?: string,
 ): DeploymentState {
-  const path = statePath(rootDir, targetName);
+  const path = statePath(rootDir, targetName, outputDir);
   if (!existsSync(path)) {
     throw new ValidationError({
       message: `No deployment state found for target "${targetName}". Run "biodome up ${targetName}" first.`,
@@ -114,8 +115,9 @@ export function writeState(
     schemaVersion?: number;
     target?: string;
   },
+  outputDir?: string,
 ): void {
-  const path = statePath(rootDir, targetName);
+  const path = statePath(rootDir, targetName, outputDir);
   const dir = dirname(path);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
 
@@ -135,8 +137,8 @@ export function writeState(
   renameSync(tmpPath, path);
 }
 
-export function removeState(rootDir: string, targetName: string): void {
-  const path = statePath(rootDir, targetName);
+export function removeState(rootDir: string, targetName: string, outputDir?: string): void {
+  const path = statePath(rootDir, targetName, outputDir);
   if (existsSync(path)) {
     unlinkSync(path);
   }

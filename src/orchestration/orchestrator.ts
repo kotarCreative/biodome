@@ -10,6 +10,7 @@ import { writeRunRecordEffect } from "./run-store.js";
 import { EventStore } from "../core/events.js";
 import { sourceRevision } from "./source.js";
 import { emitProfileResolved } from "../core/profiles.js";
+import type { TaskExecutionOptions } from "../core/isolated-action.js";
 
 export interface OrchestrationResult extends TaskResult {
   run: RunRecord;
@@ -29,6 +30,7 @@ export function orchestrateTask(
   rootDir: string,
   plan: Plan,
   driver: RuntimeDriver,
+  options: TaskExecutionOptions = {},
 ): Effect.Effect<OrchestrationResult, RuntimeError, EventStore> {
   return Effect.gen(function* () {
     const portablePlan = compileExecutionPlan(plan);
@@ -74,7 +76,14 @@ export function orchestrateTask(
         yield* writeRunRecordEffect(rootDir, run);
       });
 
-    const result = yield* executeTask(rootDir, plan, driver, portablePlan, observePhase).pipe(
+    const result = yield* executeTask(
+      rootDir,
+      plan,
+      driver,
+      portablePlan,
+      observePhase,
+      options,
+    ).pipe(
       Effect.catch((error) =>
         Effect.gen(function* () {
           const outcome =
@@ -85,7 +94,7 @@ export function orchestrateTask(
             outcome,
             cleanupStatus: error.cleanupFailed
               ? "failed"
-              : portablePlan.task.cleanup === "always"
+              : options.isolated || portablePlan.task.cleanup === "always"
                 ? "completed"
                 : "not-requested",
             artifacts: (error.artifacts ?? []).map((artifact) => ({
@@ -122,7 +131,7 @@ export function orchestrateTask(
       outcome: "succeeded",
       cleanupStatus: result.cleanupFailed
         ? "failed"
-        : portablePlan.task.cleanup !== "never"
+        : options.isolated || portablePlan.task.cleanup !== "never"
           ? "completed"
           : "not-requested",
       attempts: run.attempts.map((attempt) => ({

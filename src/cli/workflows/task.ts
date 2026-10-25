@@ -17,6 +17,7 @@ export interface ActionOptions {
   readonly input?: Record<string, unknown>;
   readonly intent?: string;
   readonly outputs?: string[];
+  readonly isolated?: boolean;
 }
 
 function applyInvocation(plan: Plan, options: ActionOptions): void {
@@ -28,6 +29,7 @@ function applyInvocation(plan: Plan, options: ActionOptions): void {
     intent: options.intent ?? task.intent,
     input: { ...task.input, ...options.input },
     outputs: options.outputs ?? task.artifacts,
+    cleanup: options.isolated ? "always" : task.cleanup,
   });
   plan.deployment!.task = context.getTask();
 }
@@ -58,6 +60,11 @@ export function taskPlanWorkflow(
     });
     const deployment = plan.deployment!;
     const driver = yield* getDriver(deployment.target.driver);
+    if (options.isolated && driver.id !== "microvm") {
+      return yield* new RuntimeError({
+        message: "Isolated actions currently require the microvm runtime",
+      });
+    }
     yield* validateProviderTarget(rootDir, plan, driver);
     const executionPlan = compileExecutionPlan(plan);
     const compatibility = validateCompatibility(executionPlan, providerProfile(driver));
@@ -102,6 +109,11 @@ export function runTaskWorkflow(
     });
     const deployment = plan.deployment!;
     const driver = yield* getDriver(deployment.target.driver);
+    if (options.isolated && driver.id !== "microvm") {
+      return yield* new RuntimeError({
+        message: "Isolated actions currently require the microvm runtime",
+      });
+    }
     yield* validateProviderTarget(rootDir, plan, driver);
     const executionPlan = compileExecutionPlan(plan);
     const compatibility = validateCompatibility(executionPlan, providerProfile(driver));
@@ -117,6 +129,6 @@ export function runTaskWorkflow(
     }
     yield* store.emit("runtime.ensureAvailable", { backend: driver.id });
     yield* driver.ensureAvailable(deployment.target);
-    return yield* orchestrateTask(rootDir, plan, driver);
+    return yield* orchestrateTask(rootDir, plan, driver, { isolated: options.isolated });
   });
 }

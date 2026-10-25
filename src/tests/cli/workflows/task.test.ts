@@ -103,4 +103,14 @@ describe("task workflows", () => {
       ),
     ).rejects.toThrow(/Invalid aws-ecs target options/);
   });
+
+  it("rejects unsupported isolated providers before availability or resource creation", async () => {
+    await expect(
+      Effect.runPromise(
+        runTaskWorkflow(rootDir, "local", "check", { isolated: true }).pipe(
+          Effect.provide(NoOpEventStoreLive("isolated-preflight")),
+        ),
+      ),
+    ).rejects.toThrow(/require the microvm runtime/);
+  });
 });
