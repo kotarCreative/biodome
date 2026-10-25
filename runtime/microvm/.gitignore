@@ -1,0 +1,6 @@
+# Generated at build time; rebuild with bench/build-rootfs.sh
+bin/
+assets/
+
+# Benchmark output
+bench/*.log

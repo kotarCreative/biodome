@@ -1,0 +1,362 @@
+package main
+
+import (
+	"archive/tar"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+type imageMeta struct {
+	Name       string   `json:"name"`
+	Docker     string   `json:"docker_ref"`
+	Digest     string   `json:"digest"`
+	MemMiB     int      `json:"mem_mib"`
+	VCPUs      int      `json:"vcpus"`
+	Entrypoint []string `json:"entrypoint,omitempty"`
+	User       string   `json:"user"`
+	Rootfs     string   `json:"rootfs"`
+	Snapshot   string   `json:"snapshot"`
+	CreatedAt  string   `json:"created_at"`
+}
+
+func imagesDir() string { return filepath.Join(cfg.home, "images") }
+
+func imageDir(name string) string { return filepath.Join(imagesDir(), name) }
+
+func loadImage(name string) (*imageMeta, error) {
+	b, err := os.ReadFile(filepath.Join(imageDir(name), "image.json"))
+	if err != nil {
+		return nil, err
+	}
+	var m imageMeta
+	if err := json.Unmarshal(b, &m); err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+func dockerImageConfig(ref string) (entrypoint, cmd []string, user string, digest string, err error) {
+	out, err := exec.Command("docker", "image", "inspect", "--format", "{{.Id}} {{json .Config}}", ref).Output()
+	if err != nil {
+		pull := exec.Command("docker", "pull", ref)
+		pull.Stdout, pull.Stderr = os.Stdout, os.Stderr
+		if perr := pull.Run(); perr != nil {
+			return nil, nil, "", "", fmt.Errorf("pull docker image %s: %w", ref, perr)
+		}
+		out, err = exec.Command("docker", "image", "inspect", "--format", "{{.Id}} {{json .Config}}", ref).Output()
+		if err != nil {
+			return nil, nil, "", "", fmt.Errorf("inspect docker image %s: %w", ref, err)
+		}
+	}
+	parts := strings.SplitN(strings.TrimSpace(string(out)), " ", 2)
+	if len(parts) != 2 {
+		return nil, nil, "", "", fmt.Errorf("unexpected docker inspect output")
+	}
+	digest = parts[0]
+	var c struct {
+		Entrypoint []string `json:"Entrypoint"`
+		Cmd        []string `json:"Cmd"`
+		User       string   `json:"User"`
+	}
+	if err := json.Unmarshal([]byte(parts[1]), &c); err != nil {
+		return nil, nil, "", "", err
+	}
+	return c.Entrypoint, c.Cmd, c.User, digest, nil
+}
+
+func shellQuote(parts []string) string {
+	quoted := make([]string, 0, len(parts))
+	for _, p := range parts {
+		quoted = append(quoted, "'"+strings.ReplaceAll(p, "'", `'\''`)+"'")
+	}
+	return strings.Join(quoted, " ")
+}
+
+// cmdImageImport turns a Docker image into a bootable ext4 rootfs plus a warm
+// Firecracker snapshot, so every sandbox start is a ~10ms fork.
+func cmdImageImport(ref, name string, memMiB, vcpus int) error {
+	if name == "" {
+		name = strings.NewReplacer("/", "-", ":", "-", "@", "-").Replace(ref)
+	}
+	if memMiB <= 0 {
+		memMiB = 2048
+	}
+	if vcpus <= 0 {
+		vcpus = 2
+	}
+	dir := imageDir(name)
+	if _, err := os.Stat(dir); err == nil {
+		return fmt.Errorf("image %q already exists", name)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			_ = os.RemoveAll(dir)
+		}
+	}()
+	agentBin := filepath.Join(cfg.assets, "guest-agent")
+	if _, err := os.Stat(agentBin); err != nil {
+		return fmt.Errorf("guest agent missing: run bench/build-rootfs.sh first (%w)", err)
+	}
+	initScript := filepath.Join(repoRoot(), "guest", "sbx-init.sh")
+
+	entrypoint, cmd, imageUser, digest, err := dockerImageConfig(ref)
+	if err != nil {
+		return err
+	}
+	argv := append(append([]string{}, entrypoint...), cmd...)
+
+	fmt.Printf("importing %s -> image %q\n", ref, name)
+	cidOut, err := exec.Command("docker", "create", ref).Output()
+	if err != nil {
+		return fmt.Errorf("docker create %s: %w", ref, err)
+	}
+	cid := strings.TrimSpace(string(cidOut))
+	defer exec.Command("docker", "rm", "-f", cid).Run()
+
+	exportPath := filepath.Join(dir, "rootfs.tar")
+	out, err := os.Create(exportPath)
+	if err != nil {
+		return err
+	}
+	exp := exec.Command("docker", "export", cid)
+	exp.Stdout = out
+	if err := exp.Run(); err != nil {
+		out.Close()
+		return fmt.Errorf("docker export: %w", err)
+	}
+	out.Close()
+
+	staging := filepath.Join(dir, "staging")
+	if err := os.MkdirAll(staging, 0o755); err != nil {
+		return err
+	}
+	if err := extractTarFile(exportPath, staging); err != nil {
+		return fmt.Errorf("extract rootfs: %w", err)
+	}
+
+	if err := copyFile(agentBin, filepath.Join(staging, "usr/local/bin/guest-agent"), 0o755); err != nil {
+		return err
+	}
+	if err := copyFile(initScript, filepath.Join(staging, "sbx-init"), 0o755); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Join(staging, "etc/sbx"), 0o755); err != nil {
+		return err
+	}
+	if len(argv) > 0 {
+		script := "#!/bin/sh\nexec " + shellQuote(argv) + " \"$@\"\n"
+		if err := os.WriteFile(filepath.Join(staging, "etc/sbx/entrypoint.sh"), []byte(script), 0o755); err != nil {
+			return err
+		}
+	}
+	// The root filesystem is read-only at runtime, so every mountpoint the
+	// init script needs has to exist in the image.
+	for _, d := range []string{"workspace", "tmp", "run", "var/tmp", "var/log", "root", "home", "etc/sbx"} {
+		_ = os.MkdirAll(filepath.Join(staging, d), 0o755)
+	}
+
+	runtimeUser := imageUser
+	if runtimeUser == "" {
+		runtimeUser = "root"
+	}
+	if home := homeForUser(staging, runtimeUser); home != "" && home != "/" {
+		_ = os.MkdirAll(filepath.Join(staging, strings.TrimPrefix(home, "/")), 0o755)
+	}
+	if err := os.WriteFile(filepath.Join(staging, "etc/sbx/runtime-user"), []byte(runtimeUser+"\n"), 0o644); err != nil {
+		return err
+	}
+	// DNS goes through the guest shim, which forwards to the host resolver.
+	_ = os.MkdirAll(filepath.Join(staging, "etc"), 0o755)
+	if err := os.WriteFile(filepath.Join(staging, "etc/resolv.conf"), []byte("nameserver 127.0.0.1\n"), 0o644); err != nil {
+		return err
+	}
+
+	total, err := dirSize(staging)
+	if err != nil {
+		return err
+	}
+	sizeMB := int(total/(1<<20))*2 + 1024
+	if sizeMB < 2048 {
+		sizeMB = 2048
+	}
+
+	rootfs := filepath.Join(dir, "rootfs.ext4")
+	fmt.Printf("building ext4 rootfs (%d MiB, %d MiB used)\n", sizeMB, total/(1<<20))
+	mk := exec.Command("mkfs.ext4", "-q", "-F", "-L", "sbxroot",
+		"-E", "lazy_itable_init=1,lazy_journal_init=1",
+		"-d", staging, rootfs, fmt.Sprintf("%dM", sizeMB))
+	mk.Stdout, mk.Stderr = os.Stdout, os.Stderr
+	if err := mk.Run(); err != nil {
+		return fmt.Errorf("mkfs.ext4: %w", err)
+	}
+	_ = os.Chmod(rootfs, 0o644)
+
+	// Boot once so the image's entrypoint can settle, then checkpoint.
+	vmName := "image-" + sanitizeID(name)
+	_ = cmdRm(vmName)
+	fmt.Printf("booting image and baking snapshot (%d MiB, %d vcpu)\n", memMiB, vcpus)
+	if err := createFromRootfs(vmName, rootfs, memMiB, vcpus); err != nil {
+		return fmt.Errorf("boot imported image: %w", err)
+	}
+	if len(argv) > 0 {
+		time.Sleep(750 * time.Millisecond)
+	}
+	snapDir := filepath.Join(dir, "snapshot")
+	if _, err := snapshotAttached(vmName, snapDir); err != nil {
+		return fmt.Errorf("snapshot imported image: %w", err)
+	}
+	_ = cmdRm(vmName)
+
+	meta := imageMeta{
+		Name: name, Docker: ref, Digest: digest, MemMiB: memMiB, VCPUs: vcpus,
+		Entrypoint: argv, User: runtimeUser, Rootfs: rootfs, Snapshot: snapDir,
+		CreatedAt: nowRFC3339(),
+	}
+	if err := writeJSON(filepath.Join(dir, "image.json"), meta); err != nil {
+		return err
+	}
+	_ = os.Remove(exportPath)
+	_ = os.RemoveAll(staging)
+	fmt.Printf("image %q ready (%d MiB rootfs, snapshot %s)\n", name, sizeMB, snapDir)
+	succeeded = true
+	return nil
+}
+
+// homeForUser resolves a user (name or uid) against the image's /etc/passwd.
+func homeForUser(staging, user string) string {
+	data, err := os.ReadFile(filepath.Join(staging, "etc/passwd"))
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Split(line, ":")
+		if len(fields) < 7 {
+			continue
+		}
+		if fields[0] == user || fields[2] == user {
+			return fields[5]
+		}
+	}
+	return ""
+}
+
+func sanitizeID(s string) string {
+	out := make([]rune, 0, len(s))
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-':
+			out = append(out, r)
+		default:
+			out = append(out, '-')
+		}
+	}
+	return string(out)
+}
+
+func snapshotAttached(name, dir string) (int64, error) {
+	v, err := attach(name)
+	if err != nil {
+		return 0, err
+	}
+	return v.snapshotTo(dir)
+}
+
+func extractTarFile(path, dest string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	tr := tar.NewReader(f)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		target, err := cleanJoin(dest, hdr.Name)
+		if err != nil {
+			return err
+		}
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			_ = os.MkdirAll(target, os.FileMode(hdr.Mode)&0o777)
+		case tar.TypeReg:
+			_ = os.MkdirAll(filepath.Dir(target), 0o755)
+			fh, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(hdr.Mode)&0o777)
+			if err != nil {
+				return err
+			}
+			if _, err := io.Copy(fh, tr); err != nil {
+				fh.Close()
+				return err
+			}
+			fh.Close()
+		case tar.TypeSymlink:
+			_ = os.MkdirAll(filepath.Dir(target), 0o755)
+			_ = os.Remove(target)
+			_ = os.Symlink(hdr.Linkname, target)
+		case tar.TypeLink:
+			src, err := cleanJoin(dest, hdr.Linkname)
+			if err != nil {
+				return err
+			}
+			_ = os.Remove(target)
+			_ = os.Link(src, target)
+		default:
+			continue
+		}
+	}
+}
+
+func dirSize(root string) (int64, error) {
+	var total int64
+	err := filepath.Walk(root, func(_ string, fi os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if fi.Mode().IsRegular() {
+			total += fi.Size()
+		}
+		return nil
+	})
+	return total, err
+}
+
+func copyFile(src, dst string, mode os.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	_, err = io.Copy(out, in)
+	return err
+}
+
+func writeJSON(path string, v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, b, 0o644)
+}

@@ -1,5 +1,6 @@
 import { mkdirSync, rmSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Effect } from "effect";
 import { generateCompose } from "../docker/generators/compose.js";
 import { RuntimeError } from "../core/errors.js";
@@ -64,8 +65,12 @@ export interface MicrovmOptions {
   network?: MicrovmNetwork;
 }
 
-function microvmBin(): string {
-  return process.env.BIODOME_MICROVM_BIN ?? "microvm";
+/** Resolves the in-repository runtime independently of the caller's checkout. */
+export function microvmBin(): string {
+  return (
+    process.env.BIODOME_MICROVM_BIN ??
+    fileURLToPath(new URL("../../runtime/microvm/bin/microvm", import.meta.url))
+  );
 }
 
 function options(target: RuntimeTarget): MicrovmOptions {
@@ -177,7 +182,7 @@ export const microvmDriver: RuntimeDriver &
   ensureAvailable(): Effect.Effect<void, RuntimeError, EventStore> {
     return ensureCliAvailable(
       microvmBin(),
-      "microVM runtime is not available. Build bin/microvm and put it on PATH (or set BIODOME_MICROVM_BIN).",
+      "microVM runtime is not available. Run npm run microvm:build in the Biodome package (or set BIODOME_MICROVM_BIN).",
     );
   },
 
@@ -254,7 +259,11 @@ export const microvmDriver: RuntimeDriver &
       };
       writeFileSync(policyPath, JSON.stringify(policy, null, 2));
       yield* runProcess({ command: microvmBin(), args: ["rm", input.deploymentId] }).pipe(
-        Effect.catch(() => Effect.void),
+        // rm is idempotent; a real cleanup failure must not be hidden.
+        Effect.mapError(
+          (error) =>
+            new RuntimeError({ message: `Cannot clear sandbox before start: ${error.message}` }),
+        ),
       );
       yield* runProcess({
         command: microvmBin(),
@@ -332,7 +341,7 @@ export const microvmDriver: RuntimeDriver &
       command: microvmBin(),
       args: ["rm", input.deploymentId],
       cwd: input.rootDir,
-    }).pipe(Effect.catch(() => Effect.void));
+    });
   },
 
   exec(

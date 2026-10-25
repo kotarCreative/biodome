@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { fileURLToPath } from "node:url";
 import { capabilitiesOf } from "../../core/capabilities.js";
 import type { ExecutionPlan } from "../../orchestration/execution-plan.js";
 import { validateCompatibility } from "../../orchestration/compatibility.js";
@@ -9,6 +10,7 @@ import {
   buildMicrovmPushArgs,
   mergeMicrovmNetwork,
   microvmDriver,
+  microvmBin,
 } from "../../runtime/microvm.js";
 
 function plan(overrides: Partial<ExecutionPlan["task"]> = {}): ExecutionPlan {
@@ -39,6 +41,26 @@ function plan(overrides: Partial<ExecutionPlan["task"]> = {}): ExecutionPlan {
 }
 
 describe("microVM runtime driver", () => {
+  it("finds the bundled runtime without depending on the caller's working directory", () => {
+    vi.stubEnv("BIODOME_MICROVM_BIN", undefined);
+    try {
+      expect(microvmBin()).toBe(
+        fileURLToPath(new URL("../../../runtime/microvm/bin/microvm", import.meta.url)),
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("allows an explicitly selected external binary", () => {
+    vi.stubEnv("BIODOME_MICROVM_BIN", "/custom/microvm");
+    try {
+      expect(microvmBin()).toBe("/custom/microvm");
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("declares only the lifecycle and execution surfaces it implements", () => {
     expect(microvmDriver.id).toBe("microvm");
     expect(microvmDriver.capabilities).toEqual(

@@ -26,9 +26,23 @@ describe("published package", () => {
       | Record<string, { filename: string; files: Array<{ path: string }> }>;
     const { filename, files } = Array.isArray(packed) ? packed[0] : Object.values(packed)[0];
 
-    // Guards against accidentally shipping src/tests/docs; dist grows with the
-    // number of generator modules but never approaches the source tree size.
-    expect(files.length).toBeLessThan(260);
+    // Keep the existing JS budget; the optional native runtime ships buildable
+    // source, never downloaded binaries, kernels, rootfs images or bench logs.
+    const runtimeFiles = files.filter((file) => file.path.startsWith("runtime/microvm/"));
+    expect(files.length - runtimeFiles.length).toBeLessThan(260);
+    expect(runtimeFiles.length).toBeLessThan(40);
+    expect(runtimeFiles.map((file) => file.path)).toEqual(
+      expect.arrayContaining([
+        "runtime/microvm/go.mod",
+        "runtime/microvm/cmd/microvm/main.go",
+        "runtime/microvm/cmd/guest-agent/main.go",
+        "runtime/microvm/guest/sbx-init.sh",
+        "runtime/microvm/bench/build-rootfs.sh",
+      ]),
+    );
+    expect(runtimeFiles.map((file) => file.path)).not.toEqual(
+      expect.arrayContaining([expect.stringMatching(/^runtime\/microvm\/(assets|bin)\/|\.log$/)]),
+    );
     expect(files.map((file) => file.path)).not.toEqual(
       expect.arrayContaining([expect.stringMatching(/^(\.opencode|src|docs\/design|test)/)]),
     );
@@ -57,6 +71,8 @@ describe("published package", () => {
       bin: { biodome: string };
     };
     for (const path of [
+      "runtime/microvm/go.mod",
+      "runtime/microvm/bench/build-rootfs.sh",
       installedPackage.exports["."].import,
       installedPackage.exports["."].types,
       installedPackage.exports["./app"].import,

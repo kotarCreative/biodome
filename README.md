@@ -11,6 +11,12 @@ workflow passes.
 
 See the [docs](docs/index.md) for full documentation.
 
+The optional Firecracker runtime is maintained in this repository at
+[`runtime/microvm/`](runtime/microvm/README.md), including the Go host CLI, guest
+agent, native tests and benchmarks. Build it with `npm run microvm:build` and
+`npm run microvm:rootfs`; native prerequisites are documented there. Biodome finds
+the local binary automatically—no separate runtime checkout is needed.
+
 ## Quick start
 
 ```bash

@@ -91,9 +91,11 @@ export default function local(ctx) {
 
 Requirements:
 
-- Linux with `/dev/kvm`, Firecracker, a guest kernel and a guest agent built by
-  `sandbox-manager` (`bench/build-rootfs.sh`).
-- `microvm` on `PATH`, or `BIODOME_MICROVM_BIN=/path/to/microvm`.
+- Linux with `/dev/kvm`, Firecracker, and a compatible guest kernel. The native
+  runtime, guest agent, tests, and scripts live in `runtime/microvm/` in this repo.
+- Run `npm run microvm:build` and `npm run microvm:rootfs` from the Biodome root.
+  The driver resolves the bundled binary automatically; `BIODOME_MICROVM_BIN`
+  optionally selects another binary. See [native setup](../../runtime/microvm/README.md).
 - `MICROVM_HOME` for images and sandboxes (defaults to
   `~/.local/state/microvm`). Use a disk-backed path: each image snapshot is the
   size of guest RAM.
