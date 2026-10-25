@@ -28,6 +28,36 @@ bypasses Docker conversion only; it is not the browser-QA acceptance proof.
 Existing non-isolated actions and persistent `up`/`exec` workflows keep their
 current behavior. `--isolated` overrides the action's cleanup policy to `always`.
 
+## Real-application compatibility follow-up — 2026-10-24
+
+Implemented and verified: imported dependencies and home contents seed private
+writable state before snapshotting; image environment/working directory and
+declared runtime/profile variables reach workloads. Resolved host references stay
+out of argv, snapshots, manifests and generated files. Guests have writable browser
+shared memory and offline localhost resolution. Startup fails closed on entrypoint
+exit, missing ingress mappings and readiness expiry; failed starts attempt rollback
+even outside the isolated action runner.
+
+- `npm run check`: formatting, lint, types and 901 tests passed; build passed.
+- Native Go race tests and the four-fork/port-release/rollback smoke passed.
+- Default Docker/package integration: 11 passed; the credentialed AWS test and
+  four separately verified opt-in microVM tests were skipped by default.
+- `npm run microvm:test:integration`: four real-KVM tests passed, including a
+  generated Node image, installed dependencies, private cache writes, image/runtime
+  environment and host references, localhost, image working directory, supervised
+  readiness, failed-hook startup and direct-driver rollback.
+- Air Sentry revision `39564e67a1f3c6cde01aad7a37f9ebc16025858a`: two concurrent
+  credential-free microVM smoke runs each passed TypeScript, 593 unit tests, 94
+  Chromium layout checks and nonblank desktop/mobile screenshots. Each lifecycle
+  took approximately 95 seconds on this host with 4 GiB/2 vCPU per VM; this is not
+  a controlled performance benchmark. Run IDs: `ed10b923-8a60-4867-a0a4-54ae4711b3f5`
+  and `a4b7278c-0975-42d0-861c-4670787f4ea0`.
+- Air Sentry's negative control retained action exit code 17 and evidence. All
+  seven returned artifacts were checked; all runs completed cleanup and released
+  their ingress listeners. The original checkout was unchanged and hosted Convex
+  was disabled. This qualifies auth/layout QA, not authenticated business flows
+  or hostile PR safety.
+
 ## Remaining milestone work
 
 - Immutable source capture: current upload copies the checkout, not a Git-pinned

@@ -4,6 +4,9 @@ import { fileURLToPath } from "node:url";
 import { Effect } from "effect";
 import { generateCompose } from "../docker/generators/compose.js";
 import { RuntimeError } from "../core/errors.js";
+import { isSecretArnReference } from "../core/secrets.js";
+import { needsStartupScript } from "../docker/generators/startup.js";
+import { shellQuote } from "../docker/generators/shell.js";
 import { capabilitiesOf } from "../core/capabilities.js";
 import type { EventStore } from "../core/events.js";
 import type { Plan, RuntimeTarget } from "../core/plan.js";
@@ -17,11 +20,13 @@ import {
 } from "./driver-kit.js";
 import {
   captureCommandOutput,
+  captureProcess,
   hostIdentityMappingEnv,
   imageRefFromLocalDigest,
   platformErrorMessage,
   runProcess,
   stagingImageRef,
+  toRuntimeError,
 } from "./proc.js";
 import type {
   Artifact,
@@ -119,11 +124,69 @@ export function buildMicrovmExecArgs(
   command: string[],
   user: string,
   timeoutMs?: number,
+  environment: Record<string, string> = {},
 ): string[] {
   const args = ["exec", name, "--user", user, "--cwd", "/workspace", "--env", `HOME=/home/${user}`];
+  args.push(...microvmEnvironmentArgs(environment));
   if (timeoutMs !== undefined) args.push("--timeout-ms", String(timeoutMs));
   return [...args, "--", ...command];
 }
+
+/** Resolve only declared runtime values; never pass the caller's whole environment. */
+export function microvmEnvironment(plan: Plan, host: NodeJS.ProcessEnv = process.env) {
+  const environment = { ...plan.runtime.environment };
+  for (const variable of plan.runtime.envVars) {
+    if (variable.scope === "build") continue;
+    if (variable.value !== undefined) {
+      environment[variable.key] = variable.value;
+    } else if (variable.from) {
+      if (isSecretArnReference(variable.from)) {
+        throw new RuntimeError({
+          message: `microvm cannot resolve AWS secret ARN for "${variable.key}"; use a host environment reference`,
+        });
+      }
+      const value = host[variable.from.env] || variable.default;
+      if (value === undefined && variable.required) {
+        throw new RuntimeError({
+          message: `Environment variable "${variable.from.env}" is required by "${variable.key}"`,
+        });
+      }
+      environment[variable.key] = value ?? "";
+    }
+  }
+  return environment;
+}
+
+/** Values travel in the child environment, not argv, state, manifests or files. */
+export function microvmEnvironmentArgs(environment: Record<string, string>): string[] {
+  return Object.keys(environment)
+    .sort()
+    .flatMap((key) => ["--env-from-host", `${key}=BIODOME_MICROVM_ENV_${key}`]);
+}
+
+function microvmHostEnvironment(environment: Record<string, string>) {
+  return Object.fromEntries(
+    Object.entries(environment).map(([key, value]) => [`BIODOME_MICROVM_ENV_${key}`, value]),
+  );
+}
+
+export const waitForMicrovmReady = Effect.fn("waitForMicrovmReady")(function* (
+  probe: Effect.Effect<boolean, RuntimeError>,
+  description: string,
+  timeoutMs = 30_000,
+) {
+  yield* Effect.gen(function* () {
+    while (!(yield* probe)) yield* Effect.sleep("100 millis");
+  }).pipe(
+    Effect.timeoutOrElse({
+      duration: `${timeoutMs} millis`,
+      orElse: () =>
+        Effect.fail(
+          new RuntimeError({ message: `microVM readiness timed out waiting for ${description}` }),
+        ),
+    }),
+  );
+});
 
 export const microvmDriver: RuntimeDriver &
   AvailableDriver &
@@ -238,101 +301,157 @@ export const microvmDriver: RuntimeDriver &
   },
 
   start(input: StartInput): Effect.Effect<DeploymentState, RuntimeError, EventStore> {
-    return Effect.gen(function* () {
-      const image = input.buildManifest.provider.image;
-      if (!image) {
-        return yield* new RuntimeError({
-          message: "microVM build manifest is missing its baked image identity",
+    return Effect.suspend(() => {
+      let ownsSandbox = false;
+      return Effect.gen(function* () {
+        const image = input.buildManifest.provider.image;
+        if (!image) {
+          return yield* new RuntimeError({
+            message: "microVM build manifest is missing its baked image identity",
+          });
+        }
+        const user = workloadUser(input.plan);
+        const environment = yield* Effect.try({
+          try: () => microvmEnvironment(input.plan),
+          catch: toRuntimeError,
         });
-      }
-      const user = workloadUser(input.plan);
-      const network = mergeMicrovmNetwork(
-        options(input.target).network,
-        input.executionPlan?.task.network,
-      );
-      const policyPath = join(input.outputDir, "microvm-network.json");
-      // The runtime's own `wait` blocks create, which would deadlock: services
-      // start only after the workspace is uploaded. The driver waits instead.
-      const policy = {
-        egress: network.egress,
-        ingress: network.ingress.map(({ wait: _wait, ...rule }) => rule),
-      };
-      writeFileSync(policyPath, JSON.stringify(policy, null, 2));
-      yield* runProcess({ command: microvmBin(), args: ["rm", input.deploymentId] }).pipe(
-        // rm is idempotent; a real cleanup failure must not be hidden.
-        Effect.mapError(
-          (error) =>
-            new RuntimeError({ message: `Cannot clear sandbox before start: ${error.message}` }),
-        ),
-      );
-      yield* runProcess({
-        command: microvmBin(),
-        args: buildMicrovmCreateArgs(input.deploymentId, image, policyPath),
-        cwd: input.rootDir,
-      });
-      yield* runProcess({
-        command: microvmBin(),
-        args: buildMicrovmPushArgs(
-          input.deploymentId,
-          options(input.target).workspacePath ?? input.rootDir,
-          user,
-        ),
-        cwd: input.rootDir,
-      });
-      // Start the image's supervised processes only after the workspace exists.
-      yield* runProcess({
-        command: microvmBin(),
-        args: [
-          "exec",
-          input.deploymentId,
-          "--cwd",
-          "/",
-          "--",
-          "sh",
-          "-c",
-          "if [ -x /etc/sbx/entrypoint.sh ]; then nohup /etc/sbx/entrypoint.sh >/var/log/entrypoint.log 2>&1 & fi",
-        ],
-        cwd: input.rootDir,
-      });
-      const mappings = yield* captureCommandOutput({
-        command: microvmBin(),
-        args: ["ports", input.deploymentId, "--json"],
-        cwd: input.rootDir,
-      });
-      const ports = JSON.parse(mappings) as Array<{
-        guest_port: number;
-        host_port: number;
-        bind: string;
-      }>;
-      if (network.ingress.some((rule) => rule.wait)) {
-        const waiting = network.ingress.filter((candidate) => candidate.wait === true);
-        for (const rule of waiting) {
-          const mapping = ports.find((candidate) => candidate.guest_port === rule.port);
-          if (!mapping) continue;
-          const deadline = Date.now() + 30_000;
-          while (Date.now() < deadline) {
-            const probe = yield* captureCommandOutput({
-              command: "sh",
+        const env = microvmHostEnvironment(environment);
+        const network = mergeMicrovmNetwork(
+          options(input.target).network,
+          input.executionPlan?.task.network,
+        );
+        const policyPath = join(input.outputDir, "microvm-network.json");
+        // The runtime's own `wait` blocks create, which would deadlock: services
+        // start only after the workspace is uploaded. The driver waits instead.
+        const policy = {
+          egress: network.egress,
+          ingress: network.ingress.map(({ wait: _wait, ...rule }) => rule),
+        };
+        writeFileSync(policyPath, JSON.stringify(policy, null, 2));
+        yield* runProcess({ command: microvmBin(), args: ["rm", input.deploymentId] }).pipe(
+          // rm is idempotent; a real cleanup failure must not be hidden.
+          Effect.mapError(
+            (error) =>
+              new RuntimeError({ message: `Cannot clear sandbox before start: ${error.message}` }),
+          ),
+        );
+        ownsSandbox = true;
+        yield* runProcess({
+          command: microvmBin(),
+          args: buildMicrovmCreateArgs(input.deploymentId, image, policyPath),
+          cwd: input.rootDir,
+        });
+        yield* runProcess({
+          command: microvmBin(),
+          args: buildMicrovmPushArgs(
+            input.deploymentId,
+            options(input.target).workspacePath ?? input.rootDir,
+            user,
+          ),
+          cwd: input.rootDir,
+        });
+        // Start the image's supervised processes only after the workspace exists.
+        yield* runProcess({
+          command: microvmBin(),
+          args: [
+            "exec",
+            input.deploymentId,
+            ...microvmEnvironmentArgs(environment),
+            "--cwd",
+            "/",
+            "--",
+            "sh",
+            "-c",
+            'if [ -x /etc/sbx/entrypoint.sh ]; then rm -f /run/biodome-entrypoint.exit; nohup sh -c \'/etc/sbx/entrypoint.sh; code=$?; echo "$code" > /run/biodome-entrypoint.exit; exit "$code"\' >/var/log/entrypoint.log 2>&1 </dev/null & fi',
+          ],
+          cwd: input.rootDir,
+          env,
+        });
+        if (needsStartupScript(input.plan)) {
+          const healthcheck = `${runtimeLayout(input.rootDir, input.target.name).container.healthchecks}/all.sh`;
+          yield* waitForMicrovmReady(
+            captureProcess({
+              command: microvmBin(),
               args: [
+                "exec",
+                input.deploymentId,
+                ...microvmEnvironmentArgs(environment),
+                "--timeout-ms",
+                "3000",
+                "--",
+                "sh",
                 "-c",
-                `curl -fsS --max-time 1 http://127.0.0.1:${mapping.host_port}/ >/dev/null 2>&1`,
+                `if [ -f /run/biodome-entrypoint.exit ]; then tail -c 4096 /var/log/entrypoint.log >&2; exit 3; fi; sh ${shellQuote(healthcheck)}`,
               ],
-            }).pipe(Effect.result);
-            if (probe._tag === "Success") break;
-            yield* Effect.sleep("100 millis");
+              env,
+            }).pipe(
+              Effect.flatMap((result) =>
+                result.exitCode === 3
+                  ? Effect.fail(
+                      new RuntimeError({
+                        message:
+                          "microVM entrypoint exited before application readiness; see /var/log/entrypoint.log",
+                      }),
+                    )
+                  : Effect.succeed(result.exitCode === 0),
+              ),
+            ),
+            "application health checks",
+          );
+        }
+        const mappings = yield* captureCommandOutput({
+          command: microvmBin(),
+          args: ["ports", input.deploymentId, "--json"],
+          cwd: input.rootDir,
+        });
+        const ports = JSON.parse(mappings) as Array<{
+          guest_port: number;
+          host_port: number;
+          bind: string;
+        }>;
+        if (network.ingress.some((rule) => rule.wait)) {
+          const waiting = network.ingress.filter((candidate) => candidate.wait === true);
+          for (const rule of waiting) {
+            const mapping = ports.find((candidate) => candidate.guest_port === rule.port);
+            if (!mapping) {
+              return yield* new RuntimeError({
+                message: `microVM did not allocate ingress for guest port ${rule.port}`,
+              });
+            }
+            yield* waitForMicrovmReady(
+              // Ingress is TCP, not necessarily HTTP. Probe inside the guest;
+              // the host listener itself accepts even before the service is up.
+              captureProcess({
+                command: microvmBin(),
+                args: ["probe", input.deploymentId, "--port", String(rule.port)],
+              }).pipe(Effect.map((result) => result.exitCode === 0)),
+              `guest TCP port ${rule.port}`,
+            );
           }
         }
-      }
-      const resourceIds: Record<string, string> = { sandbox: input.deploymentId, image };
-      for (const mapping of ports) {
-        resourceIds[`ingress.${mapping.guest_port}`] = `${mapping.bind}:${mapping.host_port}`;
-      }
-      return {
-        driver: "microvm",
-        deploymentId: input.deploymentId,
-        resourceIds,
-        createdAt: new Date().toISOString(),
-      };
+        const resourceIds: Record<string, string> = { sandbox: input.deploymentId, image };
+        for (const mapping of ports) {
+          resourceIds[`ingress.${mapping.guest_port}`] = `${mapping.bind}:${mapping.host_port}`;
+        }
+        return {
+          driver: "microvm",
+          deploymentId: input.deploymentId,
+          resourceIds,
+          createdAt: new Date().toISOString(),
+        };
+      }).pipe(
+        Effect.onError(() =>
+          ownsSandbox
+            ? runProcess({ command: microvmBin(), args: ["rm", input.deploymentId] }).pipe(
+                Effect.catch((error) =>
+                  Effect.logWarning(
+                    `microVM startup rollback failed; native state retained for retry: ${error.message}`,
+                  ),
+                ),
+              )
+            : Effect.void,
+        ),
+      );
     });
   },
 
@@ -347,16 +466,24 @@ export const microvmDriver: RuntimeDriver &
   exec(
     input: RuntimeOperationInput & { command: string[]; timeoutMs?: number },
   ): Effect.Effect<CommandResult, RuntimeError, EventStore> {
-    return captureTimedExec({
-      command: microvmBin(),
-      args: buildMicrovmExecArgs(
-        input.deploymentId,
-        input.command,
-        workloadUser(input.plan),
-        input.timeoutMs,
-      ),
-      cwd: input.rootDir,
-      timeoutMs: input.timeoutMs,
+    return Effect.gen(function* () {
+      const environment = yield* Effect.try({
+        try: () => microvmEnvironment(input.plan),
+        catch: toRuntimeError,
+      });
+      return yield* captureTimedExec({
+        command: microvmBin(),
+        args: buildMicrovmExecArgs(
+          input.deploymentId,
+          input.command,
+          workloadUser(input.plan),
+          input.timeoutMs,
+          environment,
+        ),
+        cwd: input.rootDir,
+        timeoutMs: input.timeoutMs,
+        env: microvmHostEnvironment(environment),
+      });
     });
   },
 

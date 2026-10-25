@@ -44,7 +44,7 @@
     "microvm:rootfs": "bash runtime/microvm/bench/build-rootfs.sh",
     "microvm:test": "go -C runtime/microvm test -race ./...",
     "microvm:smoke": "python3 runtime/microvm/bench/check-isolation.py",
-    "microvm:test:integration": "BIODOME_MICROVM_INTEGRATION=1 vitest run --config vitest.integration.config.ts src/tests/integration/microvm-isolated.test.ts",
+    "microvm:test:integration": "BIODOME_MICROVM_INTEGRATION=1 vitest run --config vitest.integration.config.ts src/tests/integration/microvm-isolated.test.ts src/tests/integration/microvm-application.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "keywords": [

@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { fileURLToPath } from "node:url";
+import { Effect } from "effect";
+import { createPlan } from "../../core/plan.js";
+import { RuntimeError } from "../../core/errors.js";
 import { capabilitiesOf } from "../../core/capabilities.js";
 import type { ExecutionPlan } from "../../orchestration/execution-plan.js";
 import { validateCompatibility } from "../../orchestration/compatibility.js";
@@ -11,6 +14,9 @@ import {
   mergeMicrovmNetwork,
   microvmDriver,
   microvmBin,
+  microvmEnvironment,
+  microvmEnvironmentArgs,
+  waitForMicrovmReady,
 } from "../../runtime/microvm.js";
 
 function plan(overrides: Partial<ExecutionPlan["task"]> = {}): ExecutionPlan {
@@ -41,6 +47,80 @@ function plan(overrides: Partial<ExecutionPlan["task"]> = {}): ExecutionPlan {
 }
 
 describe("microVM runtime driver", () => {
+  it("forwards literal/profile values and only declared host references at runtime", () => {
+    const p = createPlan("environment");
+    p.runtime.environment = { VITE_CONVEX_URL: "http://127.0.0.1:3210", SHARED: "baseline" };
+    p.runtime.envVars = [
+      { key: "SHARED", scope: "runtime", value: "profile" },
+      { key: "TOKEN", scope: "runtime", from: { env: "HOST_TOKEN" }, required: true },
+      { key: "FALLBACK", scope: "both", from: { env: "EMPTY" }, default: "default" },
+      { key: "OPTIONAL", scope: "runtime", from: { env: "MISSING" } },
+      { key: "BUILD_ONLY", scope: "build", value: "excluded" },
+    ];
+    const values = microvmEnvironment(p, {
+      HOST_TOKEN: "sensitive\nvalue=$literal",
+      EMPTY: "",
+      UNDECLARED: "excluded",
+    });
+    expect(values).toEqual({
+      VITE_CONVEX_URL: "http://127.0.0.1:3210",
+      SHARED: "profile",
+      TOKEN: "sensitive\nvalue=$literal",
+      FALLBACK: "default",
+      OPTIONAL: "",
+    });
+    const args = buildMicrovmExecArgs("demo", ["true"], "biodome", undefined, values);
+    expect(args).toContain("TOKEN=BIODOME_MICROVM_ENV_TOKEN");
+    expect(args.join(" ")).not.toContain("sensitive");
+    expect(microvmEnvironmentArgs({ HOME: "/guest/home", PATH: "/guest/bin" })).toEqual([
+      "--env-from-host",
+      "HOME=BIODOME_MICROVM_ENV_HOME",
+      "--env-from-host",
+      "PATH=BIODOME_MICROVM_ENV_PATH",
+    ]);
+  });
+
+  it("fails clearly on missing required references and unsupported AWS secrets", () => {
+    const p = createPlan("environment");
+    p.runtime.envVars = [
+      { key: "TOKEN", scope: "runtime", from: { env: "HOST_TOKEN" }, required: true },
+    ];
+    expect(() => microvmEnvironment(p, {})).toThrow(/HOST_TOKEN.*required/);
+    p.runtime.envVars = [
+      {
+        key: "TOKEN",
+        scope: "runtime",
+        from: { secretArn: "arn:aws:ssm:us-east-1:123456789012:parameter/test" },
+      },
+    ];
+    expect(() => microvmEnvironment(p, {})).toThrow(/cannot resolve AWS secret ARN/);
+  });
+
+  it("waits for readiness rather than accepting the first unsuccessful probe", async () => {
+    let attempts = 0;
+    await Effect.runPromise(
+      waitForMicrovmReady(
+        Effect.sync(() => ++attempts === 2),
+        "fixture",
+        1000,
+      ),
+    );
+    expect(attempts).toBe(2);
+  });
+
+  it("fails closed on readiness timeout and propagates terminal startup failure", async () => {
+    await expect(
+      Effect.runPromise(waitForMicrovmReady(Effect.succeed(false), "TCP port 8080", 10)),
+    ).rejects.toThrow(/readiness timed out.*TCP port 8080/);
+    await expect(
+      Effect.runPromise(
+        waitForMicrovmReady(
+          Effect.fail(new RuntimeError({ message: "entrypoint exited" })),
+          "fixture",
+        ),
+      ),
+    ).rejects.toThrow(/entrypoint exited/);
+  });
   it("finds the bundled runtime without depending on the caller's working directory", () => {
     vi.stubEnv("BIODOME_MICROVM_BIN", undefined);
     try {

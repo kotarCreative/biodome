@@ -77,6 +77,7 @@ export interface ExecCaptureOptions {
   readonly command: string;
   readonly args: string[];
   readonly cwd?: string;
+  readonly env?: Record<string, string>;
   /**
    * Enforced by prefixing the command with GNU `timeout` (see
    * execArgsWithTimeout). While set, stdio is not attached to the terminal.
@@ -97,6 +98,7 @@ export function captureTimedExec(
       command: options.command,
       args: options.args,
       cwd: options.cwd,
+      env: options.env,
       stdin: options.timeoutMs === undefined ? "inherit" : "ignore",
     });
     return {

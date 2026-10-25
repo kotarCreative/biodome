@@ -39,7 +39,16 @@ The driver advertises `lifecycle.build`, `lifecycle.start`, `lifecycle.stop`,
 - `/workspace`, `/tmp`, `/var/log`, and the runtime user's home are tmpfs inside
   the guest. Each fork gets a private copy-on-write view of the snapshot, so
   writes are isolated and discarded with the sandbox.
+- Imported dependencies and home contents seed those writable views before the
+  snapshot is baked. Uploads merge with the image-borne workspace; `/dev/shm` is
+  private writable tmpfs for browsers. Dependency data counts against guest RAM.
 - The root filesystem is a shared read-only ext4 image baked from the dev image.
+- Image environment and working directory are preserved. Declared runtime/profile
+  variables are injected into entrypoint/hook/action execution; resolved host
+  references stay out of argv, snapshots, manifests, and generated files.
+- Startup waits for generated application health checks and requested guest TCP
+  readiness. Entrypoint failure, missing port mappings, and readiness expiry fail
+  startup instead of reporting a healthy VM.
 
 ## Networking
 

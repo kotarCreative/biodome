@@ -31,3 +31,23 @@ starting. The steady-state probe interval still follows the declared process
 health checks, so this does not add continuous per-second probing forever.
 `start_interval` requires Docker Engine 25 or newer; older engines ignore or
 reject the field, so keep the declared `interval` as the compatible fallback.
+
+## Local microVM qualification
+
+After preparing the native runtime and guest assets, run:
+
+```bash
+npm run microvm:test
+npm run microvm:smoke
+npm run microvm:test:integration
+```
+
+The opt-in integration command requires Linux/KVM, Docker, Firecracker, the guest
+kernel and rootfs build prerequisites documented in `runtime/microvm/README.md`.
+The Alpine fixture owns concurrent execution, evidence, command failure, timeout
+and teardown. `src/tests/integration/microvm-application.test.ts` also builds and
+imports a real Node application image: it verifies installed dependencies, private
+writable caches/home/shared memory, image/runtime environment, offline localhost
+resolution, image working directory, supervised readiness, concurrent mutations,
+and failed-hook rollback. Its imported images/snapshots use a disposable disk-backed
+directory under the user's cache instead of RAM-backed `/tmp`.
