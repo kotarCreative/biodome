@@ -25,7 +25,7 @@ STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 tar xzf "$ALPINE_TGZ" -C "$STAGE"
 install -D -m0755 "$ASSETS/guest-agent" "$STAGE/usr/bin/guest-agent"
-mkdir -p "$STAGE/workspace" "$STAGE/root" "$STAGE/tmp" "$STAGE/run"
+mkdir -p "$STAGE/workspace" "$STAGE/home" "$STAGE/root" "$STAGE/tmp" "$STAGE/run"
 
 install -m0755 "$ROOT/guest/sbx-init.sh" "$STAGE/sbx-init"
 mkdir -p "$STAGE/usr/local/bin"

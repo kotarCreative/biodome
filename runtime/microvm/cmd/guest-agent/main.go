@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"os/user"
@@ -47,6 +48,7 @@ type request struct {
 	// configure
 	Egress       bool  `json:"egress,omitempty"`
 	IngressPorts []int `json:"ingress_ports,omitempty"`
+	Port         int   `json:"port,omitempty"`
 }
 
 type response struct {
@@ -60,6 +62,9 @@ type response struct {
 }
 
 func main() {
+	if err := loadImageEnvironment("/etc/sbx/environment.json"); err != nil {
+		log.Fatal(err)
+	}
 	bringUpLoopback()
 	port := uint32(5000)
 	if len(os.Args) > 1 {
@@ -138,9 +143,43 @@ func handle(req request) response {
 	case "configure":
 		configureNetwork(req.Egress, req.IngressPorts)
 		return response{ID: req.ID, Exit: 0}
+	case "probe":
+		if req.Port < 1 || req.Port > 65535 {
+			return response{ID: req.ID, Exit: 1}
+		}
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(req.Port)), time.Second)
+		if err != nil {
+			return response{ID: req.ID, Exit: 1}
+		}
+		conn.Close()
+		return response{ID: req.ID, Exit: 0}
 	default:
 		return response{ID: req.ID, Err: "unknown op: " + req.Op, Exit: -1}
 	}
+}
+
+func loadImageEnvironment(path string) error {
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil
+	} // bare Alpine fixture
+	if err != nil {
+		return err
+	}
+	var environment []string
+	if err := json.Unmarshal(data, &environment); err != nil {
+		return err
+	}
+	for _, pair := range environment {
+		key, value, ok := strings.Cut(pair, "=")
+		if !ok {
+			return fmt.Errorf("invalid image environment entry")
+		}
+		if err := os.Setenv(key, value); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func runExec(req request) response {
@@ -173,10 +212,6 @@ func runExec(req request) response {
 	for _, kv := range egressEnv() {
 		cmd.Env = append(cmd.Env, kv)
 	}
-	for k, v := range req.Env {
-		cmd.Env = append(cmd.Env, k+"="+v)
-	}
-
 	if req.User != "" && req.User != "root" && req.User != "0" {
 		uid, gid, home, err := resolveUser(req.User)
 		if err != nil {
@@ -189,6 +224,9 @@ func runExec(req request) response {
 		if cmd.Dir == "" {
 			cmd.Dir = home
 		}
+	}
+	for k, v := range req.Env {
+		cmd.Env = append(cmd.Env, k+"="+v)
 	}
 
 	var out, errb bytes.Buffer
@@ -271,7 +309,14 @@ func runPut(req request) response {
 	// The tar contains the directory's contents, not its root entry. Without
 	// this the workload user cannot create new files directly in /workspace.
 	if req.Chown != "" {
-		if err := os.Chown(dest, uid, gid); err != nil {
+		// Include image-seeded dependencies, not just entries in the upload. A
+		// rootless Docker export cannot preserve their host staging ownership.
+		if err := filepath.Walk(dest, func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+			return os.Lchown(path, uid, gid)
+		}); err != nil {
 			return response{ID: req.ID, Err: err.Error(), Exit: -1}
 		}
 	}

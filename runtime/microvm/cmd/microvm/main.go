@@ -15,6 +15,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -71,7 +72,8 @@ func usage() {
 usage:
   microvm create <name> [--mem MiB] [--vcpu N] [--network policy.json]
   microvm create <name> --image <image>          fork from a baked image
-  microvm exec <name> [--user U] [--cwd DIR] [--env K=V] -- <cmd...>
+  microvm exec <name> [--user U] [--cwd DIR] [--env K=V] [--env-from-host K=VAR] -- <cmd...>
+  microvm probe <name> --port P                check guest TCP readiness
   microvm shell <name>
   microvm snapshot <name> [--out DIR]
   microvm fork <name> --snapshot DIR
@@ -125,14 +127,37 @@ func positional(args []string) []string {
 	return out
 }
 
-func envPairs(args []string) map[string]string {
+var environmentName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+func envPairs(args []string) (map[string]string, error) {
+	// Guest command flags after -- are never runtime options.
+	for i, arg := range args {
+		if arg == "--" {
+			args = args[:i]
+			break
+		}
+	}
 	env := map[string]string{}
 	for _, kv := range allFlags(args, "--env") {
 		if i := strings.IndexByte(kv, '='); i > 0 {
 			env[kv[:i]] = kv[i+1:]
 		}
 	}
-	return env
+	for _, ref := range allFlags(args, "--env-from-host") {
+		key, source, ok := strings.Cut(ref, "=")
+		if !ok {
+			source = key
+		}
+		if !environmentName.MatchString(key) || !environmentName.MatchString(source) {
+			return nil, fmt.Errorf("invalid environment reference name")
+		}
+		value, exists := os.LookupEnv(source)
+		if !exists {
+			return nil, fmt.Errorf("environment reference %q is not set", source)
+		}
+		env[key] = value
+	}
+	return env, nil
 }
 
 func commandAfterDash(args []string) []string {
@@ -471,7 +496,17 @@ func main() {
 				timeout = time.Duration(n) * time.Millisecond
 			}
 		}
-		die(cmdExec(p[0], commandAfterDash(args), user, cwd, envPairs(args), timeout))
+		env, err := envPairs(args)
+		die(err)
+		die(cmdExec(p[0], commandAfterDash(args), user, cwd, env, timeout))
+	case "probe":
+		p := positional(args)
+		if len(p) < 1 {
+			die(fmt.Errorf("probe requires a sandbox"))
+		}
+		v, err := attach(p[0])
+		die(err)
+		die(v.Probe(intFlag(args, "--port", 0)))
 	case "shell":
 		p := positional(args)
 		die(cmdShell(p[0]))
@@ -572,9 +607,19 @@ func cmdAgentHash() error {
 	}
 	defer f.Close()
 	h := sha256.New()
+	// Version the imported-image layout (seeded paths, environment and hosts).
+	h.Write([]byte("biodome-image-v3\x00"))
 	if _, err := io.Copy(h, f); err != nil {
 		return err
 	}
+	// Guest initialization is part of the image contract too. A home/workspace
+	// mount fix must not silently reuse an older baked snapshot.
+	init, err := os.ReadFile(filepath.Join(repoRoot(), "guest", "sbx-init.sh"))
+	if err != nil {
+		return err
+	}
+	h.Write([]byte("\x00sbx-init\x00"))
+	h.Write(init)
 	fmt.Println(hex.EncodeToString(h.Sum(nil)))
 	return nil
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/tar"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -41,33 +42,60 @@ func loadImage(name string) (*imageMeta, error) {
 	return &m, nil
 }
 
-func dockerImageConfig(ref string) (entrypoint, cmd []string, user string, digest string, err error) {
+type dockerConfig struct {
+	Entrypoint []string `json:"Entrypoint"`
+	Cmd        []string `json:"Cmd"`
+	User       string   `json:"User"`
+	Env        []string `json:"Env"`
+	WorkingDir string   `json:"WorkingDir"`
+}
+
+func dockerImageConfig(ref string) (dockerConfig, string, error) {
 	out, err := exec.Command("docker", "image", "inspect", "--format", "{{.Id}} {{json .Config}}", ref).Output()
 	if err != nil {
 		pull := exec.Command("docker", "pull", ref)
 		pull.Stdout, pull.Stderr = os.Stdout, os.Stderr
 		if perr := pull.Run(); perr != nil {
-			return nil, nil, "", "", fmt.Errorf("pull docker image %s: %w", ref, perr)
+			return dockerConfig{}, "", fmt.Errorf("pull docker image %s: %w", ref, perr)
 		}
 		out, err = exec.Command("docker", "image", "inspect", "--format", "{{.Id}} {{json .Config}}", ref).Output()
 		if err != nil {
-			return nil, nil, "", "", fmt.Errorf("inspect docker image %s: %w", ref, err)
+			return dockerConfig{}, "", fmt.Errorf("inspect docker image %s: %w", ref, err)
 		}
 	}
 	parts := strings.SplitN(strings.TrimSpace(string(out)), " ", 2)
 	if len(parts) != 2 {
-		return nil, nil, "", "", fmt.Errorf("unexpected docker inspect output")
+		return dockerConfig{}, "", fmt.Errorf("unexpected docker inspect output")
 	}
-	digest = parts[0]
-	var c struct {
-		Entrypoint []string `json:"Entrypoint"`
-		Cmd        []string `json:"Cmd"`
-		User       string   `json:"User"`
-	}
+	var c dockerConfig
 	if err := json.Unmarshal([]byte(parts[1]), &c); err != nil {
-		return nil, nil, "", "", err
+		return dockerConfig{}, "", err
 	}
-	return c.Entrypoint, c.Cmd, c.User, digest, nil
+	return c, parts[0], nil
+}
+
+// Preserve image-borne dependencies and user homes before mounting their private
+// tmpfs views. Init seeds these once before baking the copy-on-write snapshot.
+func prepareWritableState(staging string) error {
+	seed := filepath.Join(staging, "etc/sbx/seed")
+	if err := os.MkdirAll(seed, 0o755); err != nil {
+		return err
+	}
+	for _, name := range []string{"workspace", "home", "root"} {
+		source := filepath.Join(staging, name)
+		if _, err := os.Lstat(source); os.IsNotExist(err) {
+			continue
+		} else if err != nil {
+			return err
+		}
+		if err := os.Rename(source, filepath.Join(seed, name)); err != nil {
+			return err
+		}
+		if err := os.Mkdir(source, 0o755); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func shellQuote(parts []string) string {
@@ -109,11 +137,11 @@ func cmdImageImport(ref, name string, memMiB, vcpus int) error {
 	}
 	initScript := filepath.Join(repoRoot(), "guest", "sbx-init.sh")
 
-	entrypoint, cmd, imageUser, digest, err := dockerImageConfig(ref)
+	imageConfig, digest, err := dockerImageConfig(ref)
 	if err != nil {
 		return err
 	}
-	argv := append(append([]string{}, entrypoint...), cmd...)
+	argv := append(append([]string{}, imageConfig.Entrypoint...), imageConfig.Cmd...)
 
 	fmt.Printf("importing %s -> image %q\n", ref, name)
 	cidOut, err := exec.Command("docker", "create", ref).Output()
@@ -153,8 +181,18 @@ func cmdImageImport(ref, name string, memMiB, vcpus int) error {
 	if err := os.MkdirAll(filepath.Join(staging, "etc/sbx"), 0o755); err != nil {
 		return err
 	}
+	if err := writeJSON(filepath.Join(staging, "etc/sbx/environment.json"), imageConfig.Env); err != nil {
+		return err
+	}
+	if err := prepareWritableState(staging); err != nil {
+		return fmt.Errorf("prepare writable state: %w", err)
+	}
 	if len(argv) > 0 {
-		script := "#!/bin/sh\nexec " + shellQuote(argv) + " \"$@\"\n"
+		cwd := imageConfig.WorkingDir
+		if cwd == "" {
+			cwd = "/"
+		}
+		script := "#!/bin/sh\ncd " + shellQuote([]string{cwd}) + " || exit 1\nexec " + shellQuote(argv) + " \"$@\"\n"
 		if err := os.WriteFile(filepath.Join(staging, "etc/sbx/entrypoint.sh"), []byte(script), 0o755); err != nil {
 			return err
 		}
@@ -165,7 +203,7 @@ func cmdImageImport(ref, name string, memMiB, vcpus int) error {
 		_ = os.MkdirAll(filepath.Join(staging, d), 0o755)
 	}
 
-	runtimeUser := imageUser
+	runtimeUser := imageConfig.User
 	if runtimeUser == "" {
 		runtimeUser = "root"
 	}
@@ -178,6 +216,11 @@ func cmdImageImport(ref, name string, memMiB, vcpus int) error {
 	// DNS goes through the guest shim, which forwards to the host resolver.
 	_ = os.MkdirAll(filepath.Join(staging, "etc"), 0o755)
 	if err := os.WriteFile(filepath.Join(staging, "etc/resolv.conf"), []byte("nameserver 127.0.0.1\n"), 0o644); err != nil {
+		return err
+	}
+	// Docker's generated hosts file is a mount and is absent from docker export.
+	// Offline guests still need libc/Node/Chromium to resolve localhost locally.
+	if err := os.WriteFile(filepath.Join(staging, "etc/hosts"), []byte("127.0.0.1 localhost sandbox\n::1 ip6-localhost ip6-loopback\n"), 0o644); err != nil {
 		return err
 	}
 
@@ -202,7 +245,9 @@ func cmdImageImport(ref, name string, memMiB, vcpus int) error {
 	_ = os.Chmod(rootfs, 0o644)
 
 	// Boot once so the image's entrypoint can settle, then checkpoint.
-	vmName := "image-" + sanitizeID(name)
+	// Profile/image names can exceed the Unix socket path limit during baking.
+	identity := sha256.Sum256([]byte(name))
+	vmName := fmt.Sprintf("image-%x", identity[:12])
 	_ = cmdRm(vmName)
 	fmt.Printf("booting image and baking snapshot (%d MiB, %d vcpu)\n", memMiB, vcpus)
 	if err := createFromRootfs(vmName, rootfs, memMiB, vcpus); err != nil {
@@ -248,19 +293,6 @@ func homeForUser(staging, user string) string {
 		}
 	}
 	return ""
-}
-
-func sanitizeID(s string) string {
-	out := make([]rune, 0, len(s))
-	for _, r := range s {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-':
-			out = append(out, r)
-		default:
-			out = append(out, '-')
-		}
-	}
-	return string(out)
 }
 
 func snapshotAttached(name, dir string) (int64, error) {

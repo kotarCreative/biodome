@@ -62,6 +62,26 @@ Move a workspace in and out without a shared mount:
 ./bin/microvm pull app results/report.json ./out
 ```
 
+Image imports retain Docker's environment and working directory. Image-borne
+workspace dependencies and user homes are seeded into private writable memory
+before the warm snapshot is baked; uploads merge into that workspace rather than
+hiding installed dependencies. `/dev/shm` is private and writable for browsers.
+These paths consume guest RAM, so size the VM for both dependencies and the task.
+
+Declared Biodome runtime/profile variables reach the entrypoint, hooks and action
+commands. Host references are resolved only when starting/executing, never baked
+into snapshots or written to generated files. The native CLI can pass a value
+without putting it in argv:
+
+```bash
+./bin/microvm exec app --env-from-host TOKEN=MY_TEST_TOKEN -- node check.mjs
+./bin/microvm probe app --port 3000
+```
+
+Biodome waits for generated application health checks and requested guest TCP
+readiness before returning from startup. Entrypoint failures and readiness
+timeouts fail startup instead of reporting a usable environment.
+
 ## Networking
 
 `network: { egress, ingress }` is a per-sandbox policy; an empty list means that
@@ -155,5 +175,7 @@ forks in 120 ms, ~12 MiB PSS per idle clone, 0.5 ms exec RPC.
 
 UDP egress beyond DNS, TLS termination, stable host ports across restarts,
 durable per-sandbox disk, and a long-lived daemon API (the CLI pays
-process-startup cost per call). The guest-agent hash participates in Biodome's
-image identity so agent changes select a fresh image.
+process-startup cost per call). The guest-agent/init hash and image-layout version
+participate in Biodome's image identity so guest changes select a fresh image.
+Rebuild the native runtime, guest assets and target image when updating from older
+snapshots.

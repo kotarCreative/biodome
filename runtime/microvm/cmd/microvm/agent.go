@@ -15,21 +15,22 @@ import (
 )
 
 type req struct {
-	ID        int               `json:"id"`
-	Op        string            `json:"op,omitempty"`
-	Cmd       []string          `json:"cmd,omitempty"`
-	Cwd       string            `json:"cwd,omitempty"`
-	Env       map[string]string `json:"env,omitempty"`
-	User      string            `json:"user,omitempty"`
-	TimeoutMS int               `json:"timeout_ms,omitempty"`
-	Dest      string            `json:"dest,omitempty"`
-	Paths     []string          `json:"paths,omitempty"`
-	Tar       string            `json:"tar,omitempty"`
-	UID       int               `json:"uid,omitempty"`
-	GID       int               `json:"gid,omitempty"`
-	Chown     string            `json:"chown,omitempty"`
-	Egress    bool              `json:"egress,omitempty"`
-	IngressPorts []int          `json:"ingress_ports,omitempty"`
+	ID           int               `json:"id"`
+	Op           string            `json:"op,omitempty"`
+	Cmd          []string          `json:"cmd,omitempty"`
+	Cwd          string            `json:"cwd,omitempty"`
+	Env          map[string]string `json:"env,omitempty"`
+	User         string            `json:"user,omitempty"`
+	TimeoutMS    int               `json:"timeout_ms,omitempty"`
+	Dest         string            `json:"dest,omitempty"`
+	Paths        []string          `json:"paths,omitempty"`
+	Tar          string            `json:"tar,omitempty"`
+	UID          int               `json:"uid,omitempty"`
+	GID          int               `json:"gid,omitempty"`
+	Chown        string            `json:"chown,omitempty"`
+	Egress       bool              `json:"egress,omitempty"`
+	IngressPorts []int             `json:"ingress_ports,omitempty"`
+	Port         int               `json:"port,omitempty"`
 }
 
 type resp struct {
@@ -198,6 +199,29 @@ func (v *vm) Configure(egress bool, ports []int) error {
 	}
 	if out.Err != "" {
 		return errors.New(out.Err)
+	}
+	return nil
+}
+
+// Probe checks the guest service, not the host proxy's always-open listener.
+func (v *vm) Probe(port int) error {
+	if port < 1 || port > 65535 {
+		return fmt.Errorf("invalid guest TCP port")
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.conn == nil {
+		if err := v.dial(); err != nil {
+			return err
+		}
+	}
+	v.seq++
+	out, err := v.roundTrip(req{ID: v.seq, Op: "probe", Port: port}, 2*time.Second)
+	if err != nil {
+		return err
+	}
+	if out.Exit != 0 {
+		return fmt.Errorf("guest TCP port %d is not ready", port)
 	}
 	return nil
 }
