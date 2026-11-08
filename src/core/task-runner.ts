@@ -2,7 +2,18 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { assertProfileManifest, assertProfileState } from "./profiles.js";
 import { Effect } from "effect";
-import { parseDuration, type Plan, type RuntimeTarget, type Task } from "./plan.js";
+import {
+  parseDuration,
+  taskArtifactPaths,
+  type Plan,
+  type RuntimeTarget,
+  type Task,
+} from "./plan.js";
+import {
+  createActionTimer,
+  readActionResult,
+  type ActionExecutionMetadata,
+} from "./action-result.js";
 import type { RuntimeDriver } from "../runtime/driver.js";
 import { runtimeLayout } from "../runtime/layout.js";
 import {
@@ -50,7 +61,7 @@ import {
 } from "./isolated-action.js";
 export { actionCommand } from "./action-command.js";
 
-export interface TaskResult {
+export interface TaskResult extends ActionExecutionMetadata {
   exitCode: number;
   outputDir: string;
   durationMs: number;
@@ -59,6 +70,8 @@ export interface TaskResult {
   cleanupFailed?: boolean;
   artifacts?: Array<{ path: string; sizeBytes: number; localPath: string }>;
 }
+
+export type TaskSnapshot = Omit<TaskResult, "exitCode"> & { exitCode?: number };
 
 export function shouldRunCleanup(policy: Task["cleanup"], exitCode: number): boolean {
   return policy === "always" || (policy === "on-success" && exitCode === 0);
@@ -280,6 +293,7 @@ function collectTaskArtifacts(
   commandInput: TaskCommandInput,
   paths: string[],
   bestEffort = false,
+  onCollected?: (artifact: Artifact) => void,
 ): Effect.Effect<Artifact[], RuntimeError, EventStore> {
   if (!supportsArtifacts(driver)) {
     return Effect.fail(
@@ -306,6 +320,7 @@ function collectTaskArtifacts(
       } else {
         for (const artifact of result.success) {
           collected.push(artifact);
+          onCollected?.(artifact);
           yield* store.emit("artifact.collected", artifact);
         }
       }
@@ -348,14 +363,9 @@ function createCleanupEffect(
           driver.stop({ ...context, state: validatedState }),
         );
       } catch (readError) {
-        if (context.isolated) {
-          return yield* new RuntimeError({
-            message: `Cannot validate isolated cleanup state: ${String(readError)}`,
-          });
-        }
-        yield* Effect.logWarning(
-          `Failed to read deployment state during cleanup: ${readError instanceof Error ? readError.message : String(readError)}`,
-        );
+        return yield* new RuntimeError({
+          message: `Cannot validate ${context.isolated ? "isolated " : ""}cleanup state: ${String(readError)}`,
+        });
       }
     }
     removeState(context.rootDir, context.target.name, stateDir);
@@ -417,7 +427,7 @@ export function executeTask(
   plan: Plan,
   driver: RuntimeDriver,
   executionPlan?: ExecutionPlan,
-  onPhase?: (phase: string) => Effect.Effect<void, RuntimeError>,
+  onPhase?: (phase: string, snapshot?: TaskSnapshot) => Effect.Effect<void, RuntimeError>,
   options: TaskExecutionOptions = {},
 ): Effect.Effect<TaskResult, RuntimeError, EventStore> {
   const deployment = plan.deployment;
@@ -432,9 +442,10 @@ export function executeTask(
   }
 
   const target = deployment.target;
+  const artifactPaths = taskArtifactPaths(task);
   const targetName = target.name;
   let outputDir = runtimeLayout(rootDir, targetName).host.root;
-  const startTime = Date.now();
+  const timer = createActionTimer();
   let context: TaskRunContext = {
     rootDir,
     outputDir,
@@ -447,6 +458,41 @@ export function executeTask(
   let evidenceInput: TaskCommandInput | undefined;
   let collectionAttempted = false;
   let cleanupFailed = false;
+  let cleanupFinished = false;
+  let collectedArtifacts: Artifact[] = [];
+  const rememberArtifact = (artifact: Artifact) => {
+    collectedArtifacts.push(artifact);
+  };
+  let metadata: ActionExecutionMetadata = {};
+  let resultAttempted = false;
+  const readResult = (artifacts: readonly Artifact[], strict: boolean) =>
+    Effect.gen(function* () {
+      if (!task.result || resultAttempted) return;
+      resultAttempted = true;
+      const store = yield* EventStore;
+      const artifact = artifacts.find((candidate) => candidate.path === task.result);
+      const parsed = yield* Effect.result(
+        Effect.try({
+          try: () => {
+            if (!artifact) throw new Error("result file was not collected");
+            return readActionResult(
+              artifact.localPath,
+              join(outputDir, "artifacts", store.runId),
+              store.runId,
+            );
+          },
+          catch: (error) =>
+            new RuntimeError({
+              message: `Invalid action result "${task.result}": ${String(error)}`,
+            }),
+        }),
+      );
+      if (parsed._tag === "Success") metadata = parsed.success;
+      else {
+        metadata = { resultError: parsed.failure.message };
+        if (strict) return yield* parsed.failure;
+      }
+    });
   const snapshotLogs = () =>
     Effect.gen(function* () {
       if (!evidenceInput || !supportsLogs(driver) || supportsJob(driver)) return;
@@ -463,25 +509,26 @@ export function executeTask(
         ).pipe(Effect.ignore);
       }
     });
-  const phase = (value: string) =>
+  const phase = (value: string, snapshot?: TaskSnapshot) =>
     Effect.gen(function* () {
+      timer.phase(value);
       const store = yield* EventStore;
       yield* store.emit(
         "action.phase",
         { phase: value, action: task.name },
         { runId: store.runId, target: targetName, provider: driver.id },
       );
-      if (onPhase) yield* onPhase(value);
+      if (onPhase) yield* onPhase(value, snapshot);
     });
 
   const runEffect = Effect.gen(function* () {
-    const cmd = actionCommand(task);
     yield* phase("preparing");
 
-    const driverOps = yield* ensureDriverCapabilities(driver, task.artifacts.length > 0);
+    const driverOps = yield* ensureDriverCapabilities(driver, artifactPaths.length > 0);
     const timeoutSeconds = parseDuration(task.timeout);
     const timeoutMs = timeoutSeconds * 1000;
     const store = yield* EventStore;
+    const cmd = actionCommand(task, store.runId);
     if (options.isolated) {
       const identity = isolatedActionIdentity(rootDir, targetName, store.runId);
       outputDir = identity.outputDir;
@@ -538,11 +585,11 @@ export function executeTask(
     const validationCommands = task.validationCommands ?? [];
     const execResult = yield* runCommand(
       cmd,
-      task.artifacts,
+      artifactPaths,
       usesOneShotJob ? validationCommands : undefined,
     );
 
-    const durationMs = Date.now() - startTime;
+    const durationMs = timer.snapshot().totalMs;
 
     if (execResult.timedOut) {
       yield* store.emit(
@@ -599,7 +646,7 @@ export function executeTask(
             target: targetName,
             driver: driver.id,
             task: task.name,
-            durationMs: Date.now() - startTime,
+            durationMs: timer.snapshot().totalMs,
             exitCode: validation.exitCode,
             error: reason,
           },
@@ -616,11 +663,19 @@ export function executeTask(
     }
 
     let taskArtifacts: Artifact[] | undefined;
-    if (task.artifacts.length > 0) {
+    if (artifactPaths.length > 0) {
       yield* phase("collecting");
       collectionAttempted = true;
-      taskArtifacts = yield* collectTaskArtifacts(driver, commandInput, task.artifacts);
+      taskArtifacts = yield* collectTaskArtifacts(
+        driver,
+        commandInput,
+        artifactPaths,
+        false,
+        rememberArtifact,
+      );
+      collectedArtifacts = taskArtifacts;
     }
+    yield* readResult(collectedArtifacts, true);
 
     yield* store.emit(
       "task.completed",
@@ -640,7 +695,8 @@ export function executeTask(
       exitCode: execResult.exitCode,
       outputDir,
       artifacts: taskArtifacts,
-      durationMs: Date.now() - startTime,
+      ...metadata,
+      durationMs: timer.snapshot().totalMs,
       stdout: execResult.stdout,
       stderr: execResult.stderr,
     };
@@ -651,12 +707,20 @@ export function executeTask(
       Effect.gen(function* () {
         const error =
           cause instanceof RuntimeError ? cause : new RuntimeError({ message: String(cause) });
-        let artifacts = error.artifacts ? [...error.artifacts] : [];
-        if (evidenceInput && !collectionAttempted && task.artifacts.length > 0) {
+        let artifacts = error.artifacts ? [...error.artifacts] : [...collectedArtifacts];
+        if (evidenceInput && !collectionAttempted && artifactPaths.length > 0) {
           yield* phase("collecting");
           collectionAttempted = true;
-          artifacts = yield* collectTaskArtifacts(driver, evidenceInput, task.artifacts, true);
+          artifacts = yield* collectTaskArtifacts(
+            driver,
+            evidenceInput,
+            artifactPaths,
+            true,
+            rememberArtifact,
+          );
         }
+        collectedArtifacts = artifacts;
+        yield* readResult(artifacts, false);
         yield* snapshotLogs();
         yield* phase(error.timedOut ? "timed-out" : "failed");
         return yield* new RuntimeError({
@@ -665,6 +729,7 @@ export function executeTask(
           exitCode: error.exitCode,
           timedOut: error.timedOut,
           artifacts,
+          ...metadata,
         });
       }),
     ),
@@ -674,21 +739,62 @@ export function executeTask(
     options.isolated && !ownsIsolated ? Effect.void : createCleanupEffect(context, driver),
   );
   const runCleanup = () =>
-    phase("cleaning-up").pipe(
-      Effect.ignore,
-      Effect.andThen(
-        suppressCleanupFailure(cleanup, task.name, targetName, () => {
-          cleanupFailed = true;
-        }),
-      ),
+    Effect.suspend(() =>
+      cleanupFinished
+        ? Effect.void
+        : phase("cleaning-up").pipe(
+            Effect.ignore,
+            Effect.andThen(
+              suppressCleanupFailure(cleanup, task.name, targetName, () => {
+                cleanupFailed = true;
+              }),
+            ),
+            Effect.tap(() =>
+              Effect.sync(() => {
+                cleanupFinished = true;
+              }),
+            ),
+          ),
     );
   return applyCleanupPolicy(
     withEvidence,
     runCleanup,
     options.isolated ? "always" : task.cleanup,
   ).pipe(
-    Effect.onInterrupt(() => (options.isolated ? runCleanup() : Effect.void)),
-    Effect.map((result) => ({ ...result, cleanupFailed })),
+    Effect.onInterrupt(() =>
+      Effect.gen(function* () {
+        const remaining = artifactPaths.filter(
+          (path) => !collectedArtifacts.some((artifact) => artifact.path === path),
+        );
+        if (evidenceInput && remaining.length > 0) {
+          yield* phase("collecting").pipe(Effect.ignore);
+          collectionAttempted = true;
+          yield* collectTaskArtifacts(
+            driver,
+            evidenceInput,
+            remaining,
+            true,
+            rememberArtifact,
+          ).pipe(Effect.orElseSucceed(() => []));
+        }
+        yield* readResult(collectedArtifacts, false).pipe(Effect.ignore);
+        yield* snapshotLogs().pipe(Effect.ignore);
+        if (options.isolated || task.cleanup === "always") yield* runCleanup();
+        const timings = timer.snapshot();
+        yield* phase("interrupted", {
+          outputDir,
+          durationMs: timings.totalMs,
+          timings,
+          artifacts: collectedArtifacts,
+          cleanupFailed,
+          ...metadata,
+        }).pipe(Effect.ignore);
+      }),
+    ),
+    Effect.map((result) => {
+      const timings = timer.snapshot();
+      return { ...result, durationMs: timings.totalMs, timings, cleanupFailed };
+    }),
     Effect.mapError(
       (error) =>
         new RuntimeError({
@@ -697,6 +803,9 @@ export function executeTask(
           exitCode: error.exitCode,
           timedOut: error.timedOut,
           artifacts: error.artifacts,
+          result: error.result,
+          resultError: error.resultError,
+          timings: timer.snapshot(),
           cleanupFailed,
         }),
     ),

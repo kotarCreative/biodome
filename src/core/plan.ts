@@ -76,6 +76,8 @@ export interface TaskSpec {
   intent: string;
   input?: Record<string, unknown>;
   outputs?: string[];
+  /** Workspace-relative JSON result document, automatically collected as a required output. */
+  result?: string;
   timeout?: string;
   cleanup?: "always" | "on-success" | "never";
   requiredServices?: string[];
@@ -105,6 +107,7 @@ export interface Task {
   intent: string;
   input: Record<string, unknown>;
   artifacts: string[];
+  result?: string;
   timeout: string;
   cleanup: "always" | "on-success" | "never";
   requiredServices?: string[];
@@ -120,6 +123,10 @@ export interface DeploymentPlan {
   target: RuntimeTarget;
   task?: Task;
   deploymentId: string;
+}
+
+export function taskArtifactPaths(task: Pick<Task, "artifacts" | "result">): string[] {
+  return [...new Set([...task.artifacts, ...(task.result ? [task.result] : [])])];
 }
 
 export type EnvScope = "build" | "runtime" | "both";
@@ -973,6 +980,7 @@ export const TaskSpecSchema = Schema.Struct({
   intent: Schema.String.check(Schema.isMinLength(1)),
   input: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
   outputs: Schema.optional(Schema.Array(Schema.String)),
+  result: Schema.optional(Schema.String.check(Schema.isMinLength(1))),
   timeout: Schema.optional(DurationSchema),
   cleanup: Schema.optional(CleanupSchema),
   requiredServices: Schema.optional(Schema.Array(Schema.String)),
@@ -1025,6 +1033,7 @@ export const TaskSchema = Schema.Struct({
   intent: TaskSpecSchema.fields.intent,
   input: Schema.Record(Schema.String, Schema.Unknown),
   artifacts: Schema.Array(Schema.String),
+  result: TaskSpecSchema.fields.result,
   timeout: Schema.String,
   cleanup: CleanupSchema,
   requiredServices: Schema.optional(Schema.Array(Schema.String)),

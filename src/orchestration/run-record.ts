@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { SourceRevision } from "./source.js";
+import type { ActionExecutionMetadata } from "../core/action-result.js";
 
 export const RUN_RECORD_VERSION = 1;
 
@@ -12,6 +13,7 @@ export const RUN_STATES = [
   "succeeded",
   "failed",
   "timed-out",
+  "interrupted",
   "cleaning-up",
   "complete",
 ] as const;
@@ -38,7 +40,7 @@ export interface RunAttempt {
   error?: string;
 }
 
-export interface RunRecord {
+export interface RunRecord extends ActionExecutionMetadata {
   version: typeof RUN_RECORD_VERSION;
   runId: string;
   task: string;
@@ -55,20 +57,21 @@ export interface RunRecord {
   source?: SourceRevision;
   profile?: { name: string; fingerprint: string };
   phase?: string;
-  outcome?: "succeeded" | "failed" | "timed-out";
+  outcome?: "succeeded" | "failed" | "timed-out" | "interrupted";
   cleanupStatus?: "completed" | "failed" | "not-requested";
 }
 
 const TRANSITIONS: Readonly<Record<RunState, readonly RunState[]>> = {
-  planned: ["preparing", "failed"],
-  preparing: ["ready", "failed", "cleaning-up"],
-  ready: ["executing", "cleaning-up", "failed"],
-  executing: ["collecting", "succeeded", "failed", "timed-out", "cleaning-up"],
-  collecting: ["succeeded", "failed", "timed-out", "cleaning-up"],
-  succeeded: ["cleaning-up", "complete"],
-  failed: ["cleaning-up", "complete"],
-  "timed-out": ["cleaning-up", "complete"],
-  "cleaning-up": ["complete", "failed"],
+  planned: ["preparing", "failed", "interrupted"],
+  preparing: ["ready", "failed", "cleaning-up", "interrupted"],
+  ready: ["executing", "cleaning-up", "failed", "interrupted"],
+  executing: ["collecting", "succeeded", "failed", "timed-out", "cleaning-up", "interrupted"],
+  collecting: ["succeeded", "failed", "timed-out", "cleaning-up", "interrupted"],
+  succeeded: ["cleaning-up", "complete", "interrupted"],
+  failed: ["cleaning-up", "complete", "interrupted"],
+  "timed-out": ["cleaning-up", "complete", "interrupted"],
+  interrupted: ["complete"],
+  "cleaning-up": ["complete", "failed", "interrupted"],
   complete: [],
 };
 

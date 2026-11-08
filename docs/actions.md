@@ -111,6 +111,113 @@ appear in explicit plan output or generated configuration; `--json` command outp
 can contain sensitive application data. Use `addEnv()` references for credentials,
 test accounts, and appropriate retention controls for results.
 
+## Structured results without a workflow wrapper
+
+Declare `result` when a caller needs a machine-readable answer from an ordinary
+command, rather than just its exit status and artifact filenames:
+
+```javascript
+// .biodome/actions/validate.mjs
+export default function validate(ctx) {
+  ctx.addAction({
+    command: ["node", "scripts/validate.mjs"],
+    intent: "Investigate the supplied bug report against this branch",
+    input: { report: "" },
+    result: "qa/result.json",
+    outputs: ["qa/before.png", "qa/after.png"],
+    timeout: "2m",
+    cleanup: "always",
+  });
+}
+```
+
+The project owns `scripts/validate.mjs`: it may run deterministic checks, invoke
+an agent, or drive a browser. Biodome does not interpret reports, choose models,
+or supply a reasoning loop. The result contract also works for performance
+measurements, build summaries, and other command results.
+
+The command receives `BIODOME_RUN_ID`, `BIODOME_WORKSPACE` (`/workspace`), and
+`BIODOME_ACTION_RESULT` (the **absolute** guest filename of the declared result).
+Write a JSON document with the current run ID and a result object:
+
+```javascript
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+
+// After performing the actual checks and writing the declared screenshots:
+const resultPath = process.env.BIODOME_ACTION_RESULT;
+mkdirSync(dirname(resultPath), { recursive: true });
+writeFileSync(
+  resultPath,
+  JSON.stringify({
+    runId: process.env.BIODOME_RUN_ID,
+    result: {
+      verdict: "reproduced",
+      expected: "Password recovery",
+      observed: "Account creation",
+      evidence: ["qa/before.png", "qa/after.png"],
+    },
+  }),
+);
+```
+
+`ActionResultDocument` is exported as a TypeScript type from the package root.
+The result object is application-owned JSON; Biodome assigns no meaning to its
+keys or verdict. For example, successfully reproducing a bug can be a successful
+validation command with exit code 0. An installation failure should not be
+reported as a reproduced application bug.
+
+```bash
+biodome run local validate --input '{"report":"Forgot password opens signup"}' --json
+```
+
+The JSON response includes the command's object directly under `result`, alongside
+the existing `exitCode`, `artifacts`, `run`, and `cleanupFailed`. The durable run
+record and `action.result` event also include it. Result contents never override
+execution status, lifecycle fields, cleanup status, or artifact requirements.
+
+The result file is automatically a required output, even with a CLI `--output`
+override, and is collected only once if also listed in `outputs`. It must be a
+regular UTF-8 JSON file of at most 64 KiB with at most 64 nesting levels. Invalid,
+missing, or stale-run results fail an otherwise successful command. Biodome reads
+the collected per-run copy, rejects symlinks, and requires `runId` to match the
+invocation. This catches a previous invocation's report; it is not an attestation
+that a child report is true or that its referenced screenshots are fresh.
+
+On command failure or timeout, a valid partial result is still returned after
+best-effort collection. A malformed partial result adds `resultError` without
+hiding the original command failure. Missing required evidence still fails the
+run even when a valid result says `reproduced`. Write files incrementally and
+clear old evidence before each invocation; an incomplete run's JSON is not proof
+of a completed investigation. Result contents can contain sensitive data and are
+returned to the caller and persisted in artifacts/run records.
+
+### Lifecycle timings
+
+Action responses, failure JSON, run records, and `action.result` events include
+`timings`: `prepareMs`, `executeMs`, `collectMs`, `cleanupMs`, and `totalMs`.
+Preparation includes deployment checks/build/start; execution includes follow-up
+validation commands. `durationMs` now equals `totalMs`, **including cleanup**.
+These are executor-wide timings: they exclude CLI configuration/preflight and
+any external controller activity outside this action. They do not measure model
+usage or costs. Commands may put their own measurements inside `result`.
+
+### Interruption and cleanup
+
+The CLI handles SIGINT/SIGTERM by interrupting its Effect and waiting for
+finalizers. Actions attempt available evidence before teardown. `cleanup: "always"`
+and isolated actions attempt cleanup; `never` and `on-success` preserve the
+environment on interruption. Interrupted action records retain the distinct
+`outcome: "interrupted"`, available result/artifacts, timings, and cleanup status.
+`run --json` returns an interrupted response; the CLI exits 130 for SIGINT or 143
+for SIGTERM. `--stream` records an interrupted `action.result` and `run.failed`.
+
+This is best effort, not a watchdog: SIGKILL, host failure, or interruption before
+a provider has persisted deployment state can still require manual recovery.
+No background reaper is installed. Inspect the run/state and, for a persistent
+target, use `biodome down <target>` with the same profile. A failed cleanup keeps
+provider state for recovery and remains separate from the action's result.
+
 ## Disposable parallel actions (microVM)
 
 Build the environment once, then let your external agent launch independent runs:

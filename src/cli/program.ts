@@ -46,6 +46,7 @@ import {
 } from "./workflows/project.js";
 import { runTaskWorkflow, taskPlanWorkflow } from "./workflows/task.js";
 import { CommandOutput } from "../core/command-output.js";
+import { readRunRecordEffect } from "../orchestration/run-store.js";
 
 function buildLayers(
   rootDir: string,
@@ -103,6 +104,15 @@ function wrapRunEvents(
           yield* store.close();
           return yield* Effect.fail(error);
         }),
+      ),
+      Effect.onInterrupt(() =>
+        store
+          .emit("run.failed", {
+            command,
+            durationMs: Date.now() - start,
+            error: "Command interrupted",
+          })
+          .pipe(Effect.andThen(store.close())),
       ),
     );
     yield* store.close();
@@ -468,6 +478,9 @@ export function createProgram(dependencies: ProgramDependencies = {}): Command {
                       error: error.message,
                       artifacts: "artifacts" in error ? (error.artifacts ?? []) : [],
                       cleanupFailed: "cleanupFailed" in error ? error.cleanupFailed : undefined,
+                      result: "result" in error ? error.result : undefined,
+                      resultError: "resultError" in error ? error.resultError : undefined,
+                      timings: "timings" in error ? error.timings : undefined,
                     },
                     null,
                     2,
@@ -479,6 +492,45 @@ export function createProgram(dependencies: ProgramDependencies = {}): Command {
           Effect.provideService(CommandOutput, {
             progressToStderr: Boolean(options.json || options.stream),
           }),
+          Effect.onInterrupt(() =>
+            Effect.gen(function* () {
+              if (!options.json) return;
+              const store = yield* EventStore;
+              const record = yield* readRunRecordEffect(
+                rootDir(),
+                profileTargetName(target, program.opts().profile),
+                store.runId,
+              ).pipe(Effect.orElseSucceed(() => undefined));
+              console.log(
+                JSON.stringify(
+                  {
+                    runId: store.runId,
+                    eventLogPath: store.path,
+                    interrupted: true,
+                    error: "Action interrupted",
+                    result: record?.result,
+                    resultError: record?.resultError,
+                    timings: record?.timings,
+                    cleanupFailed: record ? record.cleanupStatus === "failed" : undefined,
+                    artifacts:
+                      record?.artifacts.flatMap((artifact) =>
+                        artifact.uri !== undefined && artifact.sizeBytes !== undefined
+                          ? [
+                              {
+                                path: artifact.path,
+                                sizeBytes: artifact.sizeBytes,
+                                localPath: artifact.uri,
+                              },
+                            ]
+                          : [],
+                      ) ?? [],
+                  },
+                  null,
+                  2,
+                ),
+              );
+            }),
+          ),
         ),
         target,
         (result) => {

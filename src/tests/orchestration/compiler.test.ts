@@ -86,6 +86,19 @@ describe("compileExecutionPlan", () => {
     ).toEqual(["exec.inplace"]);
   });
 
+  it("compiles result-only actions with a required, deduplicated result artifact", () => {
+    const plan = legacyPlan([]);
+    plan.deployment!.task!.result = "qa/result.json";
+    const compiled = compileExecutionPlan(plan);
+    expect(compiled.task.result).toBe("qa/result.json");
+    expect(compiled.task.artifacts).toMatchObject([{ path: "qa/result.json", required: true }]);
+    expect(compiled.task.capabilities.map((entry) => entry.capability)).toContain(
+      "artifact.collect",
+    );
+    plan.deployment!.task!.artifacts.push("qa/result.json");
+    expect(compileExecutionPlan(plan).task.artifacts).toHaveLength(1);
+  });
+
   it("requires a selected task and produces stable content digests", () => {
     const plan = createPlan("demo");
     expect(() => compileExecutionPlan(plan)).toThrow("without a task");

@@ -27,15 +27,35 @@ function isKnownSandboxError(error: unknown): error is RuntimeError | PlanError 
 }
 
 export function runSafe(program: Effect.Effect<void, SandboxError, never>): Promise<void> {
-  return Effect.runPromise(program).catch((error) => {
-    const message = isSandboxError(error)
-      ? sandboxErrorMessage(error)
-      : error instanceof Error
-        ? error.message
-        : String(error);
-    console.error(`Error: ${message}`);
-    process.exit(1);
-  });
+  const controller = new AbortController();
+  let interrupted: "SIGINT" | "SIGTERM" | undefined;
+  const interrupt = (signal: "SIGINT" | "SIGTERM") => {
+    interrupted = signal;
+    controller.abort();
+  };
+  const onInt = () => interrupt("SIGINT");
+  const onTerm = () => interrupt("SIGTERM");
+  process.on("SIGINT", onInt);
+  process.on("SIGTERM", onTerm);
+  return Effect.runPromise(program, { signal: controller.signal })
+    .catch((error) => {
+      if (interrupted) {
+        console.error(`Interrupted by ${interrupted}`);
+        process.exitCode = interrupted === "SIGINT" ? 130 : 143;
+        return;
+      }
+      const message = isSandboxError(error)
+        ? sandboxErrorMessage(error)
+        : error instanceof Error
+          ? error.message
+          : String(error);
+      console.error(`Error: ${message}`);
+      process.exit(1);
+    })
+    .finally(() => {
+      process.removeListener("SIGINT", onInt);
+      process.removeListener("SIGTERM", onTerm);
+    });
 }
 
 export const runHooks = Effect.fnUntraced(

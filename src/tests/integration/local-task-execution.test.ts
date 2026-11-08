@@ -259,11 +259,11 @@ await writeFile("/workspace/review.md", ${JSON.stringify(ARTIFACT_BODY)});
   chmodSync(join(rootDir, "bin/check.mjs"), 0o755);
 }
 
-function runCli(rootDir: string): Promise<ProcessResult> {
+function runCli(rootDir: string, args: string[] = []): Promise<ProcessResult> {
   return new Promise((resolveResult, reject) => {
     const child = spawn(
       process.execPath,
-      [CLI_PATH, "--no-events", "run", TARGET_NAME, TASK_NAME, "--json"],
+      [CLI_PATH, "--no-events", "run", TARGET_NAME, TASK_NAME, "--json", ...args],
       {
         cwd: rootDir,
         env: process.env,
@@ -310,6 +310,53 @@ function runCli(rootDir: string): Promise<ProcessResult> {
       });
     });
   });
+}
+
+function createResultFixture(rootDir: string): void {
+  createFixture(rootDir);
+  writeFixtureFile(
+    rootDir,
+    ".biodome/features/dev.mjs",
+    `
+export default function dev(ctx) { ctx.addLanguage("node", { version: "20" }); }
+`,
+  );
+  writeFixtureFile(
+    rootDir,
+    ".biodome/actions/review-pr.mjs",
+    `
+export default function reviewPr(ctx) {
+  ctx.addAction({
+    command: ["node", "bin/check.mjs"],
+    intent: "Exercise structured results, not an embedded agent",
+    result: "qa/result.json",
+    outputs: ["qa/before.txt"],
+    cleanup: "always",
+  });
+}
+`,
+  );
+  writeFixtureFile(
+    rootDir,
+    "bin/check.mjs",
+    `
+import { mkdirSync, writeFileSync } from "node:fs";
+const { mode } = JSON.parse(process.env.BIODOME_ACTION_INPUT);
+if (process.env.BIODOME_WORKSPACE !== "/workspace") throw new Error("missing workspace");
+if (process.env.BIODOME_ACTION_RESULT !== "/workspace/qa/result.json") throw new Error("result path not absolute");
+mkdirSync("/workspace/qa", { recursive: true });
+writeFileSync("/workspace/qa/before.txt", "fresh evidence " + process.env.BIODOME_RUN_ID);
+writeFileSync(process.env.BIODOME_ACTION_RESULT, JSON.stringify({
+  runId: mode === "stale" ? "old-invocation" : process.env.BIODOME_RUN_ID,
+  result: { verdict: mode === "fail" || mode === "wait" ? "blocked" : "reproduced" },
+}));
+if (mode === "fail") process.exitCode = 7;
+if (mode === "wait") {
+  console.log('BIODOME_EVENT ' + JSON.stringify({ type: "progress", name: "ready-for-interruption", message: "Partial evidence written" }));
+  setInterval(() => {}, 1000);
+}
+`,
+  );
 }
 
 function removeComposeProject(rootDir: string): void {
@@ -379,6 +426,106 @@ describeDocker("built CLI local task execution", () => {
     rmSync(fixtureRoot, { recursive: true, force: true });
     fixtureRoot = undefined;
   });
+
+  it(
+    "returns results inline and preserves them on command failure",
+    async () => {
+      fixtureRoot = join(tmpdir(), `biodome-result-${process.pid}-${Date.now()}`);
+      createResultFixture(fixtureRoot);
+      const success = await runCli(fixtureRoot);
+      expect(success.exitCode, `${success.stdout}\n${success.stderr}`).toBe(0);
+      const result = JSON.parse(success.stdout);
+      expect(result.result).toEqual({ verdict: "reproduced" });
+      expect(result.durationMs).toBe(result.timings.totalMs);
+      expect(result.timings.cleanupMs).toBeGreaterThan(0);
+      expect(result.run.result).toEqual(result.result);
+      expect(result.artifacts.map((artifact: { path: string }) => artifact.path)).toEqual([
+        "qa/before.txt",
+        "qa/result.json",
+      ]);
+
+      const failed = await runCli(fixtureRoot, ["--input", '{"mode":"fail"}']);
+      expect(failed.exitCode).not.toBe(0);
+      const error = JSON.parse(failed.stdout);
+      expect(error.exitCode).toBe(7);
+      expect(error.result).toEqual({ verdict: "blocked" });
+      expect(error.artifacts).toHaveLength(2);
+      expect(error.cleanupFailed).toBe(false);
+      expect(error.timings.cleanupMs).toBeGreaterThan(0);
+
+      const stale = await runCli(fixtureRoot, ["--input", '{"mode":"stale"}']);
+      expect(stale.exitCode).not.toBe(0);
+      const invalid = JSON.parse(stale.stdout);
+      expect(invalid.error).toContain("runId");
+      expect(invalid.result).toBeUndefined();
+      expect(invalid.artifacts).toHaveLength(2);
+      expect(invalid.cleanupFailed).toBe(false);
+    },
+    CLI_TIMEOUT_MS + 30_000,
+  );
+
+  it(
+    "collects partial results, records interruption and cleans up on SIGTERM",
+    async () => {
+      fixtureRoot = join(tmpdir(), `biodome-interrupt-${process.pid}-${Date.now()}`);
+      createResultFixture(fixtureRoot);
+      const child = spawn(
+        process.execPath,
+        [CLI_PATH, "run", TARGET_NAME, TASK_NAME, "--stream", "--input", '{"mode":"wait"}'],
+        { cwd: fixtureRoot, env: process.env, stdio: ["ignore", "pipe", "pipe"] },
+      );
+      let pending = "";
+      let stderr = "";
+      let runId: string | undefined;
+      let interrupted = false;
+      child.stderr.on("data", (chunk: Buffer) => {
+        stderr = (stderr + chunk).slice(-16000);
+      });
+      child.stdout.on("data", (chunk: Buffer) => {
+        pending += chunk.toString("utf8");
+        let newline: number;
+        while ((newline = pending.indexOf("\n")) >= 0) {
+          const line = pending.slice(0, newline);
+          pending = pending.slice(newline + 1);
+          const event = JSON.parse(line);
+          if (event.type === "run.started") runId = event.runId;
+          if (
+            !interrupted &&
+            event.type === "action.report" &&
+            event.data.report.name === "ready-for-interruption"
+          ) {
+            interrupted = true;
+            child.kill("SIGTERM");
+          }
+        }
+      });
+      const deadline = setTimeout(() => child.kill("SIGKILL"), CLI_TIMEOUT_MS);
+      const code = await new Promise<number | null>((resolveCode, reject) => {
+        child.on("error", reject);
+        child.on("close", resolveCode);
+      }).finally(() => clearTimeout(deadline));
+      expect(interrupted, stderr).toBe(true);
+      expect(code, stderr).toBe(143);
+      const targetDir = join(fixtureRoot, ".biodome-build/targets/local");
+      const record = JSON.parse(readFileSync(join(targetDir, `logs/runs/${runId}.json`), "utf8"));
+      expect(record).toMatchObject({
+        status: "complete",
+        outcome: "interrupted",
+        cleanupStatus: "completed",
+        result: { verdict: "blocked" },
+      });
+      expect(record.timings.cleanupMs).toBeGreaterThan(0);
+      expect(record.artifacts).toHaveLength(2);
+      expect(existsSync(join(targetDir, "state.json"))).toBe(false);
+      const inspected = spawnSync(
+        "docker",
+        ["inspect", `${deploymentId(PROJECT_NAME, TARGET_NAME, fixtureRoot)}-dev`],
+        { encoding: "utf8" },
+      );
+      expect(inspected.status).not.toBe(0);
+    },
+    CLI_TIMEOUT_MS + 30_000,
+  );
 
   it(
     "initializes a command-only workspace before non-root execution",

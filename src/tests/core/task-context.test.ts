@@ -41,6 +41,26 @@ describe("environment action declarations", () => {
     });
   });
 
+  it("automatically requires and deduplicates the structured result output", () => {
+    const ctx = new TaskContextImpl("qa");
+    ctx.addAction({
+      ...action,
+      result: "qa/result.json",
+      outputs: ["qa/before.png", "qa/result.json"],
+    });
+    expect(ctx.getTask()).toMatchObject({
+      result: "qa/result.json",
+      artifacts: ["qa/before.png", "qa/result.json"],
+    });
+  });
+
+  it.each(["", "/absolute.json", "../result.json", "bad\0result.json", "C:\\outside"])(
+    "rejects unsafe structured result path %s",
+    (result) => {
+      expect(() => new TaskContextImpl("qa").addAction({ ...action, result })).toThrow();
+    },
+  );
+
   it.each([{ command: [] }, { command: [""] }, { command: ["sh", "bad\0argument"] }])(
     "rejects invalid commands $command",
     ({ command }) => {

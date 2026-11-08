@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Capability } from "../core/capabilities.js";
 import type { Plan, SecretValue } from "../core/plan.js";
+import { taskArtifactPaths } from "../core/plan.js";
 import type { RuntimeDriver } from "../runtime/driver.js";
 import {
   EXECUTION_PLAN_VERSION,
@@ -30,7 +31,7 @@ export function compileExecutionPlan(plan: Plan): ExecutionPlan {
       reason: "actions execute a command",
     },
   ];
-  if (task.artifacts.length > 0) {
+  if (taskArtifactPaths(task).length > 0) {
     capabilities.push({
       capability: "artifact.collect",
       level: "required",
@@ -63,6 +64,7 @@ export function compileExecutionPlan(plan: Plan): ExecutionPlan {
       command: [...task.command],
       intent: task.intent,
       input: task.input,
+      ...(task.result ? { result: task.result } : {}),
       timeout: task.timeout,
       cleanup: task.cleanup,
       requiredServices:
@@ -82,7 +84,7 @@ export function compileExecutionPlan(plan: Plan): ExecutionPlan {
       workspace,
       // Task declarations currently list artifacts without optional metadata;
       // collection therefore treats every declared path as required.
-      artifacts: task.artifacts.map((path) => ({ path, required: true, transport })),
+      artifacts: taskArtifactPaths(task).map((path) => ({ path, required: true, transport })),
       validationCommands: task.validationCommands ?? [],
     },
     services: plan.runtime.services.map((service) => ({

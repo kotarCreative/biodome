@@ -86,6 +86,8 @@ export default function e2e(ctx) {
 ```
 
 The command reads `BIODOME_ACTION_INPUT` as JSON and writes the declared files.
+Declare `result: "results/result.json"` to return a run-scoped JSON result inline
+with `run --json`, alongside lifecycle timings and collected evidence.
 The calling agent owns its prompts, models, and decisions. See the
 [migration guide](docs/actions.md#migrating-from-embedded-agent-tasks) for the
 removed harness-based APIs.

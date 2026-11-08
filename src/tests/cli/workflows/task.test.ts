@@ -69,6 +69,27 @@ describe("task workflows", () => {
     ).rejects.toThrow(/must not contain/);
   });
 
+  it("keeps the declared structured result required when outputs are overridden", async () => {
+    writeFileSync(
+      join(rootDir, ".biodome/actions/check.mjs"),
+      `
+export default function check(ctx) {
+  ctx.addAction({ command: ["npm", "test"], intent: "Check", result: "qa/result.json", outputs: ["old.png"] });
+}
+`,
+    );
+    const { executionPlan } = await Effect.runPromise(
+      taskPlanWorkflow(rootDir, "local", "check", {
+        outputs: ["new.png"],
+      }),
+    );
+    expect(executionPlan.task.result).toBe("qa/result.json");
+    expect(executionPlan.task.artifacts.map((artifact) => artifact.path)).toEqual([
+      "new.png",
+      "qa/result.json",
+    ]);
+  });
+
   it("rejects unknown tasks", async () => {
     await expect(Effect.runPromise(taskPlanWorkflow(rootDir, "local", "missing"))).rejects.toThrow(
       'Action "missing" not found',

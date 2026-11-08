@@ -135,6 +135,36 @@ describe("runSafe", () => {
     expect(console.error).toHaveBeenCalledWith("Error: boom");
     expect(process.exit).toHaveBeenCalledWith(1);
   });
+
+  it.each(["SIGINT", "SIGTERM"] as const)(
+    "waits for interruption finalizers on %s and removes signal listeners",
+    async (signal) => {
+      const previousExitCode = process.exitCode;
+      const listeners = process.listenerCount(signal);
+      let ready!: () => void;
+      const started = new Promise<void>((resolve) => {
+        ready = resolve;
+      });
+      const finalize = vi.fn();
+      try {
+        const running = runSafe(
+          Effect.sync(ready).pipe(
+            Effect.andThen(Effect.never),
+            Effect.onInterrupt(() => Effect.sync(finalize)),
+          ),
+        );
+        await started;
+        process.emit(signal);
+        await running;
+        expect(finalize).toHaveBeenCalledOnce();
+        expect(process.exit).not.toHaveBeenCalled();
+        expect(process.exitCode).toBe(signal === "SIGINT" ? 130 : 143);
+        expect(process.listenerCount(signal)).toBe(listeners);
+      } finally {
+        process.exitCode = previousExitCode;
+      }
+    },
+  );
 });
 
 describe("detectStarterLanguages", () => {

@@ -85,6 +85,7 @@ export interface ActionRequirement {
   command: string[];
   intent: string;
   input: Record<string, unknown>;
+  result?: string;
   timeout: string;
   cleanup: "always" | "on-success" | "never";
   requiredServices: string[];
@@ -171,6 +172,7 @@ const ActionRequirementSchema = Schema.Struct({
   command: Schema.Array(Schema.String).check(Schema.isMinLength(1)),
   intent: Schema.String.check(Schema.isMinLength(1)),
   input: Schema.Record(Schema.String, Schema.Unknown),
+  result: Schema.optional(Schema.String.check(Schema.isMinLength(1))),
   timeout: Schema.String.check(Schema.isMinLength(1)),
   cleanup: Schema.Literals(["always", "on-success", "never"]),
   requiredServices: Schema.Array(Schema.String),

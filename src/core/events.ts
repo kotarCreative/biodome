@@ -22,6 +22,7 @@ import { runtimeLayout } from "../runtime/layout.js";
 import { RuntimeError } from "./errors.js";
 import { redactSecrets } from "./secrets.js";
 import { createProcessOutput, ProcessOutput, type ActionReport } from "./process-output.js";
+import type { ActionExecutionMetadata } from "./action-result.js";
 
 export const EVENT_TYPES = [
   "run.started",
@@ -143,12 +144,13 @@ export interface EventData {
     droppedBytes: number;
   };
   "runtime.heartbeat": { operation: string; elapsedMs: number };
-  "action.result": {
+  "action.result": ActionExecutionMetadata & {
     action: string;
-    exitCode: number;
+    exitCode?: number;
     artifacts: Array<{ path: string; sizeBytes: number; localPath: string }>;
     error?: string;
     cleanupFailed?: boolean;
+    interrupted?: boolean;
   };
   "run.started": { command: string; cwd: string };
   "run.completed": { command: string; durationMs: number };

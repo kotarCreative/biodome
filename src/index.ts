@@ -34,6 +34,7 @@ export type {
 } from "./core/feature.js";
 export type { Plan, RuntimeTarget, TaskSpec } from "./core/plan.js";
 export type { TaskSpec as ActionSpec } from "./core/plan.js";
+export type { ActionTimings, ActionResultDocument } from "./core/action-result.js";
 export type { TaskContext as ActionContext } from "./core/feature.js";
 export {
   buildTaskPlan as buildActionPlan,

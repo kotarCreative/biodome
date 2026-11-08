@@ -195,7 +195,15 @@ describe("CLI program parsing", () => {
     ];
     const { program } = testProgram({
       runTask: () =>
-        Effect.fail(new RuntimeError({ message: "Assertion failed", exitCode: 7, artifacts })),
+        Effect.fail(
+          new RuntimeError({
+            message: "Assertion failed",
+            exitCode: 7,
+            artifacts,
+            result: { verdict: "blocked" },
+            timings: { prepareMs: 10, executeMs: 20, collectMs: 5, cleanupMs: 5, totalMs: 40 },
+          }),
+        ),
     });
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
     try {
@@ -205,6 +213,8 @@ describe("CLI program parsing", () => {
       expect(log).toHaveBeenCalledOnce();
       const result = JSON.parse(String(log.mock.calls[0][0]));
       expect(result).toMatchObject({ exitCode: 7, error: "Assertion failed", artifacts });
+      expect(result.result).toEqual({ verdict: "blocked" });
+      expect(result.timings.totalMs).toBe(40);
       expect(result.runId).toEqual(expect.any(String));
     } finally {
       log.mockRestore();
@@ -220,6 +230,36 @@ describe("CLI program parsing", () => {
       "--stream requires event capture",
     );
     expect(run).not.toHaveBeenCalled();
+  });
+
+  it("returns machine-readable interruption JSON even before a run record exists", async () => {
+    const controller = new AbortController();
+    let ready!: () => void;
+    const started = new Promise<void>((resolve) => {
+      ready = resolve;
+    });
+    const program = createProgram({
+      rootDir: () => "/nonexistent-biodome-interruption-test",
+      run: (effect) => Effect.runPromise(effect, { signal: controller.signal }),
+      workflows: { runTask: () => Effect.sync(ready).pipe(Effect.andThen(Effect.never)) },
+    });
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const running = program
+        .parseAsync(["node", "biodome", "--no-events", "run", "local", "qa", "--json"])
+        .catch(() => undefined);
+      await started;
+      controller.abort();
+      await running;
+      expect(log).toHaveBeenCalledOnce();
+      expect(JSON.parse(String(log.mock.calls[0][0]))).toMatchObject({
+        interrupted: true,
+        error: "Action interrupted",
+        artifacts: [],
+      });
+    } finally {
+      log.mockRestore();
+    }
   });
 
   it("routes interactive shells without turning them into actions", async () => {

@@ -45,7 +45,9 @@ export class TaskContextImpl implements TaskContext {
         throw new Error("input must be a JSON object of at most 64 KiB");
       }
       validateJson(input);
-      const artifacts = spec.outputs ?? [];
+      const artifacts = [
+        ...new Set([...(spec.outputs ?? []), ...(spec.result ? [spec.result] : [])]),
+      ];
       artifacts.forEach(validateArtifactPath);
       this.declared = {
         name: this.taskName,
@@ -53,6 +55,7 @@ export class TaskContextImpl implements TaskContext {
         intent: spec.intent,
         input: structuredClone(input),
         artifacts: [...artifacts],
+        ...(spec.result !== undefined ? { result: spec.result } : {}),
         timeout: spec.timeout ?? "20m",
         cleanup: spec.cleanup ?? "never",
         requiredServices: spec.requiredServices,

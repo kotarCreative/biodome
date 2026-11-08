@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { Effect } from "effect";
@@ -20,6 +20,7 @@ import type {
 import { EventStore, type EventStore as EventStoreService } from "../../core/events.js";
 import { orchestrateTask } from "../../orchestration/orchestrator.js";
 import { readRunRecordEffect } from "../../orchestration/run-store.js";
+import { RuntimeError } from "../../core/errors.js";
 
 function eventStore(): EventStoreService {
   return {
@@ -134,6 +135,68 @@ describe("orchestrateTask", () => {
     expect(outcome.ok).toBe(false);
     expect(start).not.toHaveBeenCalled();
   });
+
+  it("persists structured results and full executor timings", async () => {
+    const plan = taskPlan();
+    plan.deployment!.task!.result = "qa/result.json";
+    const base = driver();
+    const resultDriver: TestDriver = {
+      ...base,
+      collectArtifacts: (input) =>
+        Effect.sync(() =>
+          input.paths.map((path) => {
+            const localPath = join(input.artifactDir!, path);
+            const text = JSON.stringify({ runId: "test", result: { verdict: "reproduced" } });
+            mkdirSync(dirname(localPath), { recursive: true });
+            writeFileSync(localPath, text);
+            return { path, localPath, sizeBytes: Buffer.byteLength(text) };
+          }),
+        ),
+    };
+    const result = await Effect.runPromise(
+      orchestrateTask(rootDir, plan, resultDriver).pipe(
+        Effect.provideService(EventStore, eventStore()),
+      ),
+    );
+    const stored = await Effect.runPromise(readRunRecordEffect(rootDir, "local", "test"));
+    expect(stored.result).toEqual({ verdict: "reproduced" });
+    expect(stored.timings).toEqual(result.timings);
+    expect(stored.outcome).toBe("succeeded");
+  });
+
+  it.each([false, true])(
+    "persists interruption and actual cleanup status (cleanup fails=%s)",
+    async (cleanupFails) => {
+      let ready!: () => void;
+      const executing = new Promise<void>((resolve) => {
+        ready = resolve;
+      });
+      const base = driver();
+      const controller = new AbortController();
+      const interruptedDriver: TestDriver = {
+        ...base,
+        exec: () => Effect.sync(ready).pipe(Effect.andThen(Effect.never)),
+        stop: () =>
+          cleanupFails ? Effect.fail(new RuntimeError({ message: "stop refused" })) : Effect.void,
+      };
+      const effect = orchestrateTask(rootDir, taskPlan(), interruptedDriver).pipe(
+        Effect.provideService(EventStore, eventStore()),
+      );
+      const outcome = Effect.runPromise(effect, { signal: controller.signal }).catch(
+        () => undefined,
+      );
+      await executing;
+      controller.abort();
+      await outcome;
+      const stored = await Effect.runPromise(readRunRecordEffect(rootDir, "local", "test"));
+      expect(stored.status).toBe("complete");
+      expect(stored.outcome).toBe("interrupted");
+      expect(stored.cleanupStatus).toBe(cleanupFails ? "failed" : "completed");
+      expect(stored.artifacts).toHaveLength(1);
+      expect(stored.timings).toBeDefined();
+      expect(stored.attempts[0].error).toBe("Action interrupted");
+    },
+  );
 
   it("maps missing run records to RuntimeError", async () => {
     await expect(

@@ -1,4 +1,5 @@
 import { Schema } from "effect";
+import { ActionExecutionMetadataFields } from "./action-result.js";
 
 export class ConfigError extends Schema.TaggedErrorClass<ConfigError>()("ConfigError", {
   message: Schema.String,
@@ -16,6 +17,7 @@ export class FeatureError extends Schema.TaggedErrorClass<FeatureError>()("Featu
 }) {}
 
 export class RuntimeError extends Schema.TaggedErrorClass<RuntimeError>()("RuntimeError", {
+  ...ActionExecutionMetadataFields,
   message: Schema.String,
   command: Schema.optional(Schema.String),
   exitCode: Schema.optional(Schema.Number),

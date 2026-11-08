@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { mkdirSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { Effect } from "effect";
@@ -98,6 +98,7 @@ function planWithTask(options?: {
   deploymentId?: string;
   taskName?: string;
   timeout?: string;
+  result?: string;
 }): Plan {
   const plan = createPlan("test-project");
   plan.deployment = {
@@ -111,6 +112,7 @@ function planWithTask(options?: {
       artifacts: options?.artifacts ?? ["review.md"],
       timeout: options?.timeout ?? "5m",
       cleanup: options?.cleanup ?? "always",
+      ...(options?.result ? { result: options.result } : {}),
     },
   };
   return plan;
@@ -153,6 +155,18 @@ describe("actionCommand", () => {
       "test",
     ]);
   });
+
+  it("passes the current run ID, workspace and absolute result filename as data", () => {
+    const task = planWithTask({ artifacts: [], result: "qa/result.json" }).deployment!.task!;
+    expect(actionCommand(task, "run-123")).toEqual(
+      expect.arrayContaining([
+        "BIODOME_RUN_ID=run-123",
+        "BIODOME_WORKSPACE=/workspace",
+        "BIODOME_ACTION_RESULT=/workspace/qa/result.json",
+        'BIODOME_ACTION_OUTPUTS=["qa/result.json"]',
+      ]),
+    );
+  });
 });
 
 describe("executeTask", () => {
@@ -174,6 +188,220 @@ describe("executeTask", () => {
       Effect.provideService(EventStore, fakeEventStore()),
     );
   }
+
+  function resultCollector(document: unknown): TestDriver["collectArtifacts"] {
+    return (input) =>
+      Effect.sync(() => {
+        const text = JSON.stringify(document);
+        return input.paths.map((path) => {
+          const localPath = join(input.artifactDir!, path);
+          mkdirSync(dirname(localPath), { recursive: true });
+          writeFileSync(localPath, text);
+          return { path, localPath, sizeBytes: Buffer.byteLength(text) };
+        });
+      });
+  }
+
+  it("returns the result inline, without turning a reproduced bug into an execution failure", async () => {
+    const plan = planWithTask({ artifacts: [], result: "qa/result.json" });
+    const result = await Effect.runPromise(
+      runTask(
+        createFakeDriver({
+          collectArtifacts: resultCollector({
+            runId: "test",
+            result: { verdict: "reproduced", exitCode: 99 },
+          }),
+        }),
+        plan,
+      ),
+    );
+    expect(result.exitCode).toBe(0);
+    expect(result.result).toEqual({ verdict: "reproduced", exitCode: 99 });
+    expect(result.artifacts).toHaveLength(1);
+    expect(result.durationMs).toBe(result.timings?.totalMs);
+  });
+
+  it("fails on an invalid result but preserves its collected file and cleans up", async () => {
+    const plan = planWithTask({ artifacts: [], result: "qa/result.json" });
+    setupStateFile(rootDir, plan);
+    const stop = vi.fn(() => Effect.void);
+    const outcome = await Effect.runPromise(
+      Effect.result(
+        runTask(
+          createFakeDriver({
+            stop,
+            collectArtifacts: resultCollector({ runId: "stale", result: { verdict: "passed" } }),
+          }),
+          plan,
+        ),
+      ),
+    );
+    expect(outcome._tag).toBe("Failure");
+    if (outcome._tag !== "Failure") throw new Error("Expected invalid result failure");
+    expect(outcome.failure.message).toContain("runId");
+    expect(outcome.failure.resultError).toContain("runId");
+    expect(outcome.failure.result).toBeUndefined();
+    expect(outcome.failure.artifacts).toHaveLength(1);
+    expect(outcome.failure.timings).toBeDefined();
+    expect(stop).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])(
+    "keeps valid partial results without hiding command failures (timeout=%s)",
+    async (timedOut) => {
+      const plan = planWithTask({ artifacts: [], result: "qa/result.json" });
+      const outcome = await Effect.runPromise(
+        Effect.result(
+          runTask(
+            createFakeDriver({
+              exec: () =>
+                Effect.succeed({
+                  exitCode: timedOut ? 124 : 7,
+                  timedOut,
+                  stdout: "",
+                  stderr: "",
+                  durationMs: 1,
+                }),
+              collectArtifacts: resultCollector({ runId: "test", result: { verdict: "blocked" } }),
+            }),
+            plan,
+          ),
+        ),
+      );
+      if (outcome._tag !== "Failure") throw new Error("Expected execution failure");
+      expect(outcome.failure.exitCode).toBe(timedOut ? 124 : 7);
+      expect(outcome.failure.result).toEqual({ verdict: "blocked" });
+    },
+  );
+
+  it("preserves the command error when the partial result is also invalid", async () => {
+    const plan = planWithTask({ artifacts: [], result: "qa/result.json" });
+    const outcome = await Effect.runPromise(
+      Effect.result(
+        runTask(
+          createFakeDriver({
+            exec: () => Effect.succeed({ exitCode: 9, stdout: "", stderr: "", durationMs: 1 }),
+            collectArtifacts: resultCollector({ runId: "old", result: {} }),
+          }),
+          plan,
+        ),
+      ),
+    );
+    if (outcome._tag !== "Failure") throw new Error("Expected command failure");
+    expect(outcome.failure.message).toContain("exit code 9");
+    expect(outcome.failure.exitCode).toBe(9);
+    expect(outcome.failure.resultError).toContain("runId");
+  });
+
+  it("preserves the result when another required artifact is missing", async () => {
+    const plan = planWithTask({ artifacts: ["missing.png"], result: "qa/result.json" });
+    const collect = resultCollector({ runId: "test", result: { verdict: "reproduced" } });
+    const outcome = await Effect.runPromise(
+      Effect.result(
+        runTask(
+          createFakeDriver({
+            collectArtifacts: (input) =>
+              input.paths[0] === "missing.png"
+                ? Effect.fail(new RuntimeError({ message: "missing screenshot" }))
+                : collect(input),
+          }),
+          plan,
+        ),
+      ),
+    );
+    if (outcome._tag !== "Failure") throw new Error("Expected evidence failure");
+    expect(outcome.failure.message).toContain("missing screenshot");
+    expect(outcome.failure.result).toEqual({ verdict: "reproduced" });
+    expect(outcome.failure.artifacts).toHaveLength(1);
+  });
+
+  it("keeps artifacts collected before interruption and retries only unfinished paths", async () => {
+    const plan = planWithTask({ artifacts: ["before.png"], result: "qa/result.json" });
+    setupStateFile(rootDir, plan);
+    const collect = resultCollector({ runId: "test", result: { partial: true } });
+    let ready!: () => void;
+    const collecting = new Promise<void>((resolve) => {
+      ready = resolve;
+    });
+    let held = false;
+    const paths: string[] = [];
+    const onPhase = vi.fn(() => Effect.void);
+    const driver = createFakeDriver({
+      collectArtifacts: (input) => {
+        paths.push(input.paths[0]);
+        if (input.paths[0] === "qa/result.json" && !held) {
+          held = true;
+          return Effect.sync(ready).pipe(Effect.andThen(Effect.never));
+        }
+        return collect(input);
+      },
+    });
+    const controller = new AbortController();
+    const outcome = Effect.runPromise(
+      executeTask(rootDir, plan, driver, undefined, onPhase).pipe(
+        Effect.provideService(EventStore, fakeEventStore()),
+      ),
+      { signal: controller.signal },
+    ).catch(() => undefined);
+    await collecting;
+    controller.abort();
+    await outcome;
+    expect(paths).toEqual(["before.png", "qa/result.json", "qa/result.json"]);
+    expect(onPhase).toHaveBeenLastCalledWith(
+      "interrupted",
+      expect.objectContaining({
+        result: { partial: true },
+        artifacts: expect.arrayContaining([
+          expect.objectContaining({ path: "before.png" }),
+          expect.objectContaining({ path: "qa/result.json" }),
+        ]),
+      }),
+    );
+  });
+
+  it.each(["always", "on-success", "never"] as const)(
+    "collects interruption evidence and honors %s cleanup",
+    async (cleanup) => {
+      const plan = planWithTask({ artifacts: [], result: "qa/result.json", cleanup });
+      setupStateFile(rootDir, plan);
+      const order: string[] = [];
+      let ready!: () => void;
+      const executing = new Promise<void>((resolve) => {
+        ready = resolve;
+      });
+      const collect = resultCollector({ runId: "test", result: { partial: true } });
+      const driver = createFakeDriver({
+        exec: () => Effect.sync(ready).pipe(Effect.andThen(Effect.never)),
+        collectArtifacts: (input) => {
+          order.push("collect");
+          return collect(input);
+        },
+        stop: () =>
+          Effect.sync(() => {
+            order.push("stop");
+          }),
+      });
+      const controller = new AbortController();
+      const onPhase = vi.fn(() => Effect.void);
+      const outcome = Effect.runPromise(
+        executeTask(rootDir, plan, driver, undefined, onPhase).pipe(
+          Effect.provideService(EventStore, fakeEventStore()),
+        ),
+        { signal: controller.signal },
+      ).catch(() => undefined);
+      await executing;
+      controller.abort();
+      await outcome;
+      expect(order).toEqual(cleanup === "always" ? ["collect", "stop"] : ["collect"]);
+      expect(existsSync(join(targetBuildDir(rootDir, "local"), "state.json"))).toBe(
+        cleanup !== "always",
+      );
+      expect(onPhase).toHaveBeenLastCalledWith(
+        "interrupted",
+        expect.objectContaining({ result: { partial: true }, timings: expect.any(Object) }),
+      );
+    },
+  );
 
   it("runs a task to completion and collects artifacts", async () => {
     const driver = createFakeDriver();
@@ -227,6 +455,33 @@ describe("executeTask", () => {
     );
     expect(result.exitCode).toBe(0);
     expect(result.cleanupFailed).toBe(true);
+  });
+
+  it("retains unvalidated deployment state for recovery instead of deleting it during cleanup", async () => {
+    const plan = planWithTask();
+    setupStateFile(rootDir, plan);
+    const stop = vi.fn(() => Effect.void);
+    const result = await Effect.runPromise(
+      runTask(
+        createFakeDriver({
+          stop,
+          exec: () =>
+            Effect.sync(() => {
+              writeState(rootDir, "local", {
+                driver: "fake-driver",
+                deploymentId: "unrelated",
+                resourceIds: {},
+                createdAt: new Date().toISOString(),
+              });
+              return { exitCode: 0, stdout: "", stderr: "", durationMs: 1 };
+            }),
+        }),
+        plan,
+      ),
+    );
+    expect(result.cleanupFailed).toBe(true);
+    expect(stop).not.toHaveBeenCalled();
+    expect(existsSync(join(targetBuildDir(rootDir, "local"), "state.json"))).toBe(true);
   });
 
   it("executes validation commands after the agent", async () => {
