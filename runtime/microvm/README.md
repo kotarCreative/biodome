@@ -10,11 +10,23 @@ TypeScript driver and action runner. It is a separate Go module, not a separate
 project checkout.
 
 ```
-cmd/microvm/       host CLI: image import, create/fork, exec, push/pull, snapshot
+cmd/microvm/       thin CLI: flags, JSON output, dispatch
 cmd/guest-agent/   static agent inside the VM, JSON over virtio-vsock
+internal/host/     config, paths, persisted state, process helpers
+internal/fc/       Firecracker process and control API
+internal/guest/    vsock client (exec, put/get, probe, configure)
+internal/network/  egress policy and the per-sandbox netd process
+internal/sandbox/  lifecycle, image import, networking orchestration
 guest/sbx-init.sh  guest PID 1: tmpfs mounts, runtime user, agent startup
 bench/             rootfs builder, benchmark suite, measured results
 ```
+
+The CLI stays thin: parsing and JSON output only. Runtime behavior lives in
+`internal/sandbox`, which composes the Firecracker, guest-agent, and network
+packages. The dependency direction is one-way:
+`cmd/microvm → sandbox → {fc, guest, network, host}`; the guest agent builds
+independently and shares no host-side code.
+
 
 ## Quick start
 

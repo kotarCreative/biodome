@@ -1,63 +1,18 @@
-// microvm runs Firecracker microVMs and executes commands inside them.
-//
-// Control plane: Firecracker's REST API over a per-VM unix socket.
-// Data plane:    virtio-vsock over a per-VM unix socket, so every clone gets
-//
-//	its own channel and forked VMs never collide.
+// Command microvm is a thin CLI over the sandbox runtime.
 package main
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/kotarCreative/biodome/runtime/microvm/internal/host"
+	"github.com/kotarCreative/biodome/runtime/microvm/internal/sandbox"
 )
-
-const (
-	guestCID  = 3
-	guestPort = 5000
-)
-
-type config struct {
-	home   string
-	assets string
-	fc     string
-}
-
-var cfg config
-
-func init() {
-	home := os.Getenv("HOME")
-	if home == "" {
-		home = "/tmp"
-	}
-	cfg.home = envOr("MICROVM_HOME", filepath.Join(home, ".local", "state", "microvm"))
-	cfg.assets = envOr("MICROVM_ASSETS", filepath.Join(repoRoot(), "assets"))
-	cfg.fc = envOr("MICROVM_FIRECRACKER", filepath.Join(repoRoot(), "bin", "firecracker"))
-}
-
-func repoRoot() string {
-	if exe, err := os.Executable(); err == nil {
-		return filepath.Dir(filepath.Dir(exe))
-	}
-	wd, _ := os.Getwd()
-	return wd
-}
-
-func envOr(k, def string) string {
-	if v := os.Getenv(k); v != "" {
-		return v
-	}
-	return def
-}
 
 func die(err error) {
 	if err != nil {
@@ -127,6 +82,24 @@ func positional(args []string) []string {
 	return out
 }
 
+func hasFlag(args []string, name string) bool {
+	for _, a := range args {
+		if a == name {
+			return true
+		}
+	}
+	return false
+}
+
+func intFlag(args []string, name string, def int) int {
+	if s, ok := takeFlag(args, name); ok {
+		if n, err := strconv.Atoi(s); err == nil {
+			return n
+		}
+	}
+	return def
+}
+
 var environmentName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 func envPairs(args []string) (map[string]string, error) {
@@ -169,118 +142,20 @@ func commandAfterDash(args []string) []string {
 	return nil
 }
 
-func intFlag(args []string, name string, def int) int {
-	if s, ok := takeFlag(args, name); ok {
-		if n, err := strconv.Atoi(s); err == nil {
-			return n
-		}
+// output helpers ------------------------------------------------------------
+
+func printJSON(v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		die(err)
 	}
-	return def
+	fmt.Println(string(b))
 }
 
 // commands ------------------------------------------------------------------
 
-func cmdCreate(name string, memMiB, vcpus int, image, netPath string) (err error) {
-	if _, err := os.Stat(vmDir(name)); err == nil {
-		return fmt.Errorf("sandbox %q already exists", name)
-	}
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, cmdRm(name))
-		}
-	}()
-	t0 := time.Now()
-	if image != "" {
-		img, err := loadImage(image)
-		if err != nil {
-			return fmt.Errorf("image %q: %w", image, err)
-		}
-		if memMiB == 0 {
-			memMiB = img.MemMiB
-		}
-		if vcpus == 0 {
-			vcpus = 2
-		}
-		ms, err := forkFromSnapshot(name, img.Snapshot)
-		if err != nil {
-			return err
-		}
-		m, _ := loadMeta(name)
-		m.Image = image
-		m.MemMiB, m.VCPUs = memMiB, vcpus
-		_ = saveMeta(m)
-		ingress, err := applyNetworkConfig(name, netPath)
-		if err != nil {
-			return err
-		}
-		fmt.Printf("{\"name\":%q,\"ready_ms\":%d,\"pid\":%d,\"image\":%q,\"ingress\":%s}\n", name, ms, m.PID, image, ingressJSON(ingress))
-		return nil
-	}
-	if memMiB <= 0 {
-		memMiB = 256
-	}
-	if vcpus <= 0 {
-		vcpus = 2
-	}
-	if err := createFromRootfs(name, filepath.Join(cfg.assets, "rootfs-base.ext4"), memMiB, vcpus); err != nil {
-		return err
-	}
-	m, err := loadMeta(name)
-	if err != nil {
-		return err
-	}
-	ingress, err := applyNetworkConfig(name, netPath)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("{\"name\":%q,\"ready_ms\":%d,\"pid\":%d,\"ingress\":%s}\n", name, time.Since(t0).Milliseconds(), m.PID, ingressJSON(ingress))
-	return nil
-}
-
-func applyNetworkConfig(name, netPath string) ([]ResolvedIngress, error) {
-	cfg, err := loadNetworkFile(netPath)
-	if err != nil {
-		return nil, err
-	}
-	if cfg.empty() {
-		return nil, nil
-	}
-	return applyNetwork(name, cfg)
-}
-
-func ingressJSON(ingress []ResolvedIngress) string {
-	if len(ingress) == 0 {
-		return "[]"
-	}
-	b, _ := json.Marshal(ingress)
-	return string(b)
-}
-
-func cmdExec(name string, argv []string, user, cwd string, env map[string]string, timeout time.Duration) error {
-	v, err := attach(name)
-	if err != nil {
-		return err
-	}
-	if timeout <= 0 {
-		timeout = 30 * time.Minute
-	}
-	out, errb, code, err := v.Exec(argv, cwd, env, user, timeout)
-	if err != nil {
-		return err
-	}
-	fmt.Print(out)
-	if errb != "" {
-		fmt.Fprint(os.Stderr, errb)
-	}
-	if code != 0 {
-		os.Exit(code)
-	}
-	return nil
-}
-
-func cmdShell(name string) error {
-	v, err := attach(name)
-	if err != nil {
+func cmdShell(rt *sandbox.Runtime, name string) error {
+	if _, _, _, err := rt.Exec(name, []string{"true"}, "", "", nil, 5*time.Second); err != nil {
 		return err
 	}
 	fmt.Printf("connected to %s; Ctrl-D to exit\n", name)
@@ -290,7 +165,7 @@ func cmdShell(name string) error {
 		if _, err := fmt.Scanln(&line); err != nil {
 			return nil
 		}
-		out, errb, _, err := v.Exec([]string{"sh", "-c", line}, "/workspace", nil, "", 5*time.Minute)
+		out, errb, _, err := rt.Exec(name, []string{"sh", "-c", line}, "", "/workspace", nil, 5*time.Minute)
 		if err != nil {
 			fmt.Println(err)
 			continue
@@ -300,171 +175,10 @@ func cmdShell(name string) error {
 	}
 }
 
-func cmdSnapshotCmd(name, out string) error {
-	v, err := attach(name)
-	if err != nil {
-		return err
-	}
-	if out == "" {
-		out = filepath.Join(v.Dir, "snapshot")
-	}
-	ms, err := v.snapshotTo(out)
-	if err != nil {
-		return err
-	}
-	v.kill()
-	fmt.Printf("{\"name\":%q,\"snapshot\":%q,\"snapshot_ms\":%d}\n", name, out, ms)
-	return nil
-}
-
-func cmdFork(name, snap string) error {
-	if _, err := os.Stat(vmDir(name)); err == nil {
-		return fmt.Errorf("sandbox %q already exists", name)
-	}
-	ms, err := forkFromSnapshot(name, snap)
-	if err != nil {
-		return err
-	}
-	m, _ := loadMeta(name)
-	fmt.Printf("{\"name\":%q,\"ready_ms\":%d,\"pid\":%d}\n", name, ms, m.PID)
-	return nil
-}
-
-func cmdPush(name, localDir, dest, chown string) error {
-	v, err := attach(name)
-	if err != nil {
-		return err
-	}
-	if dest == "" {
-		dest = "/workspace"
-	}
-	if err := v.Put(dest, localDir, chown); err != nil {
-		return err
-	}
-	fmt.Printf("{\"pushed\":%q,\"dest\":%q}\n", localDir, dest)
-	return nil
-}
-
-func cmdPull(name, remote, localDir string) error {
-	v, err := attach(name)
-	if err != nil {
-		return err
-	}
-	if localDir == "" {
-		localDir = "."
-	}
-	if err := v.Get("/workspace", []string{remote}, localDir); err != nil {
-		return err
-	}
-	fmt.Printf("{\"pulled\":%q,\"local\":%q}\n", remote, localDir)
-	return nil
-}
-
-func cmdLs(jsonOut bool) error {
-	entries, err := os.ReadDir(cfg.home)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-	first := true
-	if jsonOut {
-		fmt.Print("[")
-	}
-	for _, e := range entries {
-		if e.Name() == "images" {
-			continue
-		}
-		m, err := loadMeta(e.Name())
-		if err != nil {
-			continue
-		}
-		status := "stopped"
-		if processAlive(m.PID) {
-			status = "running"
-		}
-		if jsonOut {
-			if !first {
-				fmt.Print(",")
-			}
-			first = false
-			fmt.Printf("{\"name\":%q,\"status\":%q,\"pid\":%d,\"mem_mib\":%d,\"vcpus\":%d,\"ready_ms\":%d,\"image\":%q,\"created_at\":%q,\"ingress\":%s}",
-				m.Name, status, m.PID, m.MemMiB, m.VCPUs, m.ReadyMs, m.Image, m.CreatedAt, ingressJSON(m.Ingress))
-			continue
-		}
-		fmt.Printf("%-28s %-8s %4d MiB  %2d vcpu  ready=%dms  %s\n", m.Name, status, m.MemMiB, m.VCPUs, m.ReadyMs, m.Image)
-	}
-	if jsonOut {
-		fmt.Println("]")
-	}
-	return nil
-}
-
-func cmdPorts(name string, jsonOut bool) error {
-	m, err := loadMeta(name)
-	if err != nil {
-		return err
-	}
-	if jsonOut {
-		fmt.Println(ingressJSON(m.Ingress))
-		return nil
-	}
-	for _, r := range m.Ingress {
-		fmt.Printf("%s:%d -> guest:%d\n", r.Bind, r.HostPort, r.GuestPort)
-	}
-	return nil
-}
-
-func cmdPolicy(name string) error {
-	m, err := loadMeta(name)
-	if err != nil {
-		return err
-	}
-	b, _ := json.MarshalIndent(m.Network, "", "  ")
-	fmt.Println(string(b))
-	return nil
-}
-
-func cmdRm(name string) error {
-	// netd has its own session and must be stopped explicitly before deleting
-	// its PID record. Keep records on failure so cleanup can be retried.
-	netErr := stopNetd(name)
-	m, err := loadMeta(name)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			return errors.Join(netErr, err)
-		}
-		if netErr != nil {
-			return netErr
-		}
-		return os.RemoveAll(vmDir(name))
-	}
-	if err := errors.Join(netErr, killProcess(m.PID)); err != nil {
-		return err
-	}
-	return os.RemoveAll(vmDir(name))
-}
-
-func cmdImageLs() error {
-	entries, err := os.ReadDir(imagesDir())
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-	for _, e := range entries {
-		m, err := loadImage(e.Name())
-		if err != nil {
-			continue
-		}
-		fmt.Printf("%-28s %6d MiB  %s\n", m.Name, m.MemMiB, m.Docker)
-	}
-	return nil
-}
-
 func main() {
+	cfg := host.FromEnv()
+	rt := sandbox.New(cfg)
+
 	if len(os.Args) < 2 {
 		usage()
 		os.Exit(2)
@@ -480,7 +194,9 @@ func main() {
 		}
 		image, _ := takeFlag(args, "--image")
 		network, _ := takeFlag(args, "--network")
-		die(cmdCreate(p[0], intFlag(args, "--mem", 0), intFlag(args, "--vcpu", 0), image, network))
+		res, err := rt.Create(p[0], intFlag(args, "--mem", 0), intFlag(args, "--vcpu", 0), image, network)
+		die(err)
+		printJSON(res)
 	case "exec":
 		p := positional(args)
 		if len(p) < 1 || commandAfterDash(args) == nil {
@@ -492,35 +208,45 @@ func main() {
 		ms, _ := takeFlag(args, "--timeout-ms")
 		timeout := 30 * time.Minute
 		if ms != "" {
-			if n, err := parseInt(ms); err == nil {
+			if n, err := strconv.Atoi(ms); err == nil {
 				timeout = time.Duration(n) * time.Millisecond
 			}
 		}
 		env, err := envPairs(args)
 		die(err)
-		die(cmdExec(p[0], commandAfterDash(args), user, cwd, env, timeout))
+		out, errb, code, err := rt.Exec(p[0], commandAfterDash(args), user, cwd, env, timeout)
+		die(err)
+		fmt.Print(out)
+		if errb != "" {
+			fmt.Fprint(os.Stderr, errb)
+		}
+		if code != 0 {
+			os.Exit(code)
+		}
 	case "probe":
 		p := positional(args)
 		if len(p) < 1 {
 			die(fmt.Errorf("probe requires a sandbox"))
 		}
-		v, err := attach(p[0])
-		die(err)
-		die(v.Probe(intFlag(args, "--port", 0)))
+		die(rt.Probe(p[0], intFlag(args, "--port", 0)))
 	case "shell":
 		p := positional(args)
-		die(cmdShell(p[0]))
+		die(cmdShell(rt, p[0]))
 	case "snapshot":
 		p := positional(args)
 		out, _ := takeFlag(args, "--out")
-		die(cmdSnapshotCmd(p[0], out))
+		res, err := rt.Snapshot(p[0], out)
+		die(err)
+		printJSON(res)
 	case "fork":
 		p := positional(args)
 		snap, ok := takeFlag(args, "--snapshot")
 		if !ok {
 			die(fmt.Errorf("fork requires --snapshot DIR"))
 		}
-		die(cmdFork(p[0], snap))
+		res, err := rt.Fork(p[0], snap)
+		die(err)
+		printJSON(res)
 	case "push":
 		p := positional(args)
 		if len(p) < 2 {
@@ -529,14 +255,25 @@ func main() {
 		}
 		dest, _ := takeFlag(args, "--dest")
 		chown, _ := takeFlag(args, "--chown")
-		die(cmdPush(p[0], p[1], dest, chown))
+		die(rt.Push(p[0], p[1], dest, chown))
+		if dest == "" {
+			dest = "/workspace"
+		}
+		printJSON(struct {
+			Pushed string `json:"pushed"`
+			Dest   string `json:"dest"`
+		}{p[1], dest})
 	case "pull":
 		p := positional(args)
 		if len(p) < 3 {
 			usage()
 			os.Exit(2)
 		}
-		die(cmdPull(p[0], p[1], p[2]))
+		die(rt.Pull(p[0], p[1], p[2]))
+		printJSON(struct {
+			Pulled string `json:"pulled"`
+			Local  string `json:"local"`
+		}{p[1], p[2]})
 	case "image":
 		if len(args) < 1 {
 			usage()
@@ -550,76 +287,76 @@ func main() {
 				die(fmt.Errorf("image import requires --docker <ref>"))
 			}
 			name, _ := takeFlag(rest, "--name")
-			die(cmdImageImport(ref, name, intFlag(rest, "--mem", 0), intFlag(rest, "--vcpu", 2)))
+			die(rt.ImageImport(ref, name, intFlag(rest, "--mem", 0), intFlag(rest, "--vcpu", 2)))
 		case "ls":
-			die(cmdImageLs())
+			images, err := rt.Images()
+			die(err)
+			for _, m := range images {
+				fmt.Printf("%-28s %6d MiB  %s\n", m.Name, m.MemMiB, m.Docker)
+			}
 		case "rm":
 			if len(rest) < 1 {
 				die(fmt.Errorf("image rm requires a name"))
 			}
-			die(os.RemoveAll(imageDir(rest[0])))
+			die(rt.ImageRemove(rest[0]))
 		default:
 			usage()
 			os.Exit(2)
 		}
 	case "ports":
 		p := positional(args)
-		die(cmdPorts(p[0], hasFlag(args, "--json")))
+		ingress, err := rt.Ports(p[0])
+		die(err)
+		if hasFlag(args, "--json") {
+			printJSON(ingress)
+			return
+		}
+		for _, r := range ingress {
+			fmt.Printf("%s:%d -> guest:%d\n", r.Bind, r.HostPort, r.GuestPort)
+		}
 	case "policy":
 		p := positional(args)
-		die(cmdPolicy(p[0]))
+		network, err := rt.Policy(p[0])
+		die(err)
+		b, err := json.MarshalIndent(network, "", "  ")
+		die(err)
+		fmt.Println(string(b))
 	case "netd":
-		sandbox, _ := takeFlag(args, "--sandbox")
-		die(cmdNetd(sandbox))
+		sandboxName, _ := takeFlag(args, "--sandbox")
+		die(rt.ServeNetd(sandboxName))
 	case "ls":
-		die(cmdLs(hasFlag(args, "--json")))
+		entries, err := rt.Ls()
+		die(err)
+		if entries == nil {
+			entries = []sandbox.SandboxInfo{}
+		}
+		if hasFlag(args, "--json") {
+			printJSON(entries)
+			return
+		}
+		for _, m := range entries {
+			fmt.Printf("%-28s %-8s %4d MiB  %2d vcpu  ready=%dms  %s\n", m.Name, m.Status, m.MemMiB, m.VCPUs, m.ReadyMs, m.Image)
+		}
 	case "rm":
 		p := positional(args)
-		die(cmdRm(p[0]))
+		die(rt.Remove(p[0]))
 	case "version":
 		fmt.Println("microvm 0.1.0")
 	case "agent-hash":
-		die(cmdAgentHash())
+		hash, err := sandbox.AgentHash(cfg)
+		die(err)
+		fmt.Println(hash)
 	case "stat":
-		die(cmdStat())
+		stat, err := rt.Stat()
+		die(err)
+		printJSON(stat)
 	case "bench-exec":
 		p := positional(args)
-		die(cmdBenchExec(p[0], intFlag(args, "--n", 200)))
+		res, err := rt.BenchExec(p[0], intFlag(args, "--n", 200))
+		die(err)
+		printJSON(res)
 	default:
 		usage()
 		os.Exit(2)
 	}
-}
-
-func hasFlag(args []string, name string) bool {
-	for _, a := range args {
-		if a == name {
-			return true
-		}
-	}
-	return false
-}
-
-func cmdAgentHash() error {
-	f, err := os.Open(filepath.Join(cfg.assets, "guest-agent"))
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	h := sha256.New()
-	// Version the imported-image layout (seeded paths, environment and hosts).
-	h.Write([]byte("biodome-image-v3\x00"))
-	if _, err := io.Copy(h, f); err != nil {
-		return err
-	}
-	// Guest initialization is part of the image contract too. A home/workspace
-	// mount fix must not silently reuse an older baked snapshot.
-	init, err := os.ReadFile(filepath.Join(repoRoot(), "guest", "sbx-init.sh"))
-	if err != nil {
-		return err
-	}
-	h.Write([]byte("\x00sbx-init\x00"))
-	h.Write(init)
-	fmt.Println(hex.EncodeToString(h.Sum(nil)))
-	return nil
 }

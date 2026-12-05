@@ -1,4 +1,4 @@
-package main
+package sandbox
 
 import (
 	"archive/tar"
@@ -11,36 +11,10 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/kotarCreative/biodome/runtime/microvm/internal/fc"
+	"github.com/kotarCreative/biodome/runtime/microvm/internal/host"
 )
-
-type imageMeta struct {
-	Name       string   `json:"name"`
-	Docker     string   `json:"docker_ref"`
-	Digest     string   `json:"digest"`
-	MemMiB     int      `json:"mem_mib"`
-	VCPUs      int      `json:"vcpus"`
-	Entrypoint []string `json:"entrypoint,omitempty"`
-	User       string   `json:"user"`
-	Rootfs     string   `json:"rootfs"`
-	Snapshot   string   `json:"snapshot"`
-	CreatedAt  string   `json:"created_at"`
-}
-
-func imagesDir() string { return filepath.Join(cfg.home, "images") }
-
-func imageDir(name string) string { return filepath.Join(imagesDir(), name) }
-
-func loadImage(name string) (*imageMeta, error) {
-	b, err := os.ReadFile(filepath.Join(imageDir(name), "image.json"))
-	if err != nil {
-		return nil, err
-	}
-	var m imageMeta
-	if err := json.Unmarshal(b, &m); err != nil {
-		return nil, err
-	}
-	return &m, nil
-}
 
 type dockerConfig struct {
 	Entrypoint []string `json:"Entrypoint"`
@@ -106,9 +80,9 @@ func shellQuote(parts []string) string {
 	return strings.Join(quoted, " ")
 }
 
-// cmdImageImport turns a Docker image into a bootable ext4 rootfs plus a warm
+// ImageImport turns a Docker image into a bootable ext4 rootfs plus a warm
 // Firecracker snapshot, so every sandbox start is a ~10ms fork.
-func cmdImageImport(ref, name string, memMiB, vcpus int) error {
+func (r *Runtime) ImageImport(ref, name string, memMiB, vcpus int) error {
 	if name == "" {
 		name = strings.NewReplacer("/", "-", ":", "-", "@", "-").Replace(ref)
 	}
@@ -118,7 +92,7 @@ func cmdImageImport(ref, name string, memMiB, vcpus int) error {
 	if vcpus <= 0 {
 		vcpus = 2
 	}
-	dir := imageDir(name)
+	dir := r.cfg.ImageDir(name)
 	if _, err := os.Stat(dir); err == nil {
 		return fmt.Errorf("image %q already exists", name)
 	}
@@ -131,11 +105,11 @@ func cmdImageImport(ref, name string, memMiB, vcpus int) error {
 			_ = os.RemoveAll(dir)
 		}
 	}()
-	agentBin := filepath.Join(cfg.assets, "guest-agent")
+	agentBin := filepath.Join(r.cfg.Assets, "guest-agent")
 	if _, err := os.Stat(agentBin); err != nil {
 		return fmt.Errorf("guest agent missing: run bench/build-rootfs.sh first (%w)", err)
 	}
-	initScript := filepath.Join(repoRoot(), "guest", "sbx-init.sh")
+	initScript := filepath.Join(host.RepoRoot(), "guest", "sbx-init.sh")
 
 	imageConfig, digest, err := dockerImageConfig(ref)
 	if err != nil {
@@ -181,7 +155,7 @@ func cmdImageImport(ref, name string, memMiB, vcpus int) error {
 	if err := os.MkdirAll(filepath.Join(staging, "etc/sbx"), 0o755); err != nil {
 		return err
 	}
-	if err := writeJSON(filepath.Join(staging, "etc/sbx/environment.json"), imageConfig.Env); err != nil {
+	if err := host.WriteJSON(filepath.Join(staging, "etc/sbx/environment.json"), imageConfig.Env); err != nil {
 		return err
 	}
 	if err := prepareWritableState(staging); err != nil {
@@ -248,26 +222,26 @@ func cmdImageImport(ref, name string, memMiB, vcpus int) error {
 	// Profile/image names can exceed the Unix socket path limit during baking.
 	identity := sha256.Sum256([]byte(name))
 	vmName := fmt.Sprintf("image-%x", identity[:12])
-	_ = cmdRm(vmName)
+	_ = r.Remove(vmName)
 	fmt.Printf("booting image and baking snapshot (%d MiB, %d vcpu)\n", memMiB, vcpus)
-	if err := createFromRootfs(vmName, rootfs, memMiB, vcpus); err != nil {
+	if err := r.createFromRootfs(vmName, rootfs, memMiB, vcpus); err != nil {
 		return fmt.Errorf("boot imported image: %w", err)
 	}
 	if len(argv) > 0 {
 		time.Sleep(750 * time.Millisecond)
 	}
 	snapDir := filepath.Join(dir, "snapshot")
-	if _, err := snapshotAttached(vmName, snapDir); err != nil {
+	if _, err := r.snapshotAttached(vmName, snapDir); err != nil {
 		return fmt.Errorf("snapshot imported image: %w", err)
 	}
-	_ = cmdRm(vmName)
+	_ = r.Remove(vmName)
 
-	meta := imageMeta{
+	meta := &host.Image{
 		Name: name, Docker: ref, Digest: digest, MemMiB: memMiB, VCPUs: vcpus,
 		Entrypoint: argv, User: runtimeUser, Rootfs: rootfs, Snapshot: snapDir,
-		CreatedAt: nowRFC3339(),
+		CreatedAt: host.NowRFC3339(),
 	}
-	if err := writeJSON(filepath.Join(dir, "image.json"), meta); err != nil {
+	if err := r.cfg.SaveImage(meta); err != nil {
 		return err
 	}
 	_ = os.Remove(exportPath)
@@ -275,6 +249,40 @@ func cmdImageImport(ref, name string, memMiB, vcpus int) error {
 	fmt.Printf("image %q ready (%d MiB rootfs, snapshot %s)\n", name, sizeMB, snapDir)
 	succeeded = true
 	return nil
+}
+
+// Images lists imported images.
+func (r *Runtime) Images() ([]host.Image, error) {
+	entries, err := os.ReadDir(r.cfg.ImagesDir())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var out []host.Image
+	for _, e := range entries {
+		m, err := r.cfg.LoadImage(e.Name())
+		if err != nil {
+			continue
+		}
+		out = append(out, *m)
+	}
+	return out, nil
+}
+
+// ImageRemove deletes an imported image and its snapshot.
+func (r *Runtime) ImageRemove(name string) error {
+	return os.RemoveAll(r.cfg.ImageDir(name))
+}
+
+func (r *Runtime) snapshotAttached(name, dir string) (int64, error) {
+	m, err := r.cfg.LoadMeta(name)
+	if err != nil {
+		return 0, err
+	}
+	v := &fc.VM{Name: m.Name, Dir: r.cfg.VMDir(name), API: m.API, Vsock: m.Vsock, PID: m.PID}
+	return v.Snapshot(dir)
 }
 
 // homeForUser resolves a user (name or uid) against the image's /etc/passwd.
@@ -293,14 +301,6 @@ func homeForUser(staging, user string) string {
 		}
 	}
 	return ""
-}
-
-func snapshotAttached(name, dir string) (int64, error) {
-	v, err := attach(name)
-	if err != nil {
-		return 0, err
-	}
-	return v.snapshotTo(dir)
 }
 
 func extractTarFile(path, dest string) error {
@@ -353,6 +353,14 @@ func extractTarFile(path, dest string) error {
 	}
 }
 
+func cleanJoin(base, name string) (string, error) {
+	p := filepath.Clean("/" + name)
+	if strings.HasPrefix(p, "/..") {
+		return "", fmt.Errorf("path escapes root: %q", name)
+	}
+	return filepath.Join(base, p), nil
+}
+
 func dirSize(root string) (int64, error) {
 	var total int64
 	err := filepath.Walk(root, func(_ string, fi os.FileInfo, err error) error {
@@ -383,12 +391,4 @@ func copyFile(src, dst string, mode os.FileMode) error {
 	defer out.Close()
 	_, err = io.Copy(out, in)
 	return err
-}
-
-func writeJSON(path string, v any) error {
-	b, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(path, b, 0o644)
 }

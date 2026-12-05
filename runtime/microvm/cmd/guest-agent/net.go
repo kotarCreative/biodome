@@ -19,9 +19,9 @@ import (
 // Network shims live inside the guest. They never touch a NIC: every byte goes
 // over virtio-vsock to the host-side netd, which enforces policy.
 const (
-	hostCID      = 2
-	proxyPort    = 5001
-	dnsPort      = 5002
+	hostCID       = 2
+	proxyPort     = 5001
+	dnsPort       = 5002
 	httpProxyAddr = "127.0.0.1:3128"
 	socksAddr     = "127.0.0.1:1080"
 	dnsAddr       = "127.0.0.1:53"

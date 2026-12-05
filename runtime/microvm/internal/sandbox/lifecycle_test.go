@@ -1,8 +1,7 @@
-package main
+package sandbox
 
 import (
 	"bufio"
-	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -11,6 +10,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/kotarCreative/biodome/runtime/microvm/internal/host"
 )
 
 // A real child listener exercises release of the port, not just removal of a
@@ -25,17 +26,16 @@ func TestCleanupHelper(t *testing.T) {
 	}
 	ch := make(chan os.Signal, 1)
 	signal.Notify(ch, syscall.SIGTERM)
-	fmt.Println(ln.Addr().String())
+	_, _ = os.Stdout.WriteString(ln.Addr().String() + "\n")
 	<-ch
 	ln.Close()
 	os.Exit(0)
 }
 
-func withTestConfig(t *testing.T) {
+func withTestConfig(t *testing.T) (*Runtime, host.Config) {
 	t.Helper()
-	old := cfg
-	cfg.home = t.TempDir()
-	t.Cleanup(func() { cfg = old })
+	cfg := host.Config{Home: t.TempDir()}
+	return New(cfg), cfg
 }
 
 func listenerProcess(t *testing.T) (*exec.Cmd, string) {
@@ -58,22 +58,22 @@ func listenerProcess(t *testing.T) (*exec.Cmd, string) {
 }
 
 func TestRmStopsVMAndNetworkAndReleasesPort(t *testing.T) {
-	withTestConfig(t)
+	rt, cfg := withTestConfig(t)
 	vmProcess, _ := listenerProcess(t)
 	netProcess, addr := listenerProcess(t)
-	if err := os.MkdirAll(vmDir("run"), 0o700); err != nil {
+	if err := os.MkdirAll(cfg.VMDir("run"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := saveMeta(&vmMeta{Name: "run", PID: vmProcess.Process.Pid}); err != nil {
+	if err := cfg.SaveMeta(&host.Meta{Name: "run", PID: vmProcess.Process.Pid}); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeJSON(filepath.Join(vmDir("run"), "netd.json"), netdInfo{PID: netProcess.Process.Pid}); err != nil {
+	if err := host.WriteJSON(filepath.Join(cfg.VMDir("run"), "netd-process.json"), host.NetdInfo{PID: netProcess.Process.Pid}); err != nil {
 		t.Fatal(err)
 	}
-	if err := cmdRm("run"); err != nil {
+	if err := rt.Remove("run"); err != nil {
 		t.Fatal(err)
 	}
-	if processAlive(vmProcess.Process.Pid) || processAlive(netProcess.Process.Pid) {
+	if host.ProcessAlive(vmProcess.Process.Pid) || host.ProcessAlive(netProcess.Process.Pid) {
 		t.Fatal("sandbox process survived removal")
 	}
 	ln, err := net.Listen("tcp", addr)
@@ -81,65 +81,66 @@ func TestRmStopsVMAndNetworkAndReleasesPort(t *testing.T) {
 		t.Fatalf("network listener survived removal: %v", err)
 	}
 	ln.Close()
-	if _, err := os.Stat(vmDir("run")); !os.IsNotExist(err) {
+	if _, err := os.Stat(cfg.VMDir("run")); !os.IsNotExist(err) {
 		t.Fatal("sandbox state was not removed")
 	}
-	if err := cmdRm("run"); err != nil {
+	if err := rt.Remove("run"); err != nil {
 		t.Fatalf("removal should be idempotent: %v", err)
 	}
 }
 
 func TestRmPreservesFailedCleanupState(t *testing.T) {
-	withTestConfig(t)
-	if err := os.MkdirAll(vmDir("run"), 0o700); err != nil {
+	rt, cfg := withTestConfig(t)
+	if err := os.MkdirAll(cfg.VMDir("run"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := saveMeta(&vmMeta{Name: "run", PID: 0}); err != nil {
+	if err := cfg.SaveMeta(&host.Meta{Name: "run", PID: 0}); err != nil {
 		t.Fatal(err)
 	}
-	if err := cmdRm("run"); err == nil {
+	if err := rt.Remove("run"); err == nil {
 		t.Fatal("invalid process identity should fail cleanup")
 	}
-	if _, err := os.Stat(filepath.Join(vmDir("run"), "vm.json")); err != nil {
+	if _, err := os.Stat(filepath.Join(cfg.VMDir("run"), "vm.json")); err != nil {
 		t.Fatalf("failed cleanup state must remain: %v", err)
 	}
 }
 
 func TestCreateFailureRemovesPartialDirectory(t *testing.T) {
-	withTestConfig(t)
-	cfg.fc = filepath.Join(cfg.home, "missing-firecracker")
-	if err := cmdCreate("broken", 256, 1, "", ""); err == nil {
+	rt, cfg := withTestConfig(t)
+	cfg.Firecracker = filepath.Join(cfg.Home, "missing-firecracker")
+	rt = New(cfg)
+	if _, err := rt.Create("broken", 256, 1, "", ""); err == nil {
 		t.Fatal("expected startup failure")
 	}
-	if _, err := os.Stat(vmDir("broken")); !os.IsNotExist(err) {
+	if _, err := os.Stat(cfg.VMDir("broken")); !os.IsNotExist(err) {
 		t.Fatal("partial sandbox directory survived failed create")
 	}
 }
 
 func TestInvalidProcessIDsAreNeverSignalled(t *testing.T) {
 	for _, pid := range []int{-1, 0, 1} {
-		if err := signalProcess(pid, syscall.SIGTERM); err == nil {
+		if err := host.Signal(pid, syscall.SIGTERM); err == nil {
 			t.Fatalf("accepted dangerous pid %d", pid)
 		}
-		if processAlive(pid) {
+		if host.ProcessAlive(pid) {
 			t.Fatalf("accepted dangerous pid %d as running", pid)
 		}
 	}
 }
 
 func TestStopNetdWithoutVMMetadata(t *testing.T) {
-	withTestConfig(t)
+	rt, cfg := withTestConfig(t)
 	child, _ := listenerProcess(t)
-	if err := os.MkdirAll(vmDir("partial"), 0o700); err != nil {
+	if err := os.MkdirAll(cfg.VMDir("partial"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeJSON(filepath.Join(vmDir("partial"), "netd-process.json"), netdInfo{PID: child.Process.Pid}); err != nil {
+	if err := host.WriteJSON(filepath.Join(cfg.VMDir("partial"), "netd-process.json"), host.NetdInfo{PID: child.Process.Pid}); err != nil {
 		t.Fatal(err)
 	}
-	if err := cmdRm("partial"); err != nil {
+	if err := rt.Remove("partial"); err != nil {
 		t.Fatal(err)
 	}
-	if !waitStopped(child.Process.Pid, time.Second) {
+	if !host.WaitStopped(child.Process.Pid, time.Second) {
 		t.Fatal("network process survived incomplete VM state")
 	}
 }
