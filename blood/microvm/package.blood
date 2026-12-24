@@ -1,0 +1,5 @@
+Package {
+    name: "microvm"
+    entry: "microvm.main"
+    ffi: Ffi {}
+}

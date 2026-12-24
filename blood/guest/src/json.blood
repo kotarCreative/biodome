@@ -1,0 +1,658 @@
+namespace guest.json
+
+pub struct Request {
+    pub id: i64
+    pub op: str
+    pub cmd: Vec<str>
+    pub cwd: str
+    pub env: Vec<(str, str)>
+    pub user: str
+    pub timeout_ms: i64
+    pub dest: str
+    pub paths: Vec<str>
+    pub tar: str
+    pub uid: i64
+    pub gid: i64
+    pub chown: str
+    pub egress: bool
+    pub ingress_ports: Vec<i64>
+    pub port: i64
+}
+
+pub fn new_request() -> Request {
+    Request {
+        id: 0,
+        op: "",
+        cmd: [],
+        cwd: "",
+        env: [],
+        user: "",
+        timeout_ms: 0,
+        dest: "",
+        paths: [],
+        tar: "",
+        uid: 0,
+        gid: 0,
+        chown: "",
+        egress: false,
+        ingress_ports: [],
+        port: 0,
+    }
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn skip_ws(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && is_ws(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn hex_digit(b: u8) -> i32 {
+    if b >= '0' && b <= '9' {
+        return (b - '0').to_i32()
+    }
+    if b >= 'a' && b <= 'f' {
+        return (b - 'a').to_i32() + 10
+    }
+    if b >= 'A' && b <= 'F' {
+        return (b - 'A').to_i32() + 10
+    }
+    -1
+}
+
+priv fn push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xc0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xe0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else {
+        out.push_byte((0xf0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    }
+}
+
+priv fn parse_hex4(s: str, at: u64) -> u32 fails { guest.err.Failure } {
+    if at + 4 > s.len() {
+        fail guest.err.Failure { message: "short unicode escape" }
+    }
+    let v: u32 = 0
+    let i: u64 = 0
+    while i < 4 {
+        let d = hex_digit(s.byte(at + i))
+        if d < 0 {
+            fail guest.err.Failure { message: "bad unicode escape" }
+        }
+        v = (v << 4) | d.to_u32()
+        i += 1
+    }
+    v
+}
+
+priv fn parse_string(s: str, start: u64) -> (str, u64) fails { guest.err.Failure } {
+    if start >= s.len() || s.byte(start) != '"' {
+        fail guest.err.Failure { message: "expected string" }
+    }
+    let out = std.bytes.Bytes.new()
+    let i = start + 1
+    let seg = i
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            if i > seg {
+                out.push_bytes(s[seg..i])
+            }
+            let text = try { out.to_str()? } catch { std.Malformed { .. } => {
+                fail guest.err.Failure { message: "invalid utf-8 in string" }
+            } }
+            return (text, i + 1)
+        }
+        if b == '\\' {
+            if i > seg {
+                out.push_bytes(s[seg..i])
+            }
+            if i + 1 >= s.len() {
+                fail guest.err.Failure { message: "unterminated escape" }
+            }
+            let esc = s.byte(i + 1)
+            if esc == '"' {
+                out.push_byte('"')
+                i += 2
+            } else if esc == '\\' {
+                out.push_byte('\\')
+                i += 2
+            } else if esc == '/' {
+                out.push_byte('/')
+                i += 2
+            } else if esc == 'b' {
+                out.push_byte(8u8)
+                i += 2
+            } else if esc == 'f' {
+                out.push_byte(12u8)
+                i += 2
+            } else if esc == 'n' {
+                out.push_byte('\n')
+                i += 2
+            } else if esc == 'r' {
+                out.push_byte('\r')
+                i += 2
+            } else if esc == 't' {
+                out.push_byte('\t')
+                i += 2
+            } else if esc == 'u' {
+                let cp = parse_hex4(s, i + 2)?
+                let mut_cp = cp
+                let next_i = i + 6
+                if cp >= 0xd800u32 && cp <= 0xdbffu32 {
+                    if next_i + 6 <= s.len() && s.byte(next_i) == '\\' && s.byte(next_i + 1) == 'u' {
+                        let lo = parse_hex4(s, next_i + 2)?
+                        if lo >= 0xdc00u32 && lo <= 0xdfffu32 {
+                            mut_cp = 0x10000u32 + ((cp - 0xd800u32) << 10) + (lo - 0xdc00u32)
+                            push_utf8(mut out, mut_cp)
+                            i = next_i + 6
+                        } else {
+                            push_utf8(mut out, mut_cp)
+                            i = next_i
+                        }
+                    } else {
+                        push_utf8(mut out, mut_cp)
+                        i = next_i
+                    }
+                } else {
+                    push_utf8(mut out, mut_cp)
+                    i = next_i
+                }
+            } else {
+                fail guest.err.Failure { message: "bad string escape" }
+            }
+            seg = i
+        } else if b < 32u8 {
+            fail guest.err.Failure { message: "control character in string" }
+        } else {
+            i += 1
+        }
+    }
+    fail guest.err.Failure { message: "unterminated string" }
+}
+
+priv fn parse_int(s: str, start: u64) -> (i64, u64) fails { guest.err.Failure } {
+    let i = start
+    let neg = false
+    if i < s.len() && s.byte(i) == '-' {
+        neg = true
+        i += 1
+    }
+    if i >= s.len() || s.byte(i) < '0' || s.byte(i) > '9' {
+        fail guest.err.Failure { message: "expected integer" }
+    }
+    let value: i64 = 0
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+        let d = (s.byte(i) - '0').to_i64()
+        if value > (9223372036854775807i64 - d) / 10 {
+            fail guest.err.Failure { message: "integer out of range" }
+        }
+        value = value * 10 + d
+        i += 1
+    }
+    if neg {
+        return (-value, i)
+    }
+    (value, i)
+}
+
+priv fn parse_bool(s: str, start: u64) -> (bool, u64) fails { guest.err.Failure } {
+    if start + 4 <= s.len() && s[start..start + 4] == "true" {
+        return (true, start + 4)
+    }
+    if start + 5 <= s.len() && s[start..start + 5] == "false" {
+        return (false, start + 5)
+    }
+    fail guest.err.Failure { message: "expected boolean" }
+}
+
+priv fn parse_null(s: str, start: u64) -> u64 fails { guest.err.Failure } {
+    if start + 4 <= s.len() && s[start..start + 4] == "null" {
+        return start + 4
+    }
+    fail guest.err.Failure { message: "expected null" }
+}
+
+priv fn parse_string_array(s: str, start: u64) -> (Vec<str>, u64) fails { guest.err.Failure } {
+    let i = skip_ws(s, start)
+    let items: Vec<str> = []
+    if i < s.len() && s.byte(i) == 'n' {
+        let next = parse_null(s, i)?
+        return (items, next)
+    }
+    if i >= s.len() || s.byte(i) != '[' {
+        fail guest.err.Failure { message: "expected string array" }
+    }
+    i += 1
+    i = skip_ws(s, i)
+    if i < s.len() && s.byte(i) == ']' {
+        return (items, i + 1)
+    }
+    loop {
+        i = skip_ws(s, i)
+        let (v, next) = parse_string(s, i)?
+        items.push(v)
+        i = skip_ws(s, next)
+        if i >= s.len() {
+            fail guest.err.Failure { message: "unterminated array" }
+        }
+        let b = s.byte(i)
+        if b == ',' {
+            i += 1
+            continue
+        }
+        if b == ']' {
+            return (items, i + 1)
+        }
+        fail guest.err.Failure { message: "expected ',' or ']' in array" }
+    }
+}
+
+priv fn parse_int_array(s: str, start: u64) -> (Vec<i64>, u64) fails { guest.err.Failure } {
+    let i = skip_ws(s, start)
+    let items: Vec<i64> = []
+    if i < s.len() && s.byte(i) == 'n' {
+        let next = parse_null(s, i)?
+        return (items, next)
+    }
+    if i >= s.len() || s.byte(i) != '[' {
+        fail guest.err.Failure { message: "expected integer array" }
+    }
+    i += 1
+    i = skip_ws(s, i)
+    if i < s.len() && s.byte(i) == ']' {
+        return (items, i + 1)
+    }
+    loop {
+        i = skip_ws(s, i)
+        let (v, next) = parse_int(s, i)?
+        items.push(v)
+        i = skip_ws(s, next)
+        if i >= s.len() {
+            fail guest.err.Failure { message: "unterminated integer array" }
+        }
+        let b = s.byte(i)
+        if b == ',' {
+            i += 1
+            continue
+        }
+        if b == ']' {
+            return (items, i + 1)
+        }
+        fail guest.err.Failure { message: "expected ',' or ']' in integer array" }
+    }
+}
+
+priv fn parse_env_object(s: str, start: u64) -> (Vec<(str, str)>, u64) fails { guest.err.Failure } {
+    let i = skip_ws(s, start)
+    let items: Vec<(str, str)> = []
+    if i < s.len() && s.byte(i) == 'n' {
+        let next = parse_null(s, i)?
+        return (items, next)
+    }
+    if i >= s.len() || s.byte(i) != '{' {
+        fail guest.err.Failure { message: "expected environment object" }
+    }
+    i += 1
+    i = skip_ws(s, i)
+    if i < s.len() && s.byte(i) == '}' {
+        return (items, i + 1)
+    }
+    loop {
+        i = skip_ws(s, i)
+        let (k, next) = parse_string(s, i)?
+        i = skip_ws(s, next)
+        if i >= s.len() || s.byte(i) != ':' {
+            fail guest.err.Failure { message: "expected ':' in environment" }
+        }
+        i = skip_ws(s, i + 1)
+        let (v, next2) = parse_string(s, i)?
+        items.push((k, v))
+        i = skip_ws(s, next2)
+        if i >= s.len() {
+            fail guest.err.Failure { message: "unterminated environment object" }
+        }
+        let b = s.byte(i)
+        if b == ',' {
+            i += 1
+            continue
+        }
+        if b == '}' {
+            return (items, i + 1)
+        }
+        fail guest.err.Failure { message: "expected ',' or '}' in environment" }
+    }
+}
+
+priv fn skip_number(s: str, start: u64) -> u64 fails { guest.err.Failure } {
+    let i = start
+    if i < s.len() && s.byte(i) == '-' {
+        i += 1
+    }
+    let digits: u64 = 0
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+        i += 1
+        digits += 1
+    }
+    if digits == 0 {
+        fail guest.err.Failure { message: "bad number" }
+    }
+    if i < s.len() && s.byte(i) == '.' {
+        i += 1
+        let frac: u64 = 0
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+            i += 1
+            frac += 1
+        }
+        if frac == 0 {
+            fail guest.err.Failure { message: "bad number" }
+        }
+    }
+    if i < s.len() && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        if i < s.len() && (s.byte(i) == '+' || s.byte(i) == '-') {
+            i += 1
+        }
+        let exp: u64 = 0
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+            i += 1
+            exp += 1
+        }
+        if exp == 0 {
+            fail guest.err.Failure { message: "bad number" }
+        }
+    }
+    i
+}
+
+priv fn skip_value(s: str, start: u64) -> u64 fails { guest.err.Failure } {
+    let i = skip_ws(s, start)
+    if i >= s.len() {
+        fail guest.err.Failure { message: "expected value" }
+    }
+    let b = s.byte(i)
+    if b == '"' {
+        let (_, next) = parse_string(s, i)?
+        return next
+    }
+    if b == '{' {
+        i += 1
+        i = skip_ws(s, i)
+        if i < s.len() && s.byte(i) == '}' {
+            return i + 1
+        }
+        loop {
+            i = skip_ws(s, i)
+            let (_, next) = parse_string(s, i)?
+            i = skip_ws(s, next)
+            if i >= s.len() || s.byte(i) != ':' {
+                fail guest.err.Failure { message: "expected ':'" }
+            }
+            i = skip_value(s, i + 1)?
+            i = skip_ws(s, i)
+            if i >= s.len() {
+                fail guest.err.Failure { message: "unterminated object" }
+            }
+            let c = s.byte(i)
+            if c == ',' {
+                i += 1
+                continue
+            }
+            if c == '}' {
+                return i + 1
+            }
+            fail guest.err.Failure { message: "expected ',' or '}'" }
+        }
+    }
+    if b == '[' {
+        i += 1
+        i = skip_ws(s, i)
+        if i < s.len() && s.byte(i) == ']' {
+            return i + 1
+        }
+        loop {
+            i = skip_value(s, i)?
+            i = skip_ws(s, i)
+            if i >= s.len() {
+                fail guest.err.Failure { message: "unterminated array" }
+            }
+            let c = s.byte(i)
+            if c == ',' {
+                i += 1
+                continue
+            }
+            if c == ']' {
+                return i + 1
+            }
+            fail guest.err.Failure { message: "expected ',' or ']'" }
+        }
+    }
+    if b == 't' {
+        if i + 4 <= s.len() && s[i..i + 4] == "true" {
+            return i + 4
+        }
+        fail guest.err.Failure { message: "bad literal" }
+    }
+    if b == 'f' {
+        if i + 5 <= s.len() && s[i..i + 5] == "false" {
+            return i + 5
+        }
+        fail guest.err.Failure { message: "bad literal" }
+    }
+    if b == 'n' {
+        return parse_null(s, i)?
+    }
+    skip_number(s, i)?
+}
+
+pub fn parse_request(text: str) -> Request fails { guest.err.Failure } {
+    let s = text.trim()
+    let req = new_request()
+    let i = skip_ws(s, 0)
+    if i >= s.len() || s.byte(i) != '{' {
+        fail guest.err.Failure { message: "expected JSON object" }
+    }
+    i += 1
+    i = skip_ws(s, i)
+    if i < s.len() && s.byte(i) == '}' {
+        i += 1
+    } else {
+        loop {
+            i = skip_ws(s, i)
+            let (key, next) = parse_string(s, i)?
+            i = skip_ws(s, next)
+            if i >= s.len() || s.byte(i) != ':' {
+                fail guest.err.Failure { message: "expected ':'" }
+            }
+            i = skip_ws(s, i + 1)
+            if key == "id" {
+                let (v, n) = parse_int(s, i)?
+                req.id = v
+                i = n
+            } else if key == "op" {
+                let (v, n) = parse_string(s, i)?
+                req.op = v
+                i = n
+            } else if key == "cmd" {
+                let (v, n) = parse_string_array(s, i)?
+                req.cmd = v
+                i = n
+            } else if key == "cwd" {
+                let (v, n) = parse_string(s, i)?
+                req.cwd = v
+                i = n
+            } else if key == "env" {
+                let (v, n) = parse_env_object(s, i)?
+                req.env = v
+                i = n
+            } else if key == "user" {
+                let (v, n) = parse_string(s, i)?
+                req.user = v
+                i = n
+            } else if key == "timeout_ms" {
+                let (v, n) = parse_int(s, i)?
+                req.timeout_ms = v
+                i = n
+            } else if key == "dest" {
+                let (v, n) = parse_string(s, i)?
+                req.dest = v
+                i = n
+            } else if key == "paths" {
+                let (v, n) = parse_string_array(s, i)?
+                req.paths = v
+                i = n
+            } else if key == "tar" {
+                let (v, n) = parse_string(s, i)?
+                req.tar = v
+                i = n
+            } else if key == "uid" {
+                let (v, n) = parse_int(s, i)?
+                req.uid = v
+                i = n
+            } else if key == "gid" {
+                let (v, n) = parse_int(s, i)?
+                req.gid = v
+                i = n
+            } else if key == "chown" {
+                let (v, n) = parse_string(s, i)?
+                req.chown = v
+                i = n
+            } else if key == "egress" {
+                let (v, n) = parse_bool(s, i)?
+                req.egress = v
+                i = n
+            } else if key == "ingress_ports" {
+                let (v, n) = parse_int_array(s, i)?
+                req.ingress_ports = v
+                i = n
+            } else if key == "port" {
+                let (v, n) = parse_int(s, i)?
+                req.port = v
+                i = n
+            } else {
+                i = skip_value(s, i)?
+            }
+            i = skip_ws(s, i)
+            if i >= s.len() {
+                fail guest.err.Failure { message: "unterminated object" }
+            }
+            let b = s.byte(i)
+            if b == ',' {
+                i += 1
+                continue
+            }
+            if b == '}' {
+                i += 1
+                break
+            }
+            fail guest.err.Failure { message: "expected ',' or '}'" }
+        }
+    }
+    i = skip_ws(s, i)
+    if i != s.len() {
+        fail guest.err.Failure { message: "trailing data after JSON object" }
+    }
+    req
+}
+
+pub fn parse_string_list(text: str) -> Vec<str> fails { guest.err.Failure } {
+    let s = text.trim()
+    let i = skip_ws(s, 0)
+    let (items, next) = parse_string_array(s, i)?
+    if skip_ws(s, next) != s.len() {
+        fail guest.err.Failure { message: "trailing data after JSON array" }
+    }
+    items
+}
+
+pub fn push_json_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            push_hex_digit(mut out, (b >> 4) & 15u8)
+            push_hex_digit(mut out, b & 15u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte('"')
+}
+
+priv fn push_hex_digit(mut out: std.bytes.Bytes, d: u8) {
+    if d < 10u8 {
+        out.push_byte('0' + d)
+    } else {
+        out.push_byte('a' + d - 10u8)
+    }
+}
+
+pub fn write_response(
+    mut out: std.bytes.Bytes,
+    id: i64,
+    stdout: [u8],
+    stderr: [u8],
+    exit: i32,
+    err: str,
+    dur_ms: i64,
+    tar: [u8],
+) {
+    out.push_str("{\"id\":")
+    out.push_i64(id)
+    if stdout.len() > 0 {
+        out.push_str(",\"stdout\":\"")
+        guest.b64.encode_into(mut out, stdout)
+        out.push_byte('"')
+    }
+    if stderr.len() > 0 {
+        out.push_str(",\"stderr\":\"")
+        guest.b64.encode_into(mut out, stderr)
+        out.push_byte('"')
+    }
+    out.push_str(",\"exit\":")
+    out.push_i64(exit.to_i64())
+    if err.len() > 0 {
+        out.push_str(",\"err\":")
+        push_json_string(mut out, err)
+    }
+    out.push_str(",\"dur_ms\":")
+    out.push_i64(dur_ms)
+    if tar.len() > 0 {
+        out.push_str(",\"tar\":\"")
+        guest.b64.encode_into(mut out, tar)
+        out.push_byte('"')
+    }
+    out.push_str("}\n")
+}

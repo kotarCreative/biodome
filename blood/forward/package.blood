@@ -1,0 +1,11 @@
+Package {
+    name: "biodome-forward"
+    entry: "forward.main"
+    ffi: Ffi {
+        symbols: [
+            "accept4", "clock_gettime", "close", "fcntl", "fstat", "lstat",
+            "getsockname", "open", "poll", "recv", "rename", "send",
+            "setsockopt", "shutdown", "write"
+        ]
+    }
+}

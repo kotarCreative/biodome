@@ -1,0 +1,5 @@
+Package {
+    name: "biodome-network"
+    entry: "network.cli.main"
+    ffi: Ffi {}
+}

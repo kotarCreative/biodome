@@ -1,0 +1,72 @@
+{
+  "name": "@kotarcreative/biodome",
+  "version": "0.1.0",
+  "description": "Self-contained development environments powered by composable primitives",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./app": {
+      "types": "./dist/apps/index.d.ts",
+      "import": "./dist/apps/index.js"
+    },
+    "./recipes/computer-use": {
+      "types": "./dist/recipes/computer-use.d.ts",
+      "import": "./dist/recipes/computer-use.js"
+    }
+  },
+  "bin": {
+    "biodome": "dist/cli/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "npm run clean && tsc -p tsconfig.build.json",
+    "clean": "node --input-type=module --eval \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true });\"",
+    "prepack": "npm run build --prefix ../core && npm run build",
+    "dev": "node dist/cli/index.js",
+    "format": "oxfmt --write src",
+    "format:check": "oxfmt --check src",
+    "lint": "oxlint --disable-nested-config -c ../../.oxlintrc.json src",
+    "test": "vitest",
+    "test:run": "vitest run --passWithNoTests",
+    "typecheck": "tsc --noEmit"
+  },
+  "keywords": [
+    "biodome",
+    "development-environment",
+    "containers",
+    "dev-server"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kotarCreative/biodome.git"
+  },
+  "homepage": "https://github.com/kotarCreative/biodome#readme",
+  "bugs": {
+    "url": "https://github.com/kotarCreative/biodome/issues"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "oxfmt": "^0.59.0",
+    "oxlint": "^1.74.0",
+    "typescript": "^5.5.4",
+    "vitest": "^2.0.0"
+  },
+  "dependencies": {
+    "@kotarcreative/biodome-core": "0.1.0",
+    "commander": "^12.0.0",
+    "effect": "4.0.0-beta.103"
+  }
+}

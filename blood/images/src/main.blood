@@ -1,0 +1,4032 @@
+// Native Blood 0.0.19 Docker-image to Firecracker template preparation.
+//
+// Usage:
+//   biodome-images prepare IMAGE_REF TEMPLATE_DIR [--mem N] [--vcpu N]
+//
+// IMAGE_REF must resolve to a Docker image already present locally. The helper
+// exports it with docker create/export, extracts the rootfs into an unprivileged
+// staging directory with root-confined path handling, embeds the existing Blood
+// guest agent, glibc loader/libc and sbx-init, builds an ext4 rootfs with the
+// system mkfs.ext4, boots it through the trusted sibling biodome-host with a
+// private MICROVM_ASSETS override, snapshots it under TEMPLATE_DIR/snapshot,
+// and removes the disposable source sandbox. The backing rootfs is preserved.
+
+namespace images
+
+const FORMAT_VERSION: u64 = 1u64
+const SNAPSHOT_FORMAT: str = "firecracker-full-v1"
+const DEFAULT_MEM_MIB: u64 = 2048u64
+const DEFAULT_VCPUS: u64 = 2u64
+const MAX_MEM_MIB: u64 = 1_048_576u64
+const MAX_VCPUS: u64 = 255u64
+const MAX_TAR_ENTRIES: u64 = 2_000_000u64
+const MAX_TAR_PATH: u64 = 4096u64
+const MAX_PAX_BYTES: u64 = 1_048_576u64
+const COPY_CHUNK: u64 = 65_536u64
+const MAX_TEMP_BASE_LEN: u64 = 20u64
+const IDENTITY_FILE: str = "identity.json"
+const PARTIAL_FILE: str = ".partial"
+
+struct Failure {
+    message: str
+}
+
+struct DockerConfig {
+    env: Vec<str>
+    argv: Vec<str>
+    user: str
+    working_dir: str
+    digest: str
+}
+
+struct Identity {
+    format_version: u64
+    snapshot_format: str
+    digest: str
+    mem_mib: u64
+    vcpus: u64
+    agent_sha256: str
+    init_sha256: str
+    loader_sha256: str
+    libc_sha256: str
+    kernel_sha256: str
+    firecracker_sha256: str
+    identity_sha256: str
+}
+
+struct Artifacts {
+    rootfs_bytes: u64
+    vmstate_bytes: u64
+    mem_bytes: u64
+}
+
+struct StoredIdentity {
+    identity: Identity
+    artifacts: Artifacts
+}
+
+struct DirMode {
+    rel: str
+    mode: u32
+    depth: u64
+}
+
+struct Paths {
+    repo: str
+    helper: str
+    host: str
+    agent: str
+    init: str
+    loader_fixture: str
+    kernel: str
+    firecracker: str
+    guest_dir: str
+}
+
+struct IdentityInputs {
+    cfg: DockerConfig
+    paths: Paths
+    workdir: str
+    loader_path: str
+    libc_path: str
+    identity: Identity
+}
+
+// ---------------------------------------------------------------- basic helpers
+
+fn usage() -> str {
+    "biodome-images - prepare and manage Firecracker templates\n\nusage:\n  biodome-images prepare IMAGE_REF TEMPLATE_DIR [--mem N] [--vcpu N]\n  biodome-images key IMAGE_REF --mem N --vcpu N\n  biodome-images cache ls [--json]\n  biodome-images cache prune --older-than HOURS [--apply] [--json]\n\nDefaults: --mem 2048 --vcpu 2\nIMAGE_REF must be a local trusted Docker image; no pull is attempted.\nkey prints a 32-hex template key derived from the full image identity.\ncache prune is a dry run unless --apply is given.\n"
+}
+
+fn write_stdout(text: str) needs { std.sys.Stdio } fails { Failure } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(text))?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Failure { message: "cannot write standard output" },
+    }
+}
+
+fn bytes_to_str(b: std.bytes.Bytes, label: str) -> str fails { Failure } {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => fail Failure { message: "${label} is not valid UTF-8" },
+    }
+}
+
+fn slice_to_str(data: [u8], label: str) -> str fails { Failure } {
+    let b = std.bytes.Bytes.with_capacity(data.len())
+    b.push_bytes(data)
+    bytes_to_str(b, label)?
+}
+
+fn join_path(a: str, b: str) -> str {
+    if a.len() == 0 {
+        return b.clone()
+    }
+    if b.len() == 0 {
+        return a.clone()
+    }
+    if a.byte(a.len() - 1) == '/' {
+        "${a}${b}"
+    } else {
+        "${a}/${b}"
+    }
+}
+
+fn parent_of(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let i = end
+    while i > 0u64 && path.byte(i - 1u64) != '/' {
+        i -= 1u64
+    }
+    if i == 0u64 {
+        return ".".clone()
+    }
+    if i == 1u64 {
+        return "/".clone()
+    }
+    path[0..(i - 1u64)].clone()
+}
+
+fn leaf_of(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let i = end
+    while i > 0u64 && path.byte(i - 1u64) != '/' {
+        i -= 1u64
+    }
+    path[i..end].clone()
+}
+
+fn abs_path(raw: str, label: str) -> str needs { std.sys.FsSys } fails { Failure } {
+    if raw.len() == 0 {
+        fail Failure { message: "${label} must not be empty" }
+    }
+    if raw.len() > 4096u64 {
+        fail Failure { message: "${label} is too long" }
+    }
+    for i in 0..raw.len() {
+        if raw.byte(i) == 0u8 {
+            fail Failure { message: "${label} contains a NUL byte" }
+        }
+    }
+    let base = if raw.starts_with("/") {
+        raw.clone()
+    } else {
+        let cwd = try {
+            std.sys.cwd()?
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => fail Failure { message: "cannot determine current directory for ${label}" },
+        }
+        "${cwd}/${raw}"
+    }
+    let out = ""
+    for part in base.split("/") {
+        if part == ".." {
+            fail Failure { message: "${label} must not contain '..' path components" }
+        } else if part.len() > 0u64 && part != "." {
+            out.push("/")
+            out.push(part)
+        }
+    }
+    if out.len() == 0u64 {
+        out = "/".clone()
+    }
+    out
+}
+
+fn path_lstat(path: str, label: str) -> Option<std.sys.CStat> needs { std.os.Libc } fails { Failure } {
+    try {
+        let st = std.os.lstat(path)?
+        .Some(st)
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT || code == std.os.ENOTDIR {
+                .None
+            } else {
+                fail Failure { message: "cannot inspect ${label}: errno ${code}" }
+            }
+        },
+    }
+}
+
+fn current_euid() -> u32 fails { Failure } {
+    match std.os.current_euid() {
+        .Some(v) => v,
+        .None => fail Failure { message: "cannot determine effective user id" },
+    }
+}
+
+fn kind_of(st: std.sys.CStat) -> u16 {
+    std.sys.stat_mode(st) & 0o170000u16
+}
+
+fn mode_of(st: std.sys.CStat) -> u16 {
+    std.sys.stat_mode(st) & 0o7777u16
+}
+
+fn uid_of(st: std.sys.CStat) -> u32 {
+    std.sys.stat_uid(st)
+}
+
+fn size_of(st: std.sys.CStat) -> u64 {
+    let sz = std.sys.stat_size(st)
+    if sz <= 0 {
+        0u64
+    } else {
+        sz.to_u64()
+    }
+}
+
+fn lstat_opt(path: str) -> Option<std.sys.CStat> needs { std.os.Libc } fails { Failure } {
+    path_lstat(path, "path")?
+}
+
+fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => (),
+    }
+}
+
+fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => (),
+    }
+}
+
+fn remove_tree_strict(path: str, label: str) needs { std.sys.Fs } fails { Failure } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Failure { message: "cannot remove ${label} ${p}: ${kind.message()}" },
+    }
+}
+
+fn read_text_owned(path: str, label: str) needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    match path_lstat(path, label)? {
+        .Some(st) => {
+            if kind_of(st) != 0o100000u16 {
+                fail Failure { message: "${label} is not a regular file: ${path}" }
+            }
+            if uid_of(st) != current_euid()? {
+                fail Failure { message: "${label} is not owned by the current user: ${path}" }
+            }
+        },
+        .None => fail Failure { message: "${label} not found: ${path}" },
+    }
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Failure { message: "cannot read ${label} ${p}: ${kind.message()}" },
+        std.Malformed { .. } => fail Failure { message: "${label} is not valid UTF-8: ${path}" },
+    }
+}
+
+fn write_text_file(path: str, text: str, mode: u32, label: str) needs { std.sys.Fs } fails { Failure } {
+    let bytes = std.bytes.of_str(text)
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Failure { message: "cannot write ${label} ${p}: ${kind.message()}" },
+    }
+    chmod_host(path, mode, label)?
+}
+
+fn chmod_host(path: str, mode: u32, label: str) needs { std.sys.Fs } fails { Failure } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Failure { message: "cannot open ${label} ${p}: ${kind.message()}" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.set_file_mode(fd, mode)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Failure { message: "cannot chmod ${label} ${p}: ${kind.message()}" },
+    }
+}
+
+fn normalize_guest_rel(raw: str, label: str) -> str fails { Failure } {
+    if raw.len() > MAX_TAR_PATH {
+        fail Failure { message: "${label} path is too long" }
+    }
+    let out: Vec<str> = Vec.new<str>()
+    for part in raw.split("/") {
+        if part.len() == 0u64 || part == "." {
+            continue
+        }
+        if part == ".." {
+            fail Failure { message: "${label} contains '..' path components: ${raw}" }
+        }
+        for i in 0..part.len() {
+            if part.byte(i) == 0u8 {
+                fail Failure { message: "${label} contains NUL bytes" }
+            }
+        }
+        out.push(part.clone())
+    }
+    std.text.join(out, "/")
+}
+
+// ---------------------------------------------------------------- path and process setup
+
+fn env_value(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            if v.len() == 0 {
+                .None
+            } else {
+                .Some(v)
+            }
+        },
+        .None => .None,
+    }
+}
+
+fn is_regular_file(st: Option<std.sys.CStat>) -> bool {
+    match st {
+        .Some(s) => kind_of(s) == 0o100000u16,
+        .None => false,
+    }
+}
+
+fn require_regular(path: str, label: str, need_exec: bool) -> u64 needs { std.os.Libc } fails { Failure } {
+    match path_lstat(path, label)? {
+        .Some(st) => {
+            let k = kind_of(st)
+            if k != 0o100000u16 {
+                fail Failure { message: "${label} is not a regular file: ${path}" }
+            }
+            if size_of(st) == 0u64 {
+                fail Failure { message: "${label} is empty: ${path}" }
+            }
+            if need_exec && (mode_of(st) & 0o111u16) == 0u16 {
+                fail Failure { message: "${label} is not executable: ${path}" }
+            }
+            size_of(st)
+        },
+        .None => fail Failure { message: "${label} not found: ${path}" },
+    }
+}
+
+fn require_owned_trusted_exec(path: str, label: str) -> () needs { std.os.Libc } fails { Failure } {
+    match path_lstat(path, label)? {
+        .Some(st) => {
+            if kind_of(st) != 0o100000u16 {
+                fail Failure { message: "${label} is not a regular executable: ${path}" }
+            }
+            if uid_of(st) != current_euid()? {
+                fail Failure { message: "${label} is not owned by the current user: ${path}" }
+            }
+            if (mode_of(st) & 0o111u16) == 0u16 {
+                fail Failure { message: "${label} is not executable: ${path}" }
+            }
+        },
+        .None => fail Failure { message: "${label} not found: ${path}" },
+    }
+}
+
+fn resolve_paths_with(require_host: bool) -> Paths needs { std.os.Libc, std.sys.Env, std.sys.FsSys, std.sys.Process } fails { Failure } {
+    let exe = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Failure { message: "cannot determine helper executable path" },
+    }
+    let exe_abs = abs_path(exe, "helper path")?
+    let bin_dir = parent_of(exe_abs)
+    let blood_dir = parent_of(bin_dir)
+    let repo = parent_of(blood_dir)
+    let host = join_path(bin_dir, "biodome-host")
+    if require_host {
+        require_owned_trusted_exec(host, "trusted sibling biodome-host")?
+    }
+
+    let guest_dir = join_path(join_path(blood_dir, "guest"), "bin")
+    let agent = join_path(guest_dir, "guest-agent")
+    let init = join_path(join_path(blood_dir, "guest"), "sbx-init.sh")
+    let loader_fixture = join_path(guest_dir, "rootfs-base.ext4")
+    require_regular(agent, "guest-agent", true)?
+    require_regular(init, "sbx-init.sh", false)?
+    require_regular(loader_fixture, "guest loader fixture", false)?
+
+    let kernel_a = join_path(guest_dir, "vmlinux-6.1.102")
+    let kernel_b = join_path(join_path(join_path(repo, "packages"), "core/runtime/microvm/assets"), "vmlinux-6.1.102")
+    let kernel = if path_lstat(kernel_a, "guest kernel")? is .None { kernel_b } else { kernel_a }
+    require_regular(kernel, "guest kernel", false)?
+
+    let fc_default = join_path(join_path(join_path(join_path(join_path(join_path(repo, "packages"), "core"), "runtime"), "microvm"), "bin"), "firecracker")
+    let fc_raw = match env_value("MICROVM_FIRECRACKER") {
+        .Some(v) => v,
+        .None => fc_default,
+    }
+    let firecracker = abs_path(fc_raw, "MICROVM_FIRECRACKER")?
+    require_regular(firecracker, "firecracker binary", true)?
+
+    Paths {
+        repo,
+        helper: exe_abs,
+        host,
+        agent,
+        init,
+        loader_fixture,
+        kernel,
+        firecracker,
+        guest_dir,
+    }
+}
+
+fn resolve_paths() -> Paths needs { std.os.Libc, std.sys.Env, std.sys.FsSys, std.sys.Process } fails { Failure } {
+    resolve_paths_with(true)
+}
+
+// ---------------------------------------------------------------- guest-root confined path resolution
+
+fn resolve_guest_all(staging: str, rel_in: str) -> str needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    let queue: Vec<str> = Vec.new<str>()
+    for part in rel_in.split("/") {
+        if part.len() > 0u64 && part != "." {
+            queue.push(part.clone())
+        }
+    }
+    let resolved: Vec<str> = Vec.new<str>()
+    let qi: u64 = 0u64
+    let links: u64 = 0u64
+    while qi < queue.len() {
+        let comp = queue[qi].clone()
+        qi += 1u64
+        if comp.len() == 0u64 || comp == "." {
+            continue
+        }
+        if comp == ".." {
+            if resolved.len() == 0u64 {
+                fail Failure { message: "guest path escapes staging root: ${rel_in}" }
+            }
+            let _ = resolved.pop() ?? ""
+            continue
+        }
+        let candidate_rel = join_rel_parts(resolved, comp)
+        let candidate_host = join_path(staging, candidate_rel)
+        let st_opt = path_lstat(candidate_host, "staging path")?
+        let is_symlink = match st_opt {
+            .Some(st) => kind_of(st) == 0o120000u16,
+            .None => false,
+        }
+        if is_symlink {
+            links += 1u64
+            if links > 40u64 {
+                fail Failure { message: "too many symbolic links while resolving guest path: ${rel_in}" }
+            }
+            let target = try {
+                std.sys.Fs.read_link(candidate_host)?
+            } catch {
+                std.sys.IoError { kind, path: p } => fail Failure { message: "cannot read guest symlink ${p}: ${kind.message()}" },
+            }
+            let target_abs = target.starts_with("/")
+            if target_abs {
+                resolved.clear()
+            }
+            let next: Vec<str> = Vec.new<str>()
+            for tp in target.split("/") {
+                if tp.len() > 0u64 && tp != "." {
+                    next.push(tp.clone())
+                }
+            }
+            let j = qi
+            while j < queue.len() {
+                next.push(queue[j].clone())
+                j += 1u64
+            }
+            queue = next
+            qi = 0u64
+            continue
+        }
+        resolved.push(comp)
+    }
+    std.text.join(resolved, "/")
+}
+
+fn join_rel_parts(parts: Vec<str>, extra: str) -> str {
+    if parts.len() == 0u64 {
+        return extra.clone()
+    }
+    let out = std.text.join(parts, "/")
+    "${out}/${extra}"
+}
+
+fn split_parent(rel: str) -> (str, str) {
+    let trimmed = rel.clone()
+    while trimmed.len() > 0u64 && trimmed.byte(0u64) == '/' {
+        trimmed = trimmed[1u64..].clone()
+    }
+    while trimmed.len() > 0u64 && trimmed.byte(trimmed.len() - 1u64) == '/' {
+        trimmed = trimmed[0..(trimmed.len() - 1u64)].clone()
+    }
+    if trimmed.len() == 0u64 {
+        return ("", "".clone())
+    }
+    let i = trimmed.len()
+    while i > 0u64 && trimmed.byte(i - 1u64) != '/' {
+        i -= 1u64
+    }
+    if i == 0u64 {
+        return ("", trimmed.clone())
+    }
+    let parent = trimmed[0..(i - 1u64)].clone()
+    let base = trimmed[i..].clone()
+    (parent, base)
+}
+
+fn host_join(staging: str, rel: str) -> str {
+    if rel.len() == 0u64 {
+        staging.clone()
+    } else {
+        join_path(staging, rel)
+    }
+}
+
+fn ensure_host_dir(path: str, label: str) needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    match path_lstat(path, label)? {
+        .Some(st) => {
+            if kind_of(st) != 0o040000u16 {
+                fail Failure { message: "${label} is not a directory: ${path}" }
+            }
+        },
+        .None => {
+            try {
+                std.sys.Fs.create_dir_mode(path, 0o755u32)?
+            } catch {
+                std.sys.IoError { kind, path: p } => fail Failure { message: "cannot create ${label} ${p}: ${kind.message()}" },
+            }
+            match path_lstat(path, label)? {
+                .Some(st) => {
+                    if kind_of(st) != 0o040000u16 {
+                        fail Failure { message: "${label} is not a directory after creation: ${path}" }
+                    }
+                },
+                .None => fail Failure { message: "${label} disappeared after creation: ${path}" },
+            }
+        },
+    }
+}
+
+fn ensure_guest_dir(staging: str, rel: str) -> str needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    let physical = resolve_guest_all(staging, rel)?
+    if physical.len() == 0u64 {
+        ensure_host_dir(staging, "staging root")?
+        return "".clone()
+    }
+    let acc = ""
+    for part in physical.split("/") {
+        if part.len() == 0u64 || part == "." {
+            continue
+        }
+        acc = if acc.len() == 0u64 { part.clone() } else { "${acc}/${part}" }
+        let host = join_path(staging, acc)
+        match path_lstat(host, "staging directory")? {
+            .Some(st) => {
+                if kind_of(st) != 0o040000u16 {
+                    fail Failure { message: "guest path component is not a directory: ${rel} (at ${acc})" }
+                }
+            },
+            .None => {
+                try {
+                    std.sys.Fs.create_dir_mode(host, 0o755u32)?
+                } catch {
+                    std.sys.IoError { kind, path: p } => fail Failure { message: "cannot create guest directory ${p}: ${kind.message()}" },
+                }
+            },
+        }
+    }
+    physical
+}
+
+fn guest_lstat_final(staging: str, rel: str) -> Option<std.sys.CStat> needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    let (parent, base) = split_parent(rel)
+    if base.len() == 0u64 {
+        return path_lstat(staging, "staging root")?
+    }
+    let phys_parent = resolve_guest_all(staging, parent)?
+    let host = join_path(staging, join_path(phys_parent, base))
+    path_lstat(host, "guest path")?
+}
+
+fn prepare_guest_final_slot(staging: str, rel: str, allow_dir: bool) -> str needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    let (parent, base) = split_parent(rel)
+    if base.len() == 0u64 {
+        fail Failure { message: "empty guest path" }
+    }
+    let phys_parent = ensure_guest_dir(staging, parent)?
+    let phys_rel = if phys_parent.len() == 0u64 { base.clone() } else { "${phys_parent}/${base}" }
+    let host = join_path(staging, phys_rel)
+    match path_lstat(host, "guest entry")? {
+        .Some(st) => {
+            let k = kind_of(st)
+            if k == 0o040000u16 && !allow_dir {
+                fail Failure { message: "refusing to replace guest directory: ${rel}" }
+            }
+            if k == 0o040000u16 {
+                return phys_rel
+            }
+            if k == 0o100000u16 || k == 0o120000u16 {
+                try {
+                    std.sys.Fs.remove(host)?
+                } catch {
+                    std.sys.IoError { kind, path: p } => fail Failure { message: "cannot replace guest entry ${p}: ${kind.message()}" },
+                }
+            } else {
+                fail Failure { message: "refusing to replace special guest entry: ${rel}" }
+            }
+        },
+        .None => {},
+    }
+    phys_rel
+}
+
+fn create_guest_file_fd(staging: str, rel: str) -> std.os.Fd needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    let phys_rel = prepare_guest_final_slot(staging, rel, false)?
+    let host = join_path(staging, phys_rel)
+    try {
+        std.sys.Fs.open(host, std.sys.OpenHow.CreateNew)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Failure { message: "cannot create guest file ${p}: ${kind.message()}" },
+    }
+}
+
+fn write_guest_file(staging: str, rel: str, data: [u8], mode: u32) needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    let fd = create_guest_file_fd(staging, rel)?
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.write_all(fd, data)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Failure { message: "cannot write guest file ${p}: ${kind.message()}" },
+    }
+    try {
+        std.sys.set_file_mode(fd, mode)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Failure { message: "cannot chmod guest file ${p}: ${kind.message()}" },
+    }
+}
+
+fn copy_file_to_guest(staging: str, rel: str, src: str, mode: u32) needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    let in_fd = try {
+        std.sys.Fs.open(src, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Failure { message: "cannot open source ${p}: ${kind.message()}" },
+    }
+    defer std.sys.Fs.close_quiet(move in_fd)
+    let out_fd = create_guest_file_fd(staging, rel)?
+    defer std.sys.Fs.close_quiet(move out_fd)
+    let buf = std.bytes.Bytes.with_capacity(COPY_CHUNK)
+    while true {
+        buf.clear()
+        let n = try {
+            std.sys.Fs.read_some(in_fd, mut buf)?
+        } catch {
+            std.sys.IoError { kind, path: p } => fail Failure { message: "cannot read ${p}: ${kind.message()}" },
+        }
+        if n == 0u64 {
+            break
+        }
+        try {
+            std.sys.Fs.write_all(out_fd, buf.view_of())?
+        } catch {
+            std.sys.IoError { kind, path: p } => fail Failure { message: "cannot write guest file ${p}: ${kind.message()}" },
+        }
+    }
+    try {
+        std.sys.set_file_mode(out_fd, mode)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Failure { message: "cannot chmod guest file ${p}: ${kind.message()}" },
+    }
+}
+
+fn create_guest_symlink(staging: str, rel: str, target: str) needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    if target.len() == 0u64 || target.len() > MAX_TAR_PATH {
+        fail Failure { message: "invalid guest symlink target for ${rel}" }
+    }
+    for i in 0..target.len() {
+        if target.byte(i) == 0u8 {
+            fail Failure { message: "guest symlink target contains NUL: ${rel}" }
+        }
+    }
+    let phys_rel = prepare_guest_final_slot(staging, rel, false)?
+    let host = join_path(staging, phys_rel)
+    try {
+        std.sys.Fs.symlink(target, host)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Failure { message: "cannot create guest symlink ${p}: ${kind.message()}" },
+    }
+}
+
+fn create_guest_dir_entry(staging: str, rel: str) -> str needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    let (parent, base) = split_parent(rel)
+    if base.len() == 0u64 {
+        return "".clone()
+    }
+    let phys_parent = ensure_guest_dir(staging, parent)?
+    let phys_rel = if phys_parent.len() == 0u64 { base.clone() } else { "${phys_parent}/${base}" }
+    let host = join_path(staging, phys_rel)
+    match path_lstat(host, "guest directory")? {
+        .Some(st) => {
+            if kind_of(st) != 0o040000u16 {
+                fail Failure { message: "guest directory entry conflicts with non-directory: ${rel}" }
+            }
+        },
+        .None => {
+            try {
+                std.sys.Fs.create_dir_mode(host, 0o755u32)?
+            } catch {
+                std.sys.IoError { kind, path: p } => fail Failure { message: "cannot create guest directory ${p}: ${kind.message()}" },
+            }
+        },
+    }
+    phys_rel
+}
+
+// ---------------------------------------------------------------- hashing / streams
+
+fn hash_bytes(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    std.enc.hex_32(digest)
+}
+
+fn hash_file(path: str, label: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Failure { message: "cannot open ${label} ${p}: ${kind.message()}" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let h = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.with_capacity(COPY_CHUNK)
+    while true {
+        buf.clear()
+        let n = try {
+            std.sys.Fs.read_some(fd, mut buf)?
+        } catch {
+            std.sys.IoError { kind, path: p } => fail Failure { message: "cannot hash ${label} ${p}: ${kind.message()}" },
+        }
+        if n == 0u64 {
+            break
+        }
+        h.update(buf.view_of())
+    }
+    std.enc.hex_32(h.finish())
+}
+
+fn read_at_exact(fd: std.os.Fd, at: u64, len: u64, label: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Failure } {
+    let buf = std.bytes.Bytes.with_capacity(len)
+    let got = try {
+        std.sys.Fs.read_at(fd, at, len, mut buf)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Failure { message: "cannot read ${label} ${p}: ${kind.message()}" },
+    }
+    if got != len {
+        fail Failure { message: "truncated ${label}" }
+    }
+    buf
+}
+
+// ---------------------------------------------------------------- command execution
+
+fn exit_code(status: std.sys.Exit) -> u64 {
+    match status {
+        .Code(code) => code.to_u64(),
+        .Signal(number) => 128u64 + number.to_u64(),
+        .Unknown => 1u64,
+    }
+}
+
+fn status_ok(status: std.sys.Exit) -> bool {
+    match status {
+        .Code(code) => code == 0u8,
+        .Signal(number) => false,
+        .Unknown => false,
+    }
+}
+
+fn run_capture(cmd: std.sys.Command, label: str) -> str needs { std.sys.Process } fails { Failure } {
+    let out = try {
+        std.sys.run_bytes(cmd, 16_777_216u64)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Failure { message: "cannot run ${label} (${p}): ${kind.message()}" },
+    }
+    if !status_ok(out.status) {
+        let detail = std.text.from_utf8_lossy(out.stderr).trim()
+        let code = exit_code(out.status)
+        if detail.len() > 0u64 {
+            fail Failure { message: "${label} failed (exit ${code}): ${detail}" }
+        }
+        fail Failure { message: "${label} failed (exit ${code})" }
+    }
+    let _ = out.stdout
+    std.text.from_utf8_lossy(out.stdout)
+}
+
+fn env_with(overrides: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = Vec.new<str>()
+    for pair in std.sys.Env.vars() {
+        let skip = false
+        for ov in overrides {
+            if pair.0 == ov.0 {
+                skip = true
+            }
+        }
+        if !skip {
+            out.push("${pair.0}=${pair.1}")
+        }
+    }
+    for ov in overrides {
+        out.push("${ov.0}=${ov.1}")
+    }
+    out
+}
+
+fn command_with_env(program: str, args: Vec<str>, env: Vec<str>, timeout_ns: u64) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.env = .Some(env.clone())
+    cmd.timeout_ns = timeout_ns
+    cmd
+}
+
+// ---------------------------------------------------------------- Docker inspect/export
+
+fn validate_docker_ref(ref: str) -> () fails { Failure } {
+    if ref.len() == 0u64 || ref.len() > 4096u64 {
+        fail Failure { message: "IMAGE_REF must be a non-empty Docker image reference" }
+    }
+    if ref.starts_with("-") {
+        fail Failure { message: "IMAGE_REF must not start with '-' (refusing option injection)" }
+    }
+    for i in 0..ref.len() {
+        let b = ref.byte(i)
+        if b == 0u8 || b == '\n' || b == '\r' {
+            fail Failure { message: "IMAGE_REF contains an invalid control byte" }
+        }
+    }
+}
+
+fn validate_digest(digest: str) -> () fails { Failure } {
+    if !digest.starts_with("sha256:") || digest.len() != 71u64 {
+        fail Failure { message: "Docker did not return an immutable sha256 image ID: ${digest}" }
+    }
+    for i in 7..digest.len() {
+        let b = digest.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok {
+            fail Failure { message: "Docker returned a malformed image ID: ${digest}" }
+        }
+    }
+}
+
+fn docker_inspect_digest(ref: str) -> str needs { std.sys.Process } fails { Failure } {
+    let cmd = std.sys.command("docker")
+    std.sys.arg(mut cmd, "image")
+    std.sys.arg(mut cmd, "inspect")
+    std.sys.arg(mut cmd, "--format")
+    std.sys.arg(mut cmd, "{{.Id}}")
+    std.sys.arg(mut cmd, ref)
+    let raw = run_capture(cmd, "docker image inspect ${ref}")?
+    let digest = raw.trim().clone()
+    validate_digest(digest)?
+    digest
+}
+
+fn docker_config_json(ref: str) -> str needs { std.sys.Process } fails { Failure } {
+    let cmd = std.sys.command("docker")
+    std.sys.arg(mut cmd, "image")
+    std.sys.arg(mut cmd, "inspect")
+    std.sys.arg(mut cmd, "--format")
+    std.sys.arg(mut cmd, "{{json .Config}}")
+    std.sys.arg(mut cmd, ref)
+    run_capture(cmd, "docker image inspect config ${ref}")?
+}
+
+fn doc_str(root: std.json.DocNode, key: str) -> str fails { Failure } {
+    match root.get(key) {
+        .Some(n) => {
+            match n.as_str() {
+                .Some(v) => v.clone(),
+                .None => "".clone(),
+            }
+        },
+        .None => "".clone(),
+    }
+}
+
+fn doc_str_array(root: std.json.DocNode, key: str) -> Vec<str> fails { Failure } {
+    let out: Vec<str> = Vec.new<str>()
+    match root.get(key) {
+        .Some(n) => {
+            if n.is_array() {
+                let elems = n.elems()
+                while elems.next(n) is .Some(elem) {
+                    match elem.as_str() {
+                        .Some(v) => out.push(v.clone()),
+                        .None => fail Failure { message: "Docker config ${key} contains a non-string entry" },
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+fn parse_docker_config(digest: str, json_text: str) -> DockerConfig fails { Failure } {
+    let doc = try {
+        std.json.Doc.parse_bytes(std.bytes.of_str(json_text))?
+    } catch {
+        std.json.Bad { .. } => fail Failure { message: "Docker image config is not valid JSON" },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail Failure { message: "Docker image config is not a JSON object" }
+    }
+    let env = doc_str_array(root, "Env")?
+    let entrypoint = doc_str_array(root, "Entrypoint")?
+    let cmd = doc_str_array(root, "Cmd")?
+    let argv: Vec<str> = Vec.new<str>()
+    for a in entrypoint {
+        argv.push(a.clone())
+    }
+    for a in cmd {
+        argv.push(a.clone())
+    }
+    DockerConfig {
+        env,
+        argv,
+        user: doc_str(root, "User")?,
+        working_dir: doc_str(root, "WorkingDir")?,
+        digest: digest.clone(),
+    }
+}
+
+fn docker_inspect(ref: str) -> DockerConfig needs { std.sys.Process } fails { Failure } {
+    validate_docker_ref(ref)?
+    let digest = docker_inspect_digest(ref)?
+    let cfg_json = docker_config_json(digest)?
+    parse_docker_config(digest, cfg_json)?
+}
+
+fn docker_create(digest: str) -> str needs { std.sys.Process } fails { Failure } {
+    let cmd = std.sys.command("docker")
+    std.sys.arg(mut cmd, "create")
+    std.sys.arg(mut cmd, digest)
+    let cid = run_capture(cmd, "docker create ${digest}")?.trim().clone()
+    if cid.len() == 0u64 || cid.len() > 256u64 {
+        fail Failure { message: "docker create returned an invalid container id" }
+    }
+    for i in 0..cid.len() {
+        let b = cid.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok {
+            fail Failure { message: "docker create returned an invalid container id" }
+        }
+    }
+    cid
+}
+
+fn docker_rm_quiet(cid: str) needs { std.sys.Process } {
+    if cid.len() == 0u64 {
+        return
+    }
+    let cmd = std.sys.command("docker")
+    std.sys.arg(mut cmd, "rm")
+    std.sys.arg(mut cmd, "-f")
+    std.sys.arg(mut cmd, cid)
+    try {
+        let _ = std.sys.run_bytes(cmd, 65_536u64)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => (),
+    }
+}
+
+fn docker_export(cid: str, tar_path: str) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let cmd = std.sys.command("docker")
+    std.sys.arg(mut cmd, "export")
+    std.sys.arg(mut cmd, cid)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.File { path: tar_path.clone(), append: false },
+        stderr: std.sys.Stream.Capture,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Failure { message: "cannot start docker export (${p}): ${kind.message()}" },
+    }
+    let out = try {
+        child.close()?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Failure { message: "docker export failed (${p}): ${kind.message()}" },
+    }
+    if !status_ok(out.status) {
+        let detail = out.stderr.trim()
+        let code = exit_code(out.status)
+        if detail.len() > 0u64 {
+            fail Failure { message: "docker export failed (exit ${code}): ${detail}" }
+        }
+        fail Failure { message: "docker export failed (exit ${code})" }
+    }
+}
+
+// ---------------------------------------------------------------- tar extraction
+
+fn tar_field_str(data: [u8], at: u64, width: u64, label: str) -> str fails { Failure } {
+    let b = std.bytes.Bytes.with_capacity(width)
+    let i: u64 = 0u64
+    while i < width && at + i < data.len() {
+        let c = data[at + i]
+        if c == 0u8 {
+            break
+        }
+        b.push_byte(c)
+        i += 1u64
+    }
+    bytes_to_str(b, label)?
+}
+
+fn tar_octal(data: [u8], at: u64, width: u64, label: str) -> u64 fails { Failure } {
+    if at + width > data.len() {
+        fail Failure { message: "truncated tar ${label} field" }
+    }
+    if data[at] == 128u8 || data[at] == 255u8 {
+        fail Failure { message: "base-256 tar ${label} fields are not supported" }
+    }
+    let v: u64 = 0u64
+    let started = false
+    let i: u64 = 0u64
+    while i < width {
+        let b = data[at + i]
+        if b >= '0' && b <= '7' {
+            if v > (std.u64.MAX - (b - '0').to_u64()) / 8u64 {
+                fail Failure { message: "tar ${label} is too large" }
+            }
+            v = v * 8u64 + (b - '0').to_u64()
+            started = true
+        } else if b == 0u8 || b == 32u8 {
+            if started {
+                return v
+            }
+        } else {
+            fail Failure { message: "malformed tar ${label}" }
+        }
+        i += 1u64
+    }
+    v
+}
+
+fn tar_checksum_ok(header: std.bytes.Bytes, label: str) -> bool fails { Failure } {
+    let data = header.view_of()
+    let stored = tar_octal(data, 148u64, 8u64, "checksum")?
+    let sum: u64 = 0u64
+    for i in 0..512u64 {
+        if i >= 148u64 && i < 156u64 {
+            sum += 32u64
+        } else {
+            sum += data[i].to_u64()
+        }
+    }
+    stored == sum
+}
+
+fn tar_clean_entry(name: str, label: str) -> str fails { Failure } {
+    if name.len() == 0u64 {
+        fail Failure { message: "${label}: empty tar entry name" }
+    }
+    if name.len() > MAX_TAR_PATH {
+        fail Failure { message: "${label}: tar entry path too long" }
+    }
+    if name.starts_with("/") {
+        fail Failure { message: "${label}: refusing absolute tar entry path ${name}" }
+    }
+    let out: Vec<str> = Vec.new<str>()
+    for part in name.split("/") {
+        if part.len() == 0u64 || part == "." {
+            continue
+        }
+        if part == ".." {
+            fail Failure { message: "${label}: refusing parent component in tar path ${name}" }
+        }
+        for i in 0..part.len() {
+            if part.byte(i) == 0u8 {
+                fail Failure { message: "${label}: tar path contains NUL" }
+            }
+        }
+        out.push(part.clone())
+    }
+    std.text.join(out, "/")
+}
+
+fn tar_parse_pax(data: [u8], label: str) -> (str, str) fails { Failure } {
+    let path = ""
+    let link = ""
+    let pos: u64 = 0u64
+    let end = data.len()
+    while pos < end {
+        let sp = pos
+        while sp < end && data[sp] >= '0' && data[sp] <= '9' {
+            sp += 1u64
+        }
+        if sp == pos || sp >= end || data[sp] != 32u8 {
+            break
+        }
+        if sp - pos > 20u64 {
+            fail Failure { message: "${label}: malformed PAX record length" }
+        }
+        let rec_len: u64 = 0u64
+        let k = pos
+        while k < sp {
+            rec_len = rec_len * 10u64 + (data[k] - '0').to_u64()
+            if rec_len > MAX_PAX_BYTES {
+                fail Failure { message: "${label}: PAX record length too large" }
+            }
+            k += 1u64
+        }
+        if rec_len == 0u64 || rec_len > end - pos {
+            fail Failure { message: "${label}: malformed PAX record bounds" }
+        }
+        let rec_end = pos + rec_len
+        let eq = sp + 1u64
+        while eq < rec_end && data[eq] != '=' {
+            eq += 1u64
+        }
+        if eq < rec_end {
+            let key = slice_to_str(data[(sp + 1u64)..eq], "PAX key")?
+            let value_end = if rec_end > 0u64 && data[rec_end - 1u64] == '\n' {
+                rec_end - 1u64
+            } else {
+                rec_end
+            }
+            if value_end >= eq + 1u64 {
+                let val = slice_to_str(data[(eq + 1u64)..value_end], "PAX value")?
+                if key == "path" {
+                    if val.len() > MAX_TAR_PATH {
+                        fail Failure { message: "${label}: PAX path too long" }
+                    }
+                    path = val
+                } else if key == "linkpath" {
+                    if val.len() > MAX_TAR_PATH {
+                        fail Failure { message: "${label}: PAX linkpath too long" }
+                    }
+                    link = val
+                }
+            }
+        }
+        pos = rec_end
+    }
+    (path, link)
+}
+
+fn read_tar_bytes(fd: std.os.Fd, at: u64, size: u64, label: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Failure } {
+    if size > MAX_PAX_BYTES {
+        fail Failure { message: "${label} is too large" }
+    }
+    read_at_exact(fd, at, size, label)?
+}
+
+fn tar_write_regular(
+    staging: str,
+    rel: str,
+    mode: u32,
+    tar_fd: std.os.Fd,
+    data_at: u64,
+    size: u64,
+) needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    let out_fd = create_guest_file_fd(staging, rel)?
+    defer std.sys.Fs.close_quiet(move out_fd)
+    let buf = std.bytes.Bytes.with_capacity(COPY_CHUNK)
+    let done: u64 = 0u64
+    while done < size {
+        let want = if size - done < COPY_CHUNK { size - done } else { COPY_CHUNK }
+        buf.clear()
+        let got = try {
+            std.sys.Fs.read_at(tar_fd, data_at + done, want, mut buf)?
+        } catch {
+            std.sys.IoError { kind, path: p } => fail Failure { message: "cannot read tar data ${p}: ${kind.message()}" },
+        }
+        if got == 0u64 {
+            fail Failure { message: "truncated tar file data for ${rel}" }
+        }
+        try {
+            std.sys.Fs.write_all(out_fd, buf.view_of())?
+        } catch {
+            std.sys.IoError { kind, path: p } => fail Failure { message: "cannot write guest file ${p}: ${kind.message()}" },
+        }
+        done += got
+    }
+    try {
+        std.sys.set_file_mode(out_fd, mode)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Failure { message: "cannot chmod guest file ${p}: ${kind.message()}" },
+    }
+}
+
+fn tar_copy_hardlink(staging: str, rel: str, target_rel: str, mode: u32) needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    if target_rel.len() == 0u64 {
+        fail Failure { message: "empty tar hardlink target for ${rel}" }
+    }
+    let target_st = match guest_lstat_final(staging, target_rel)? {
+        .Some(s) => s,
+        .None => fail Failure { message: "tar hardlink target does not exist: ${target_rel}" },
+    }
+    if kind_of(target_st) != 0o100000u16 {
+        fail Failure { message: "tar hardlink target is not a regular file: ${target_rel}" }
+    }
+    let (parent, base) = split_parent(target_rel)
+    let phys_parent = resolve_guest_all(staging, parent)?
+    let phys_target = join_path(phys_parent, base)
+    copy_file_to_guest(staging, rel, join_path(staging, phys_target), mode)?
+}
+
+fn extract_tar_guest(staging: str, tar_path: str) -> Vec<DirMode> needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    let fd = try {
+        std.sys.Fs.open(tar_path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Failure { message: "cannot open exported tar ${p}: ${kind.message()}" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let file_size = try {
+        std.sys.Fs.size(fd)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Failure { message: "cannot stat exported tar ${p}: ${kind.message()}" },
+    }
+    let dirs: Vec<DirMode> = Vec.new<DirMode>()
+    let offset: u64 = 0u64
+    let records: u64 = 0u64
+    let pending_name = ""
+    let pending_link = ""
+    while offset + 512u64 <= file_size {
+        let header = read_at_exact(fd, offset, 512u64, "tar header")?
+        let h = header.view_of()
+        let all_zero = true
+        for i in 0..512u64 {
+            if h[i] != 0u8 {
+                all_zero = false
+                break
+            }
+        }
+        if all_zero {
+            return dirs
+        }
+        records += 1u64
+        if records > MAX_TAR_ENTRIES {
+            fail Failure { message: "tar archive contains too many entries" }
+        }
+        if !tar_checksum_ok(header, "tar archive")? {
+            fail Failure { message: "tar header checksum mismatch" }
+        }
+        let raw_name = tar_field_str(h, 0u64, 100u64, "tar entry name")?
+        let prefix = tar_field_str(h, 345u64, 155u64, "tar entry prefix")?
+        let base_name = if prefix.len() > 0u64 { "${prefix}/${raw_name}" } else { raw_name }
+        let raw_link = tar_field_str(h, 157u64, 100u64, "tar link name")?
+        let mode_raw = tar_octal(h, 100u64, 8u64, "mode")?
+        let size = tar_octal(h, 124u64, 12u64, "size")?
+        let typeflag = h[156u64]
+        if size > std.u64.MAX - 511u64 {
+            fail Failure { message: "tar entry size overflow" }
+        }
+        let padded = ((size + 511u64) / 512u64) * 512u64
+        let data_at = offset + 512u64
+        if data_at > file_size || padded > file_size - data_at {
+            fail Failure { message: "truncated tar entry data" }
+        }
+        let next_offset = data_at + padded
+        if typeflag == 'x' || typeflag == 'g' {
+            let pax_bytes = read_tar_bytes(fd, data_at, size, "PAX header")?
+            if typeflag == 'x' {
+                let parsed = tar_parse_pax(pax_bytes.view_of(), "tar archive")?
+                if parsed.0.len() > 0u64 {
+                    pending_name = parsed.0
+                }
+                if parsed.1.len() > 0u64 {
+                    pending_link = parsed.1
+                }
+            }
+            offset = next_offset
+            continue
+        }
+        if typeflag == 'L' || typeflag == 'K' {
+            if size > MAX_TAR_PATH {
+                fail Failure { message: "GNU long tar metadata too large" }
+            }
+            let raw = read_tar_bytes(fd, data_at, size, "GNU long tar metadata")?
+            let mut_ptr = raw.view_of()
+            let mut_len = size
+            while mut_len > 0u64 && mut_ptr[mut_len - 1u64] == 0u8 {
+                mut_len -= 1u64
+            }
+            let value = slice_to_str(mut_ptr[0..mut_len], "GNU long tar metadata")?
+            if typeflag == 'L' {
+                pending_name = value
+            } else {
+                pending_link = value
+            }
+            offset = next_offset
+            continue
+        }
+        let name = if pending_name.len() > 0u64 { pending_name.clone() } else { base_name }
+        let link = if pending_link.len() > 0u64 { pending_link.clone() } else { raw_link }
+        pending_name = ""
+        pending_link = ""
+        let mode = (mode_raw & 0o777u64).to_u32()
+        let is_dir = typeflag == '5'
+        let is_symlink = typeflag == '2'
+        let is_hardlink = typeflag == '1'
+        let is_reg = typeflag == '0' || typeflag == 0u8 || typeflag == '7'
+        if is_dir {
+            let rel = tar_clean_entry(name, "tar directory")?
+            if rel.len() > 0u64 {
+                let phys_rel = create_guest_dir_entry(staging, rel)?
+                let depth: u64 = 1u64
+                for j in 0..phys_rel.len() {
+                    if phys_rel.byte(j) == '/' {
+                        depth += 1u64
+                    }
+                }
+                dirs.push(DirMode { rel: phys_rel.clone(), mode, depth })
+            }
+        } else if is_reg {
+            let rel = tar_clean_entry(name, "tar file")?
+            if rel.len() == 0u64 {
+                fail Failure { message: "empty tar file path" }
+            }
+            tar_write_regular(staging, rel, mode, fd, data_at, size)?
+        } else if is_symlink {
+            let rel = tar_clean_entry(name, "tar symlink")?
+            if rel.len() == 0u64 {
+                fail Failure { message: "empty tar symlink path" }
+            }
+            create_guest_symlink(staging, rel, link)?
+        } else if is_hardlink {
+            let rel = tar_clean_entry(name, "tar hardlink")?
+            let target = tar_clean_entry(link, "tar hardlink target")?
+            if rel.len() == 0u64 {
+                fail Failure { message: "empty tar hardlink path" }
+            }
+            tar_copy_hardlink(staging, rel, target, mode)?
+        }
+        offset = next_offset
+    }
+    if offset != file_size {
+        fail Failure { message: "tar archive is truncated or has trailing partial data" }
+    }
+    dirs
+}
+
+// ---------------------------------------------------------------- loader extraction
+
+fn debugfs_dump(fixture: str, daemon_path: str, out_path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("debugfs")
+    std.sys.arg(mut cmd, "-R")
+    std.sys.arg(mut cmd, "dump ${daemon_path} ${out_path}")
+    std.sys.arg(mut cmd, fixture)
+    try {
+        let out = std.sys.run_bytes(cmd, 1_048_576u64)?
+        status_ok(out.status)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+}
+
+fn docker_cp_loader(build_image: str, container_path: str, dest: str) -> bool needs { std.sys.Process } {
+    let create_cmd = std.sys.command("docker")
+    std.sys.arg(mut create_cmd, "create")
+    std.sys.arg(mut create_cmd, build_image)
+    let cid = try {
+        let created = std.sys.run_bytes(create_cmd, 65_536u64)?
+        if !status_ok(created.status) {
+            return false
+        }
+        std.text.from_utf8_lossy(created.stdout).trim().clone()
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return false,
+    }
+    if cid.len() == 0u64 {
+        return false
+    }
+    defer docker_rm_quiet(cid)
+    let cp_cmd = std.sys.command("docker")
+    std.sys.arg(mut cp_cmd, "cp")
+    std.sys.arg(mut cp_cmd, "${cid}:${container_path}")
+    std.sys.arg(mut cp_cmd, dest)
+    try {
+        let copied = std.sys.run_bytes(cp_cmd, 65_536u64)?
+        status_ok(copied.status)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+}
+
+fn extract_loader(paths: Paths, workdir: str) -> (str, str) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failure } {
+    let ld_out = join_path(workdir, "loader.bin")
+    let libc_out = join_path(workdir, "libc.bin")
+    let ld_daemon = "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
+    let libc_daemon = "/lib/x86_64-linux-gnu/libc.so.6"
+    let ok_ld = debugfs_dump(paths.loader_fixture, ld_daemon, ld_out)
+    let ok_libc = if ok_ld { debugfs_dump(paths.loader_fixture, libc_daemon, libc_out) } else { false }
+    if !(ok_ld && ok_libc && is_regular_file(lstat_opt(ld_out)?) && is_regular_file(lstat_opt(libc_out)?)) {
+        let build_image = match env_value("BLOOD_DOCKER_IMAGE") {
+            .Some(v) => v,
+            .None => "biodome-blood-build:0.0.19".clone(),
+        }
+        let cp_ld = docker_cp_loader(build_image, ld_daemon, ld_out)
+        let cp_libc = if cp_ld { docker_cp_loader(build_image, libc_daemon, libc_out) } else { false }
+        if !(cp_ld && cp_libc && is_regular_file(lstat_opt(ld_out)?) && is_regular_file(lstat_opt(libc_out)?)) {
+            let host_ld = "/lib64/ld-linux-x86-64.so.2"
+            let host_libc = "/usr/lib/libc.so.6"
+            if is_regular_file(lstat_opt(host_ld)?) && is_regular_file(lstat_opt(host_libc)?) {
+                copy_host_file(host_ld, ld_out)?
+                copy_host_file(host_libc, libc_out)?
+            } else {
+                fail Failure { message: "cannot extract Blood guest glibc loader/libc from ${paths.loader_fixture} or cached build image ${build_image}" }
+            }
+        }
+    }
+    require_regular(ld_out, "guest loader", false)?
+    require_regular(libc_out, "guest libc", false)?
+    (ld_out, libc_out)
+}
+
+fn resolve_identity_inputs(image_ref: str, mem_mib: u64, vcpus: u64, require_host: bool) -> IdentityInputs needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } fails { Failure } {
+    let cfg = docker_inspect(image_ref)?
+    let paths = resolve_paths_with(require_host)?
+    let workdir = make_workdir()?
+    let built: IdentityInputs = try {
+        let loaders = extract_loader(paths, workdir)?
+        let agent_hash = hash_file(paths.agent, "guest-agent")?
+        let init_hash = hash_file(paths.init, "sbx-init.sh")?
+        let loader_hash = hash_file(loaders.0, "guest loader")?
+        let libc_hash = hash_file(loaders.1, "guest libc")?
+        let kernel_hash = hash_file(paths.kernel, "guest kernel")?
+        let fc_hash = hash_file(paths.firecracker, "firecracker binary")?
+        let identity = make_identity(
+            cfg.digest,
+            mem_mib,
+            vcpus,
+            agent_hash,
+            init_hash,
+            loader_hash,
+            libc_hash,
+            kernel_hash,
+            fc_hash,
+        )?
+        IdentityInputs {
+            cfg: cfg.clone(),
+            paths: paths.clone(),
+            workdir: workdir.clone(),
+            loader_path: loaders.0.clone(),
+            libc_path: loaders.1.clone(),
+            identity,
+        }
+    } catch {
+        Failure { message } => {
+            cleanup_workdir_quiet(workdir.clone())
+            fail Failure { message: message }
+        },
+    }
+    built
+}
+
+fn key_identity(image_ref: str, mem_mib: u64, vcpus: u64) -> str needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } fails { Failure } {
+    let inputs = resolve_identity_inputs(image_ref, mem_mib, vcpus, false)?
+    defer cleanup_workdir_quiet(inputs.workdir.clone())
+    inputs.identity.identity_sha256[0..32].clone()
+}
+
+fn copy_host_file(from: str, to: str) needs { std.sys.Fs } fails { Failure } {
+    let in_fd = try {
+        std.sys.Fs.open(from, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Failure { message: "cannot open ${p}: ${kind.message()}" },
+    }
+    defer std.sys.Fs.close_quiet(move in_fd)
+    remove_file_quiet(to)
+    let out_fd = try {
+        std.sys.Fs.open(to, std.sys.OpenHow.CreateNew)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Failure { message: "cannot create ${p}: ${kind.message()}" },
+    }
+    defer std.sys.Fs.close_quiet(move out_fd)
+    let buf = std.bytes.Bytes.with_capacity(COPY_CHUNK)
+    while true {
+        buf.clear()
+        let n = try {
+            std.sys.Fs.read_some(in_fd, mut buf)?
+        } catch {
+            std.sys.IoError { kind, path: p } => fail Failure { message: "cannot read ${p}: ${kind.message()}" },
+        }
+        if n == 0u64 {
+            break
+        }
+        try {
+            std.sys.Fs.write_all(out_fd, buf.view_of())?
+        } catch {
+            std.sys.IoError { kind, path: p } => fail Failure { message: "cannot write ${p}: ${kind.message()}" },
+        }
+    }
+}
+
+// ---------------------------------------------------------------- JSON writing / identity
+
+fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            let hi = (b >> 4u8) & 15u8
+            let lo = b & 15u8
+            out.push_byte(if hi < 10u8 { '0' + hi } else { 'a' + (hi - 10u8) })
+            out.push_byte(if lo < 10u8 { '0' + lo } else { 'a' + (lo - 10u8) })
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+fn push_kv(mut out: std.bytes.Bytes, first: bool, key: str, value: str) {
+    if !first {
+        out.push_byte(',')
+    }
+    push_json_str(mut out, key)
+    out.push_byte(':')
+    push_json_str(mut out, value)
+}
+
+fn push_kv_u64(mut out: std.bytes.Bytes, first: bool, key: str, value: u64) {
+    if !first {
+        out.push_byte(',')
+    }
+    push_json_str(mut out, key)
+    out.push_byte(':')
+    out.push_u64(value)
+}
+
+fn identity_canonical(id: Identity) -> str fails { Failure } {
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str("biodome-images-identity-v1\n")
+    b.push_str("format_version=")
+    b.push_u64(id.format_version)
+    b.push_str("\nsnapshot_format=")
+    b.push_str(id.snapshot_format)
+    b.push_str("\ndigest=")
+    b.push_str(id.digest)
+    b.push_str("\nmem_mib=")
+    b.push_u64(id.mem_mib)
+    b.push_str("\nvcpus=")
+    b.push_u64(id.vcpus)
+    b.push_str("\nagent_sha256=")
+    b.push_str(id.agent_sha256)
+    b.push_str("\ninit_sha256=")
+    b.push_str(id.init_sha256)
+    b.push_str("\nloader_sha256=")
+    b.push_str(id.loader_sha256)
+    b.push_str("\nlibc_sha256=")
+    b.push_str(id.libc_sha256)
+    b.push_str("\nkernel_sha256=")
+    b.push_str(id.kernel_sha256)
+    b.push_str("\nfirecracker_sha256=")
+    b.push_str(id.firecracker_sha256)
+    b.push_str("\n")
+    bytes_to_str(b, "identity")?
+}
+
+fn make_identity(
+    digest: str,
+    mem_mib: u64,
+    vcpus: u64,
+    agent_hash: str,
+    init_hash: str,
+    loader_hash: str,
+    libc_hash: str,
+    kernel_hash: str,
+    firecracker_hash: str,
+) -> Identity fails { Failure } {
+    let id = Identity {
+        format_version: FORMAT_VERSION,
+        snapshot_format: SNAPSHOT_FORMAT.clone(),
+        digest: digest.clone(),
+        mem_mib,
+        vcpus,
+        agent_sha256: agent_hash.clone(),
+        init_sha256: init_hash.clone(),
+        loader_sha256: loader_hash.clone(),
+        libc_sha256: libc_hash.clone(),
+        kernel_sha256: kernel_hash.clone(),
+        firecracker_sha256: firecracker_hash.clone(),
+        identity_sha256: "",
+    }
+    let canon = identity_canonical(id)?
+    id.identity_sha256 = hash_bytes(std.bytes.of_str(canon))
+    id
+}
+
+fn identity_json(id: Identity, arts: Artifacts, image_ref: str) -> str fails { Failure } {
+    let out = std.bytes.Bytes.with_capacity(1536u64)
+    out.push_byte('{')
+    push_kv_u64(mut out, true, "format_version", id.format_version)
+    push_kv(mut out, false, "snapshot_format", id.snapshot_format)
+    push_kv(mut out, false, "digest", id.digest)
+    push_kv(mut out, false, "image_ref", image_ref)
+    push_kv_u64(mut out, false, "mem_mib", id.mem_mib)
+    push_kv_u64(mut out, false, "vcpus", id.vcpus)
+    push_kv(mut out, false, "agent_sha256", id.agent_sha256)
+    push_kv(mut out, false, "init_sha256", id.init_sha256)
+    push_kv(mut out, false, "loader_sha256", id.loader_sha256)
+    push_kv(mut out, false, "libc_sha256", id.libc_sha256)
+    push_kv(mut out, false, "kernel_sha256", id.kernel_sha256)
+    push_kv(mut out, false, "firecracker_sha256", id.firecracker_sha256)
+    push_kv(mut out, false, "identity_sha256", id.identity_sha256)
+    push_kv_u64(mut out, false, "rootfs_bytes", arts.rootfs_bytes)
+    push_kv_u64(mut out, false, "snapshot_vmstate_bytes", arts.vmstate_bytes)
+    push_kv_u64(mut out, false, "snapshot_mem_bytes", arts.mem_bytes)
+    out.push_str("}\n")
+    bytes_to_str(out, "identity")?
+}
+
+fn doc_required_str(root: std.json.DocNode, key: str, label: str) -> str fails { Failure } {
+    match root.get(key) {
+        .Some(n) => {
+            match n.as_str() {
+                .Some(v) => v.clone(),
+                .None => fail Failure { message: "${label}: ${key} must be a string" },
+            }
+        },
+        .None => fail Failure { message: "${label}: missing ${key}" },
+    }
+}
+
+fn doc_required_u64(root: std.json.DocNode, key: str, label: str) -> u64 fails { Failure } {
+    match root.get(key) {
+        .Some(n) => {
+            match n.as_u64() {
+                .Some(v) => v,
+                .None => fail Failure { message: "${label}: ${key} must be an unsigned integer" },
+            }
+        },
+        .None => fail Failure { message: "${label}: missing ${key}" },
+    }
+}
+
+fn parse_identity_json(text: str) -> StoredIdentity fails { Failure } {
+    let doc = try {
+        std.json.Doc.parse_bytes(std.bytes.of_str(text))?
+    } catch {
+        std.json.Bad { .. } => fail Failure { message: "identity.json is not valid JSON" },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail Failure { message: "identity.json is not a JSON object" }
+    }
+    let id = Identity {
+        format_version: doc_required_u64(root, "format_version", "identity.json")?,
+        snapshot_format: doc_required_str(root, "snapshot_format", "identity.json")?,
+        digest: doc_required_str(root, "digest", "identity.json")?,
+        mem_mib: doc_required_u64(root, "mem_mib", "identity.json")?,
+        vcpus: doc_required_u64(root, "vcpus", "identity.json")?,
+        agent_sha256: doc_required_str(root, "agent_sha256", "identity.json")?,
+        init_sha256: doc_required_str(root, "init_sha256", "identity.json")?,
+        loader_sha256: doc_required_str(root, "loader_sha256", "identity.json")?,
+        libc_sha256: doc_required_str(root, "libc_sha256", "identity.json")?,
+        kernel_sha256: doc_required_str(root, "kernel_sha256", "identity.json")?,
+        firecracker_sha256: doc_required_str(root, "firecracker_sha256", "identity.json")?,
+        identity_sha256: doc_required_str(root, "identity_sha256", "identity.json")?,
+    }
+    let arts = Artifacts {
+        rootfs_bytes: doc_required_u64(root, "rootfs_bytes", "identity.json")?,
+        vmstate_bytes: doc_required_u64(root, "snapshot_vmstate_bytes", "identity.json")?,
+        mem_bytes: doc_required_u64(root, "snapshot_mem_bytes", "identity.json")?,
+    }
+    let canon = identity_canonical(id)?
+    let expected_hash = hash_bytes(std.bytes.of_str(canon))
+    if id.identity_sha256 != expected_hash {
+        fail Failure { message: "identity.json checksum mismatch (corrupt or tampered marker)" }
+    }
+    StoredIdentity { identity: id, artifacts: arts }
+}
+
+fn identity_equal(a: Identity, b: Identity) -> bool {
+    a.format_version == b.format_version &&
+    a.snapshot_format == b.snapshot_format &&
+    a.digest == b.digest &&
+    a.mem_mib == b.mem_mib &&
+    a.vcpus == b.vcpus &&
+    a.agent_sha256 == b.agent_sha256 &&
+    a.init_sha256 == b.init_sha256 &&
+    a.loader_sha256 == b.loader_sha256 &&
+    a.libc_sha256 == b.libc_sha256 &&
+    a.kernel_sha256 == b.kernel_sha256 &&
+    a.firecracker_sha256 == b.firecracker_sha256 &&
+    a.identity_sha256 == b.identity_sha256
+}
+
+// ---------------------------------------------------------------- template state
+
+fn valid_regular_owned(path: str, label: str, expected_size: u64) -> bool needs { std.os.Libc } fails { Failure } {
+    match path_lstat(path, label)? {
+        .Some(st) => {
+            kind_of(st) == 0o100000u16 &&
+            uid_of(st) == current_euid()? &&
+            size_of(st) == expected_size &&
+            expected_size > 0u64
+        },
+        .None => false,
+    }
+}
+
+fn template_artifacts_match(dir: str, arts: Artifacts) -> bool needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    if !valid_regular_owned(join_path(dir, "rootfs.ext4"), "rootfs.ext4", arts.rootfs_bytes)? {
+        return false
+    }
+    let snap = join_path(dir, "snapshot")
+    match path_lstat(snap, "snapshot directory")? {
+        .Some(st) => {
+            if kind_of(st) != 0o040000u16 {
+                return false
+            }
+            if uid_of(st) != current_euid()? {
+                return false
+            }
+            if (std.sys.stat_mode(st) & 0o077u16) != 0u16 {
+                return false
+            }
+            if (std.sys.stat_mode(st) & 0o700u16) != 0o700u16 {
+                return false
+            }
+        },
+        .None => return false,
+    }
+    let vmstate = join_path(snap, "snapshot.vmstate")
+    let mem = join_path(snap, "snapshot.mem")
+    if !valid_regular_owned(vmstate, "snapshot.vmstate", arts.vmstate_bytes)? {
+        return false
+    }
+    if !valid_regular_owned(mem, "snapshot.mem", arts.mem_bytes)? {
+        return false
+    }
+    let assets = join_path(dir, "assets")
+    let asset_root = join_path(assets, "rootfs-base.ext4")
+    let asset_kernel = join_path(assets, "vmlinux-6.1.102")
+    match path_lstat(asset_root, "template rootfs backing link")? {
+        .Some(st) => {
+            let k = kind_of(st)
+            if k == 0o100000u16 {
+                if size_of(st) != arts.rootfs_bytes {
+                    return false
+                }
+            } else if k == 0o120000u16 {
+                // A hardlink is expected; a symlink fallback is accepted if it resolves.
+                if !is_regular_file(lstat_opt(asset_root)?) {
+                    let target = try {
+                        std.sys.Fs.read_link(asset_root)?
+                    } catch {
+                        std.sys.IoError { kind: _, path: _ } => return false,
+                    }
+                    let resolved = if target.starts_with("/") {
+                        target
+                    } else {
+                        join_path(assets, target)
+                    }
+                    match path_lstat(resolved, "template rootfs target")? {
+                        .Some(t) => {
+                            if kind_of(t) != 0o100000u16 || size_of(t) != arts.rootfs_bytes {
+                                return false
+                            }
+                        },
+                        .None => return false,
+                    }
+                }
+            } else {
+                return false
+            }
+        },
+        .None => return false,
+    }
+    if !is_regular_file(lstat_opt(asset_kernel)?) {
+        return false
+    }
+    true
+}
+
+fn classify_template(dir: str, expected: Identity) -> u64 needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    // 0 = build new/replace owned partial, 1 = reuse matching complete template, 2 = error
+    let partial_path = join_path(dir, PARTIAL_FILE)
+    let identity_path = join_path(dir, IDENTITY_FILE)
+    let has_partial = match path_lstat(partial_path, "partial marker")? {
+        .Some(st) => {
+            if kind_of(st) != 0o100000u16 || uid_of(st) != current_euid()? {
+                fail Failure { message: "template ${dir} has an unsafe partial marker; refusing to touch it" }
+            }
+            true
+        },
+        .None => false,
+    }
+    let identity_lstat = path_lstat(identity_path, "template identity")?
+    match identity_lstat {
+        .Some(st) => {
+            if kind_of(st) != 0o100000u16 {
+                if has_partial {
+                    return 0u64
+                }
+                fail Failure { message: "template ${dir} has a non-regular ${IDENTITY_FILE}; refusing to remove it" }
+            }
+            if uid_of(st) != current_euid()? {
+                fail Failure { message: "template ${dir} is not owned by the current user; refusing to touch it" }
+            }
+            let text = try {
+                std.sys.Fs.read_text(identity_path)?
+            } catch {
+                std.sys.IoError { kind, path: p } => fail Failure { message: "cannot read ${p}: ${kind.message()}" },
+                std.Malformed { .. } => {
+                    if has_partial {
+                        return 0u64
+                    }
+                    fail Failure { message: "template ${dir} has an unreadable ${IDENTITY_FILE}; refusing to remove it" }
+                },
+            }
+            let stored = try {
+                parse_identity_json(text)?
+            } catch {
+                Failure { message: _ } => {
+                    if has_partial {
+                        return 0u64
+                    }
+                    fail Failure { message: "template ${dir} has an invalid ${IDENTITY_FILE}; refusing to remove it" }
+                },
+            }
+            if !identity_equal(stored.identity, expected) {
+                fail Failure { message: "template ${dir} already exists with a different identity (digest ${stored.identity.digest}, ${stored.identity.mem_mib} MiB, ${stored.identity.vcpus} vcpu; requested digest ${expected.digest}, ${expected.mem_mib} MiB, ${expected.vcpus} vcpu); remove it or use another path" }
+            }
+            if template_artifacts_match(dir, stored.artifacts)? {
+                return 1u64
+            }
+            return 0u64
+        },
+        .None => {
+            if has_partial {
+                return 0u64
+            }
+            let entries = try {
+                std.sys.Fs.list(dir)?
+            } catch {
+                std.sys.IoError { kind, path: p } => fail Failure { message: "cannot inspect template directory ${p}: ${kind.message()}" },
+            }
+            if entries.len() == 0u64 {
+                return 0u64
+            }
+            fail Failure { message: "template ${dir} already exists without ${IDENTITY_FILE} (unknown or legacy state); refusing to remove it" }
+        },
+    }
+}
+
+fn ensure_template_dir(path: str) needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    match path_lstat(path, "TEMPLATE_DIR")? {
+        .Some(st) => {
+            if kind_of(st) != 0o040000u16 {
+                fail Failure { message: "TEMPLATE_DIR is not a directory (refusing symlinks): ${path}" }
+            }
+            if uid_of(st) != current_euid()? {
+                fail Failure { message: "TEMPLATE_DIR is not owned by the current user: ${path}" }
+            }
+        },
+        .None => {
+            try {
+                std.sys.Fs.create_dir_mode(path, 0o700u32)?
+            } catch {
+                std.sys.IoError { kind, path: p } => fail Failure { message: "cannot create TEMPLATE_DIR ${p}: ${kind.message()}" },
+            }
+        },
+    }
+}
+
+fn write_partial_marker(dir: str) needs { std.sys.Fs, std.os.Libc } fails { Failure } {
+    write_text_file(join_path(dir, PARTIAL_FILE), "managed by biodome-images\n", 0o600u32, "partial marker")?
+}
+
+// ---------------------------------------------------------------- rootfs preparation
+
+fn home_for_user(passwd_text: str, runtime_user: str) -> str {
+    let wanted = runtime_user.clone()
+    if wanted.contains(":") {
+        let pos: u64 = wanted.find(":") ?? 0u64
+        wanted = wanted[0..pos].clone()
+    }
+    let lines = passwd_text.split("\n")
+    for line in lines {
+        let fields = line.split(":")
+        if fields.len() >= 7u64 {
+            if fields[0] == wanted || fields[2] == wanted {
+                return fields[5].clone()
+            }
+        }
+    }
+    ""
+}
+
+fn all_digits_text(s: str) -> bool {
+    if s.len() == 0u64 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+fn passwd_ids(passwd_text: str, key: str) -> (str, str) {
+    for line in passwd_text.split("\n") {
+        let fields = line.split(":")
+        if fields.len() >= 7u64 {
+            if fields[0] == key || fields[2] == key {
+                return (fields[2].clone(), fields[3].clone())
+            }
+        }
+    }
+    ("", "".clone())
+}
+
+fn runtime_user_value(passwd_text: str, raw: str) -> str {
+    if raw.len() == 0u64 {
+        return "0:0".clone()
+    }
+    let user_part = raw.clone()
+    let group_part = ""
+    if raw.contains(":") {
+        let pos: u64 = raw.find(":") ?? 0u64
+        user_part = raw[0..pos].clone()
+        group_part = raw[(pos + 1u64)..].clone()
+    }
+    let ids = passwd_ids(passwd_text, user_part)
+    let uid_text = ids.0
+    let primary_gid = ids.1
+    if uid_text.len() > 0u64 {
+        let gid_text = if group_part.len() > 0u64 {
+            if all_digits_text(group_part) {
+                group_part.clone()
+            } else {
+                primary_gid
+            }
+        } else {
+            primary_gid
+        }
+        return "${uid_text}:${gid_text}"
+    }
+    if all_digits_text(user_part) {
+        let gid_text = if group_part.len() > 0u64 && all_digits_text(group_part) {
+            group_part.clone()
+        } else if group_part.len() == 0u64 {
+            user_part.clone()
+        } else {
+            "".clone()
+        }
+        if gid_text.len() > 0u64 {
+            return "${user_part}:${gid_text}"
+        }
+    }
+    raw.clone()
+}
+
+fn shell_quote_one(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    out.push_byte(39u8)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 39u8 {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(39u8)
+    bytes_to_str(out, "quoted shell argument") ?? "''"
+}
+
+fn shell_quote_argv(argv: Vec<str>) -> str {
+    let out = ""
+    let first = true
+    for a in argv {
+        if !first {
+            out.push(" ")
+        }
+        first = false
+        out.push(shell_quote_one(a))
+    }
+    out
+}
+
+fn read_passwd_guest(staging: str) -> str needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    let lstat = guest_lstat_final(staging, "etc/passwd")?
+    if lstat is .None {
+        return "".clone()
+    }
+    let (parent, base) = split_parent("etc/passwd")
+    let phys_parent = resolve_guest_all(staging, parent)?
+    let host = join_path(staging, join_path(phys_parent, base))
+    let st = match path_lstat(host, "etc/passwd")? {
+        .Some(s) => s,
+        .None => return "".clone(),
+    }
+    if kind_of(st) != 0o100000u16 {
+        return "".clone()
+    }
+    try {
+        std.sys.Fs.read_text(host)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => "".clone(),
+        std.Malformed { .. } => "".clone(),
+    }
+}
+
+fn map_seeded_rel(rel: str) -> str {
+    if rel == "workspace" || rel.starts_with("workspace/") {
+        return "etc/sbx/seed/${rel}"
+    }
+    if rel == "home" || rel.starts_with("home/") {
+        return "etc/sbx/seed/${rel}"
+    }
+    if rel == "root" || rel.starts_with("root/") {
+        return "etc/sbx/seed/${rel}"
+    }
+    rel.clone()
+}
+
+fn apply_dir_modes(staging: str, dirs: Vec<DirMode>) needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    let max_depth: u64 = 0u64
+    for d in dirs {
+        if d.depth > max_depth {
+            max_depth = d.depth
+        }
+    }
+    let depth = max_depth
+    while depth > 0u64 {
+        for d in dirs {
+            if d.depth == depth {
+                let mapped = map_seeded_rel(d.rel)
+                let host = join_path(staging, mapped)
+                match path_lstat(host, "directory mode target")? {
+                    .Some(st) => {
+                        if kind_of(st) == 0o040000u16 {
+                            chmod_host(host, d.mode, "guest directory")?
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        }
+        depth -= 1u64
+    }
+}
+
+fn tree_regular_bytes(path: str) -> u64 needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    let total: u64 = 0u64
+    let stack: Vec<str> = Vec.new<str>()
+    stack.push(path.clone())
+    while stack.len() > 0u64 {
+        let cur = stack.pop() ?? ""
+        let entries = try {
+            std.sys.Fs.list(cur)?
+        } catch {
+            std.sys.IoError { kind, path: p } => fail Failure { message: "cannot list staging ${p}: ${kind.message()}" },
+        }
+        for ent in entries {
+            let child = join_path(cur, ent.name)
+            match path_lstat(child, "staging entry")? {
+                .Some(st) => {
+                    let k = kind_of(st)
+                    if k == 0o040000u16 {
+                        stack.push(child)
+                    } else if k == 0o100000u16 {
+                        total += size_of(st)
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    total
+}
+
+fn write_guest_environment(staging: str, cfg: DockerConfig) needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte('[')
+    let first = true
+    for e in cfg.env {
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        push_json_str(mut out, e)
+    }
+    out.push_byte(']')
+    out.push_byte('\n')
+    write_guest_file(staging, "etc/sbx/environment.json", out.view_of(), 0o644u32)?
+}
+
+fn write_guest_entrypoint(staging: str, cfg: DockerConfig) needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    if cfg.argv.len() == 0u64 {
+        return
+    }
+    let cwd = if cfg.working_dir.len() == 0u64 { "/".clone() } else { cfg.working_dir.clone() }
+    let script = "#!/bin/sh\ncd ${shell_quote_one(cwd)} || exit 1\nexec ${shell_quote_argv(cfg.argv)} \"$@\"\n"
+    write_guest_file(staging, "etc/sbx/entrypoint.sh", std.bytes.of_str(script), 0o755u32)?
+}
+
+fn embed_guest_files(staging: str, paths: Paths, loader_path: str, libc_path: str) needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    // Keep the image's own glibc/loader untouched. The Blood guest agent uses
+    // an isolated loader+libc pair under /opt/biodome/agent, invoked by
+    // sbx-init.sh with the glibc loader's --library-path option.
+    ensure_guest_dir(staging, "opt/biodome/agent")?
+    copy_file_to_guest(staging, "opt/biodome/agent/guest-agent", paths.agent, 0o755u32)?
+    copy_file_to_guest(staging, "opt/biodome/agent/ld-linux-x86-64.so.2", loader_path, 0o755u32)?
+    copy_file_to_guest(staging, "opt/biodome/agent/libc.so.6", libc_path, 0o755u32)?
+
+    ensure_guest_dir(staging, "usr/local/bin")?
+    copy_file_to_guest(staging, "usr/local/bin/guest-agent", paths.agent, 0o755u32)?
+    copy_file_to_guest(staging, "sbx-init", paths.init, 0o755u32)?
+}
+
+fn prepare_staging(staging: str, paths: Paths, cfg: DockerConfig, loader_path: str, libc_path: str) needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    embed_guest_files(staging, paths, loader_path, libc_path)?
+
+    ensure_guest_dir(staging, "etc/sbx")?
+    write_guest_environment(staging, cfg)?
+    let raw_user = if cfg.user.len() == 0u64 { "root".clone() } else { cfg.user.clone() }
+    let passwd_text = read_passwd_guest(staging)?
+    let runtime_user = runtime_user_value(passwd_text, raw_user)
+    write_guest_file(staging, "etc/sbx/runtime-user", std.bytes.of_str("${runtime_user}\n"), 0o644u32)?
+    write_guest_entrypoint(staging, cfg)?
+
+    // Preserve existing image contents for the private tmpfs mounts created
+    // by sbx-init.sh before snapshotting.
+    ensure_guest_dir(staging, "etc/sbx/seed")?
+    let seed_names: Vec<str> = Vec.new<str>()
+    seed_names.push("workspace".clone())
+    seed_names.push("home".clone())
+    seed_names.push("root".clone())
+    for name in seed_names {
+        match guest_lstat_final(staging, name)? {
+            .Some(_) => {
+                let seed_parent = ensure_guest_dir(staging, "etc/sbx/seed")?
+                let dest_phys = if seed_parent.len() == 0u64 { name.clone() } else { "${seed_parent}/${name}" }
+                let dest_host = join_path(staging, dest_phys)
+                match path_lstat(dest_host, "seed destination")? {
+                    .Some(_) => fail Failure { message: "refusing to overwrite existing seed path /etc/sbx/seed/${name}" },
+                    .None => {},
+                }
+                let src_host = join_path(staging, name)
+                try {
+                    std.sys.Fs.rename(src_host, dest_host)?
+                } catch {
+                    std.sys.IoError { kind, path: p } => fail Failure { message: "cannot seed ${name}: ${kind.message()} (${p})" },
+                }
+            },
+            .None => {},
+        }
+    }
+
+    let required_dirs: Vec<str> = Vec.new<str>()
+    required_dirs.push("workspace".clone())
+    required_dirs.push("tmp".clone())
+    required_dirs.push("run".clone())
+    required_dirs.push("var/tmp".clone())
+    required_dirs.push("var/log".clone())
+    required_dirs.push("root".clone())
+    required_dirs.push("home".clone())
+    required_dirs.push("etc/sbx".clone())
+    for d in required_dirs {
+        ensure_guest_dir(staging, d)?
+    }
+
+    let home = home_for_user(passwd_text, runtime_user)
+    if home.len() > 0u64 && home != "/" {
+        let home_rel = normalize_guest_rel(home, "runtime user home")?
+        if home_rel.len() > 0u64 {
+            ensure_guest_dir(staging, home_rel)?
+        }
+    }
+
+    write_guest_file(staging, "etc/resolv.conf", std.bytes.of_str("nameserver 127.0.0.1\n"), 0o644u32)?
+    write_guest_file(staging, "etc/hosts", std.bytes.of_str("127.0.0.1 localhost sandbox\n::1 ip6-localhost ip6-loopback\n"), 0o644u32)?
+}
+
+fn mkfs_ext4(staging: str, rootfs: str) needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails { Failure } {
+    let used = tree_regular_bytes(staging)?
+    let used_mib = (used + 1_048_575u64) / 1_048_576u64
+    let mut_size = used_mib * 2u64 + 256u64
+    if mut_size < 512u64 {
+        mut_size = 512u64
+    }
+    let size_arg = "${mut_size}M"
+    let cmd = std.sys.command("mkfs.ext4")
+    std.sys.arg(mut cmd, "-q")
+    std.sys.arg(mut cmd, "-F")
+    std.sys.arg(mut cmd, "-L")
+    std.sys.arg(mut cmd, "sbxroot")
+    std.sys.arg(mut cmd, "-E")
+    std.sys.arg(mut cmd, "lazy_itable_init=1,lazy_journal_init=1")
+    std.sys.arg(mut cmd, "-d")
+    std.sys.arg(mut cmd, staging)
+    std.sys.arg(mut cmd, rootfs)
+    std.sys.arg(mut cmd, size_arg)
+    let _ = run_capture(cmd, "mkfs.ext4")?
+    chmod_host(rootfs, 0o644u32, "rootfs.ext4")?
+}
+
+fn prepare_assets_dir(template: str, paths: Paths, rootfs: str) needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    let assets = join_path(template, "assets")
+    ensure_host_dir(assets, "template assets directory")?
+    chmod_host(assets, 0o700u32, "template assets directory")?
+    let root_link = join_path(assets, "rootfs-base.ext4")
+    let kernel_link = join_path(assets, "vmlinux-6.1.102")
+    // Hardlink keeps the snapshot's rootfs path backed by the preserved rootfs.ext4.
+    let linked = try {
+        std.os.link(rootfs, root_link)?
+        true
+    } catch {
+        std.os.Errno { code: _ } => false,
+    }
+    if !linked {
+        try {
+            std.sys.Fs.symlink("../rootfs.ext4", root_link)?
+        } catch {
+            std.sys.IoError { kind, path: p } => fail Failure { message: "cannot prepare rootfs asset ${p}: ${kind.message()}" },
+        }
+    }
+    copy_host_file(paths.kernel, kernel_link)?
+    chmod_host(kernel_link, 0o644u32, "template kernel")?
+}
+
+fn host_env(work_home: str, assets: str, firecracker: str) -> Vec<str> needs { std.sys.Env } {
+    let ov: Vec<(str, str)> = Vec.new<(str, str)>()
+    ov.push(("MICROVM_HOME".clone(), work_home.clone()))
+    ov.push(("MICROVM_ASSETS".clone(), assets.clone()))
+    ov.push(("MICROVM_FIRECRACKER".clone(), firecracker.clone()))
+    env_with(ov)
+}
+
+fn host_call(host: str, args: Vec<str>, env: Vec<str>, label: str) needs { std.sys.Process } fails { Failure } {
+    let cmd = command_with_env(host, args, env, 300_000_000_000u64)
+    let _ = run_capture(cmd, label)?
+}
+
+fn host_rm_quiet(host: str, name: str, env: Vec<str>) needs { std.sys.Process } {
+    let args: Vec<str> = Vec.new<str>()
+    args.push("rm".clone())
+    args.push(name.clone())
+    let cmd = command_with_env(host, args, env, 60_000_000_000u64)
+    try {
+        let _ = std.sys.run_bytes(cmd, 1_048_576u64)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => (),
+    }
+}
+
+fn normalized_temp_base(raw: str) -> Option<str> needs { std.sys.FsSys } {
+    if raw.len() == 0u64 || !raw.starts_with("/") {
+        return .None
+    }
+    try {
+        let base = abs_path(raw, "TMPDIR")?
+        if base == "/" || base.len() > MAX_TEMP_BASE_LEN {
+            return .None
+        }
+        .Some(base)
+    } catch {
+        Failure { message: _ } => .None,
+    }
+}
+
+fn pick_temp_base() -> str needs { std.os.Libc, std.sys.Env, std.sys.FsSys } fails { Failure } {
+    match env_value("TMPDIR") {
+        .Some(raw) => {
+            match normalized_temp_base(raw) {
+                .Some(base) => {
+                    match path_lstat(base, "TMPDIR")? {
+                        .Some(st) => {
+                            if kind_of(st) == 0o040000u16 {
+                                return base
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    "/tmp".clone()
+}
+
+fn create_workdir_in(base: str) -> Option<str> needs { std.os.Libc } {
+    try {
+        .Some(std.os.temp_dir(base, "bi")?)
+    } catch {
+        std.os.Errno { code: _ } => .None,
+    }
+}
+
+fn make_workdir() -> str needs { std.os.Libc, std.sys.Env, std.sys.FsSys } fails { Failure } {
+    let base = pick_temp_base()?
+    match create_workdir_in(base) {
+        .Some(path) => path,
+        .None => {
+            if base != "/tmp" {
+                match create_workdir_in("/tmp") {
+                    .Some(path) => path,
+                    .None => fail Failure { message: "cannot create temporary work directory in ${base} or /tmp" },
+                }
+            } else {
+                fail Failure { message: "cannot create temporary work directory in /tmp" }
+            }
+        },
+    }
+}
+
+fn cleanup_workdir_quiet(path: str) needs { std.sys.Fs } {
+    remove_tree_quiet(path)
+}
+
+fn bootstrap_template(
+    template: str,
+    paths: Paths,
+    cfg: DockerConfig,
+    identity: Identity,
+    image_ref: str,
+    mem_mib: u64,
+    vcpus: u64,
+    loader_path: str,
+    libc_path: str,
+    workdir: str,
+) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Process } fails { Failure } {
+    try {
+        std.sys.Fs.create_dir_mode(template, 0o700u32)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Failure { message: "cannot create TEMPLATE_DIR ${p}: ${kind.message()}" },
+    }
+    write_partial_marker(template)?
+
+    let cid = docker_create(cfg.digest)?
+    defer docker_rm_quiet(cid)
+    let tar_path = join_path(template, "rootfs.tar")
+    docker_export(cid, tar_path)?
+    docker_rm_quiet(cid)
+
+    let staging = join_path(template, "staging")
+    try {
+        std.sys.Fs.create_dir_mode(staging, 0o755u32)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Failure { message: "cannot create staging directory ${p}: ${kind.message()}" },
+    }
+    chmod_host(staging, 0o755u32, "staging directory")?
+    let dirs = extract_tar_guest(staging, tar_path)?
+    prepare_staging(staging, paths, cfg, loader_path, libc_path)?
+    apply_dir_modes(staging, dirs)?
+
+    let rootfs = join_path(template, "rootfs.ext4")
+    mkfs_ext4(staging, rootfs)?
+    remove_file_quiet(tar_path)
+    remove_tree_quiet(staging)
+
+    prepare_assets_dir(template, paths, rootfs)?
+
+    let work_home = join_path(workdir, "home")
+    try {
+        std.sys.Fs.create_dir_mode(work_home, 0o700u32)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Failure { message: "cannot create private host temp home ${p}: ${kind.message()}" },
+    }
+    chmod_host(work_home, 0o700u32, "host temp home")?
+    let assets = join_path(template, "assets")
+    let env = host_env(work_home, assets, paths.firecracker)
+    let h = hash_bytes(std.bytes.of_str(template))
+    let name = "img-${h[0..12]}"
+    let create_args: Vec<str> = Vec.new<str>()
+    create_args.push("create".clone())
+    create_args.push(name.clone())
+    create_args.push("--mem".clone())
+    create_args.push("${mem_mib}")
+    create_args.push("--vcpu".clone())
+    create_args.push("${vcpus}")
+    host_call(paths.host, create_args, env.clone(), "biodome-host create")?
+    defer host_rm_quiet(paths.host, name.clone(), env.clone())
+    let snap = join_path(template, "snapshot")
+    let snap_args: Vec<str> = Vec.new<str>()
+    snap_args.push("snapshot".clone())
+    snap_args.push(name.clone())
+    snap_args.push("--out".clone())
+    snap_args.push(snap.clone())
+    host_call(paths.host, snap_args, env.clone(), "biodome-host snapshot")?
+    host_rm_quiet(paths.host, name, env.clone())
+
+    let root_st = match path_lstat(rootfs, "rootfs.ext4")? {
+        .Some(st) => st,
+        .None => fail Failure { message: "rootfs.ext4 missing after build" },
+    }
+    let vmstate = join_path(snap, "snapshot.vmstate")
+    let mem = join_path(snap, "snapshot.mem")
+    let vm_st = match path_lstat(vmstate, "snapshot.vmstate")? {
+        .Some(st) => st,
+        .None => fail Failure { message: "snapshot.vmstate was not created" },
+    }
+    let mem_st = match path_lstat(mem, "snapshot.mem")? {
+        .Some(st) => st,
+        .None => fail Failure { message: "snapshot.mem was not created" },
+    }
+    if size_of(root_st) == 0u64 || size_of(vm_st) == 0u64 || size_of(mem_st) == 0u64 {
+        fail Failure { message: "snapshot artifacts are incomplete" }
+    }
+    let arts = Artifacts {
+        rootfs_bytes: size_of(root_st),
+        vmstate_bytes: size_of(vm_st),
+        mem_bytes: size_of(mem_st),
+    }
+    let id_json = identity_json(identity, arts, image_ref)?
+    write_text_file(join_path(template, IDENTITY_FILE), id_json, 0o644u32, "template identity")?
+    if !template_artifacts_match(template, arts)? {
+        fail Failure { message: "prepared template artifacts failed validation" }
+    }
+    remove_file_quiet(join_path(template, PARTIAL_FILE))
+}
+
+fn lock_template(template: str) -> std.os.Fd needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    let parent = parent_of(template)
+    let h = hash_bytes(std.bytes.of_str(template))
+    let lock_path = join_path(parent, ".biodome-images-lock-${h[0..16]}")
+    let fd = try {
+        std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Failure { message: "cannot open template lock ${p}: ${kind.message()}" },
+    }
+    try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
+    } catch {
+        std.sys.IoError { kind, path: p } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail Failure { message: "cannot lock template ${template} (${p}): ${kind.message()}" }
+        },
+    }
+    fd
+}
+
+fn ensure_parent_dirs(path: str) -> () needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    if path.len() == 0u64 || path == "/" {
+        return
+    }
+    let acc = ""
+    for part in path.split("/") {
+        if part.len() == 0u64 || part == "." {
+            continue
+        }
+        acc = if acc.len() == 0u64 { "/${part}" } else { "${acc}/${part}" }
+        match path_lstat(acc, "TEMPLATE_DIR parent")? {
+            .Some(st) => {
+                if kind_of(st) != 0o040000u16 {
+                    fail Failure { message: "TEMPLATE_DIR parent is not a real directory: ${acc}" }
+                }
+            },
+            .None => {
+                try {
+                    std.sys.Fs.create_dir_mode(acc, 0o700u32)?
+                } catch {
+                    std.sys.IoError { kind, path: p } => fail Failure { message: "cannot create TEMPLATE_DIR parent ${p}: ${kind.message()}" },
+                }
+            },
+        }
+    }
+}
+
+fn prepare_template(image_ref: str, template_raw: str, mem_mib: u64, vcpus: u64) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process } fails { Failure } {
+    let template = abs_path(template_raw, "TEMPLATE_DIR")?
+    if template == "/" {
+        fail Failure { message: "TEMPLATE_DIR must not be /" }
+    }
+    ensure_parent_dirs(parent_of(template))?
+    let lock_fd = lock_template(template)?
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    let inputs = resolve_identity_inputs(image_ref, mem_mib, vcpus, true)?
+    let workdir = inputs.workdir.clone()
+    defer cleanup_workdir_quiet(workdir)
+    let cfg = inputs.cfg.clone()
+    let paths = inputs.paths.clone()
+    let identity = inputs.identity.clone()
+    let loader_path = inputs.loader_path.clone()
+    let libc_path = inputs.libc_path.clone()
+
+    match path_lstat(template, "TEMPLATE_DIR")? {
+        .None => {},
+        .Some(st) => {
+            if kind_of(st) != 0o040000u16 {
+                fail Failure { message: "TEMPLATE_DIR is not a directory (refusing symlinks): ${template}" }
+            }
+            if uid_of(st) != current_euid()? {
+                fail Failure { message: "TEMPLATE_DIR is not owned by the current user: ${template}" }
+            }
+            let action = classify_template(template, identity)?
+            if action == 1u64 {
+                write_stdout("reusing template ${template}\n")?
+                return
+            }
+            remove_tree_strict(template, "managed partial template")?
+        },
+    }
+
+    try {
+        bootstrap_template(
+            template,
+            paths,
+            cfg,
+            identity,
+            image_ref,
+            mem_mib,
+            vcpus,
+            loader_path,
+            libc_path,
+            workdir,
+        )?
+    } catch {
+        Failure { message } => {
+            remove_tree_quiet(template.clone())
+            fail Failure { message: message }
+        },
+    }
+    write_stdout("prepared template ${template} (digest ${cfg.digest}, ${mem_mib} MiB, ${vcpus} vcpu)\n")?
+}
+
+
+// ---------------------------------------------------------------- template cache
+
+const META_PREFIX: str = ".biodome-sandbox-config-"
+const META_SUFFIX: str = ".json"
+
+struct Usage {
+    in_use: bool
+    reason: str
+}
+
+struct CacheTemplate {
+    name: str
+    path: str
+    size_bytes: u64
+    mtime_ns: i64
+    digest: str
+    mem_mib: u64
+    vcpus: u64
+    identity_sha256: str
+    rootfs_dev: u64
+    rootfs_ino: u64
+    mem_dev: u64
+    mem_ino: u64
+}
+
+struct CacheRow {
+    name: str
+    path: str
+    size_bytes: u64
+    age_seconds: u64
+    in_use: bool
+    reason: str
+    digest: str
+    mem_mib: u64
+    vcpus: u64
+    identity_sha256: str
+    old_enough: bool
+    action: str
+}
+
+struct DeleteOutcome {
+    action: str
+    reason: str
+}
+
+fn hex_val(b: u8) -> i32 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_i32()
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a').to_i32() + 10
+    } else if b >= 'A' && b <= 'F' {
+        (b - 'A').to_i32() + 10
+    } else {
+        -1
+    }
+}
+
+fn is_hex_text(s: str, offset: u64, len: u64) -> bool {
+    if offset + len > s.len() {
+        return false
+    }
+    let i = offset
+    while i < offset + len {
+        if hex_val(s.byte(i)) < 0 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn is_tpl_name(name: str) -> bool {
+    if name.len() != 36u64 || !name.starts_with("tpl-") {
+        return false
+    }
+    is_hex_text(name, 4u64, 32u64)
+}
+
+fn is_meta_name(name: str) -> bool {
+    if !name.starts_with(META_PREFIX) || !name.ends_with(META_SUFFIX) {
+        return false
+    }
+    let start = META_PREFIX.len()
+    let expected_len = start + 32u64 + META_SUFFIX.len()
+    if name.len() != expected_len {
+        return false
+    }
+    is_hex_text(name, start, 32u64)
+}
+
+fn is_sha256_id(s: str) -> bool {
+    if s.len() != 71u64 || !s.starts_with("sha256:") {
+        return false
+    }
+    is_hex_text(s, 7u64, 64u64)
+}
+
+fn is_hex64(s: str) -> bool {
+    s.len() == 64u64 && is_hex_text(s, 0u64, 64u64)
+}
+
+fn stat_mtime_ns(st: std.sys.CStat) -> i64 {
+    let t = std.sys.stat_mtime(st)
+    if t.sec > 9_000_000_000i64 {
+        return 9_000_000_000i64 * 1_000_000_000i64
+    }
+    if t.sec < -9_000_000_000i64 {
+        return -9_000_000_000i64 * 1_000_000_000i64
+    }
+    t.sec * 1_000_000_000i64 + t.nsec
+}
+
+fn newest_mtime(current: i64, st: std.sys.CStat) -> i64 {
+    let candidate = stat_mtime_ns(st)
+    if candidate > current {
+        candidate
+    } else {
+        current
+    }
+}
+
+fn is_private_dir_stat(st: std.sys.CStat, euid: u32) -> bool {
+    if kind_of(st) != 0o040000u16 || uid_of(st) != euid {
+        return false
+    }
+    let mode = mode_of(st)
+    (mode & 0o077u16) == 0u16 && (mode & 0o700u16) == 0o700u16
+}
+
+fn is_safe_regular_stat(st: std.sys.CStat, euid: u32, expected_size: u64) -> bool {
+    if kind_of(st) != 0o100000u16 || uid_of(st) != euid {
+        return false
+    }
+    let mode = mode_of(st)
+    if (mode & 0o022u16) != 0u16 || (mode & 0o400u16) == 0u16 {
+        return false
+    }
+    let sz = size_of(st)
+    if sz == 0u64 {
+        return false
+    }
+    expected_size == 0u64 || sz == expected_size
+}
+
+fn is_safe_private_file_stat(st: std.sys.CStat, euid: u32) -> bool {
+    if kind_of(st) != 0o100000u16 || uid_of(st) != euid {
+        return false
+    }
+    let mode = mode_of(st)
+    if (mode & 0o077u16) != 0u16 || (mode & 0o400u16) == 0u16 {
+        return false
+    }
+    let sz = size_of(st)
+    sz > 0u64 && sz <= 65_536u64
+}
+
+fn cache_base_path() -> str needs { std.os.Libc, std.sys.Env, std.sys.FsSys, std.sys.Fs } fails { Failure } {
+    let euid = current_euid()?
+    let raw = match env_value("TMPDIR") {
+        .Some(v) => v,
+        .None => "/tmp".clone(),
+    }
+    let valid = raw.starts_with("/") && !has_byte_text(raw) && !path_has_dotdot(raw) && raw.len() <= 240u64
+    let tmp = if valid { raw } else { "/tmp".clone() }
+    match path_lstat(tmp, "TMPDIR")? {
+        .Some(st) => {
+            if kind_of(st) != 0o040000u16 {
+                fail Failure { message: "temporary directory is not a real directory: ${tmp}" }
+            }
+        },
+        .None => fail Failure { message: "temporary directory does not exist: ${tmp}" },
+    }
+    join_path(tmp, "biodome-sandbox-${euid}")
+}
+
+fn has_byte_text(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+fn path_has_dotdot(raw: str) -> bool {
+    for part in raw.split("/") {
+        if part == ".." {
+            return true
+        }
+    }
+    false
+}
+
+fn read_safe_identity_text(path: str) -> str needs { std.sys.Fs } fails { Failure } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Failure { message: "cannot read ${p}: ${kind.message()}" },
+        std.Malformed { .. } => fail Failure { message: "identity is not UTF-8: ${path}" },
+    }
+}
+
+fn validate_plan_metadata(epath: str, ename: str, id: StoredIdentity) -> () needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    let text = read_safe_identity_text(epath)?
+    let doc = try {
+        std.json.Doc.parse_bytes(std.bytes.of_str(text))?
+    } catch {
+        std.json.Bad { .. } => fail Failure { message: "template config metadata is not valid JSON" },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail Failure { message: "template config metadata is not a JSON object" }
+    }
+    let fields = root.fields()
+    let field_count = 0u64
+    while fields.next(root) is .Some(_) {
+        field_count += 1u64
+    }
+    if field_count != 10u64 {
+        fail Failure { message: "template config metadata has unexpected fields" }
+    }
+    let format_version = doc_required_u64(root, "format_version", "template config metadata")?
+    if format_version != 1u64 {
+        fail Failure { message: "template config metadata has unsupported format_version" }
+    }
+    let expected_key = ename[META_PREFIX.len()..(META_PREFIX.len() + 32u64)].clone()
+    let config_key = doc_required_str(root, "config_key", "template config metadata")?
+    if config_key != expected_key {
+        fail Failure { message: "template config metadata config_key does not match filename" }
+    }
+    let project = doc_required_str(root, "project", "template config metadata")?
+    let target = doc_required_str(root, "target", "template config metadata")?
+    let runtime = doc_required_str(root, "runtime", "template config metadata")?
+    let profile = doc_required_str(root, "profile", "template config metadata")?
+    let project_root = doc_required_str(root, "project_root", "template config metadata")?
+    if project.len() == 0u64 || target.len() == 0u64 || runtime.len() == 0u64 || !project_root.starts_with("/") {
+        fail Failure { message: "template config metadata has invalid plan fields" }
+    }
+    let image_id = doc_required_str(root, "image_id", "template config metadata")?
+    if image_id != id.identity.digest {
+        fail Failure { message: "template config metadata image_id does not match template identity" }
+    }
+    let mem_mib = doc_required_u64(root, "mem_mib", "template config metadata")?
+    let vcpus = doc_required_u64(root, "vcpus", "template config metadata")?
+    if mem_mib != id.identity.mem_mib || vcpus != id.identity.vcpus {
+        fail Failure { message: "template config metadata resources do not match template identity" }
+    }
+}
+
+fn validate_cache_template_inner(path: str, name: str) -> CacheTemplate needs { std.os.Libc, std.sys.Fs, std.sys.FsSys } fails { Failure } {
+    let euid = current_euid()?
+    let root_st = match path_lstat(path, "cache template")? {
+        .Some(st) => st,
+        .None => fail Failure { message: "template missing" },
+    }
+    if !is_private_dir_stat(root_st, euid) {
+        fail Failure { message: "template directory is not owned/private" }
+    }
+    let mut_mtime = stat_mtime_ns(root_st)
+
+    let identity_path = join_path(path, "identity.json")
+    let id_st = match path_lstat(identity_path, "template identity.json")? {
+        .Some(st) => st,
+        .None => fail Failure { message: "identity.json missing" },
+    }
+    if !is_safe_regular_stat(id_st, euid, 0u64) || size_of(id_st) > 65_536u64 {
+        fail Failure { message: "identity.json is not an owned regular file" }
+    }
+    mut_mtime = newest_mtime(mut_mtime, id_st)
+    let id_text = read_safe_identity_text(identity_path)?
+    let stored = parse_identity_json(id_text)?
+    let id = stored.identity
+    if id.format_version != FORMAT_VERSION || id.snapshot_format != SNAPSHOT_FORMAT {
+        fail Failure { message: "unsupported template identity format" }
+    }
+    if !is_sha256_id(id.digest) || id.mem_mib == 0u64 || id.mem_mib > MAX_MEM_MIB || id.vcpus == 0u64 || id.vcpus > MAX_VCPUS {
+        fail Failure { message: "invalid template identity fields" }
+    }
+    if !is_hex64(id.agent_sha256) || !is_hex64(id.init_sha256) || !is_hex64(id.loader_sha256) || !is_hex64(id.libc_sha256) || !is_hex64(id.kernel_sha256) || !is_hex64(id.firecracker_sha256) || !is_hex64(id.identity_sha256) {
+        fail Failure { message: "invalid template identity hashes" }
+    }
+    if stored.artifacts.rootfs_bytes == 0u64 || stored.artifacts.vmstate_bytes == 0u64 || stored.artifacts.mem_bytes == 0u64 {
+        fail Failure { message: "invalid template artifact sizes" }
+    }
+
+    // Validate the exact template contents and reject unknown entries.
+    let entries = try {
+        std.sys.Fs.list(path)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Failure { message: "cannot list template ${p}: ${kind.message()}" },
+    }
+    let seen_identity = false
+    let seen_rootfs = false
+    let seen_assets = false
+    let seen_snapshot = false
+    let rootfs_dev: u64 = 0u64
+    let rootfs_ino: u64 = 0u64
+    let asset_dev: u64 = 0u64
+    let asset_ino: u64 = 0u64
+    let mem_dev: u64 = 0u64
+    let mem_ino: u64 = 0u64
+    let mut_size: u64 = 0u64
+    for ent in entries {
+        let ename = ent.name
+        let epath = join_path(path, ename)
+        if is_meta_name(ename) {
+            let st = match path_lstat(epath, "template config metadata")? {
+                .Some(v) => v,
+                .None => fail Failure { message: "config metadata vanished" },
+            }
+            if !is_safe_private_file_stat(st, euid) {
+                fail Failure { message: "unsafe template config metadata" }
+            }
+            validate_plan_metadata(epath, ename, stored)?
+            mut_mtime = newest_mtime(mut_mtime, st)
+            mut_size += size_of(st)
+        } else if ename == "identity.json" {
+            seen_identity = true
+            mut_size += size_of(id_st)
+        } else if ename == "rootfs.ext4" {
+            seen_rootfs = true
+            let st = match path_lstat(epath, "rootfs.ext4")? {
+                .Some(v) => v,
+                .None => fail Failure { message: "rootfs.ext4 vanished" },
+            }
+            if !is_safe_regular_stat(st, euid, stored.artifacts.rootfs_bytes) {
+                fail Failure { message: "unsafe rootfs.ext4" }
+            }
+            rootfs_dev = std.sys.stat_dev(st)
+            rootfs_ino = std.sys.stat_ino(st)
+            mut_mtime = newest_mtime(mut_mtime, st)
+            mut_size += size_of(st)
+        } else if ename == "assets" {
+            seen_assets = true
+            let st = match path_lstat(epath, "assets directory")? {
+                .Some(v) => v,
+                .None => fail Failure { message: "assets directory vanished" },
+            }
+            if !is_private_dir_stat(st, euid) {
+                fail Failure { message: "unsafe assets directory" }
+            }
+            mut_mtime = newest_mtime(mut_mtime, st)
+            let aents = try {
+                std.sys.Fs.list(epath)?
+            } catch {
+                std.sys.IoError { kind, path: p } => fail Failure { message: "cannot list assets ${p}: ${kind.message()}" },
+            }
+            let a_root = false
+            let a_kernel = false
+            for ae in aents {
+                let apath = join_path(epath, ae.name)
+                let ast = match path_lstat(apath, "template asset")? {
+                    .Some(v) => v,
+                    .None => fail Failure { message: "template asset vanished" },
+                }
+                if ae.name == "rootfs-base.ext4" {
+                    a_root = true
+                    if !is_safe_regular_stat(ast, euid, stored.artifacts.rootfs_bytes) {
+                        fail Failure { message: "unsafe assets/rootfs-base.ext4" }
+                    }
+                    asset_dev = std.sys.stat_dev(ast)
+                    asset_ino = std.sys.stat_ino(ast)
+                    mut_mtime = newest_mtime(mut_mtime, ast)
+                } else if ae.name == "vmlinux-6.1.102" {
+                    a_kernel = true
+                    if !is_safe_regular_stat(ast, euid, 0u64) {
+                        fail Failure { message: "unsafe assets/vmlinux-6.1.102" }
+                    }
+                    mut_mtime = newest_mtime(mut_mtime, ast)
+                    mut_size += size_of(ast)
+                } else {
+                    fail Failure { message: "unknown entry in template assets" }
+                }
+            }
+            if !a_root || !a_kernel {
+                fail Failure { message: "incomplete template assets" }
+            }
+        } else if ename == "snapshot" {
+            seen_snapshot = true
+            let st = match path_lstat(epath, "snapshot directory")? {
+                .Some(v) => v,
+                .None => fail Failure { message: "snapshot directory vanished" },
+            }
+            if !is_private_dir_stat(st, euid) {
+                fail Failure { message: "unsafe snapshot directory" }
+            }
+            mut_mtime = newest_mtime(mut_mtime, st)
+            let sents = try {
+                std.sys.Fs.list(epath)?
+            } catch {
+                std.sys.IoError { kind, path: p } => fail Failure { message: "cannot list snapshot ${p}: ${kind.message()}" },
+            }
+            let s_vm = false
+            let s_mem = false
+            for se in sents {
+                let spath = join_path(epath, se.name)
+                let sst = match path_lstat(spath, "template snapshot artifact")? {
+                    .Some(v) => v,
+                    .None => fail Failure { message: "snapshot artifact vanished" },
+                }
+                if se.name == "snapshot.vmstate" {
+                    s_vm = true
+                    if !is_safe_regular_stat(sst, euid, stored.artifacts.vmstate_bytes) {
+                        fail Failure { message: "unsafe snapshot.vmstate" }
+                    }
+                    mut_mtime = newest_mtime(mut_mtime, sst)
+                    mut_size += size_of(sst)
+                } else if se.name == "snapshot.mem" {
+                    s_mem = true
+                    if !is_safe_regular_stat(sst, euid, stored.artifacts.mem_bytes) {
+                        fail Failure { message: "unsafe snapshot.mem" }
+                    }
+                    mem_dev = std.sys.stat_dev(sst)
+                    mem_ino = std.sys.stat_ino(sst)
+                    mut_mtime = newest_mtime(mut_mtime, sst)
+                    mut_size += size_of(sst)
+                } else {
+                    fail Failure { message: "unknown entry in template snapshot" }
+                }
+            }
+            if !s_vm || !s_mem {
+                fail Failure { message: "incomplete template snapshot" }
+            }
+        } else {
+            fail Failure { message: "unknown entry in template: ${ename}" }
+        }
+    }
+    if !seen_identity || !seen_rootfs || !seen_assets || !seen_snapshot {
+        fail Failure { message: "incomplete template directory" }
+    }
+    if rootfs_dev == 0u64 || rootfs_ino == 0u64 || rootfs_dev != asset_dev || rootfs_ino != asset_ino {
+        fail Failure { message: "assets/rootfs-base.ext4 is not the hardlinked rootfs.ext4" }
+    }
+    if mem_dev == 0u64 || mem_ino == 0u64 {
+        fail Failure { message: "missing snapshot.mem inode" }
+    }
+    CacheTemplate {
+        name: name.clone(),
+        path: path.clone(),
+        size_bytes: mut_size,
+        mtime_ns: mut_mtime,
+        digest: id.digest.clone(),
+        mem_mib: id.mem_mib,
+        vcpus: id.vcpus,
+        identity_sha256: id.identity_sha256.clone(),
+        rootfs_dev,
+        rootfs_ino,
+        mem_dev,
+        mem_ino,
+    }
+}
+
+fn validate_cache_template(path: str, name: str) -> Option<CacheTemplate> needs { std.os.Libc, std.sys.Fs, std.sys.FsSys } {
+    try {
+        .Some(validate_cache_template_inner(path, name)?)
+    } catch {
+        Failure { message: _ } => .None,
+    }
+}
+
+fn list_cache_templates() -> Vec<CacheTemplate> needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.FsSys } fails { Failure } {
+    let out: Vec<CacheTemplate> = Vec.new<CacheTemplate>()
+    let base = cache_base_path()?
+    let base_st = match path_lstat(base, "sandbox template cache")? {
+        .None => return out,
+        .Some(st) => st,
+    }
+    let euid = current_euid()?
+    if !is_private_dir_stat(base_st, euid) {
+        fail Failure { message: "unsafe sandbox template cache directory (expected owned private directory): ${base}" }
+    }
+    let entries = try {
+        std.sys.Fs.list(base)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Failure { message: "cannot list sandbox template cache ${p}: ${kind.message()}" },
+    }
+    for ent in entries {
+        if !is_tpl_name(ent.name) {
+            continue
+        }
+        let path = join_path(base, ent.name)
+        match validate_cache_template(path, ent.name) {
+            .Some(info) => out.push(info),
+            .None => {},
+        }
+    }
+    out
+}
+
+fn lock_state_nonblocking(fd: std.os.Fd) -> u64 needs { std.sys.Fs } {
+    // 0 = acquired, 1 = busy, 2 = uncertain error
+    try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+        0u64
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            match kind {
+                .WouldBlock => 1u64,
+                _ => 2u64,
+            }
+        },
+    }
+}
+
+fn image_lock_path(template: str) -> str {
+    let parent = parent_of(template)
+    let h = hash_bytes(std.bytes.of_str(template))
+    join_path(parent, ".biodome-images-lock-${h[0..16]}")
+}
+
+fn probe_image_lock_existing(template: str) -> Usage needs { std.os.Libc, std.sys.Fs } {
+    let path = image_lock_path(template)
+    match lstat_quiet(path) {
+        .None => return Usage { in_use: false, reason: "".clone() },
+        .Some(st) => {
+            if kind_of(st) != 0o100000u16 || uid_of(st) != current_euid_or_zero() {
+                return Usage { in_use: true, reason: "image-lock-unsafe".clone() }
+            }
+        },
+    }
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteNoFollow)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            match kind {
+                .NotFound => return Usage { in_use: false, reason: "".clone() },
+                _ => return Usage { in_use: true, reason: "image-lock-uncertain".clone() },
+            }
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let state = lock_state_nonblocking(fd)
+    if state == 1u64 {
+        return Usage { in_use: true, reason: "image-lock".clone() }
+    }
+    if state == 2u64 {
+        return Usage { in_use: true, reason: "image-lock-uncertain".clone() }
+    }
+    Usage { in_use: false, reason: "".clone() }
+}
+
+fn current_euid_or_zero() -> u32 {
+    match std.os.current_euid() {
+        .Some(v) => v,
+        .None => 0u32,
+    }
+}
+
+fn lstat_quiet(path: str) -> Option<std.sys.CStat> needs { std.os.Libc } {
+    try {
+        .Some(std.os.lstat(path)?)
+    } catch {
+        std.os.Errno { code: _ } => .None,
+    }
+}
+
+fn target_is_template(target: str, template: str, canonical: str, info: CacheTemplate) -> bool needs { std.os.Libc } {
+    if target.len() == 0u64 || !target.starts_with("/") {
+        return false
+    }
+    if target == template || target == canonical {
+        return true
+    }
+    if target.starts_with("${template}/") || target.starts_with("${canonical}/") {
+        return true
+    }
+    match lstat_quiet(target) {
+        .Some(st) => {
+            let dev = std.sys.stat_dev(st)
+            let ino = std.sys.stat_ino(st)
+            (dev == info.rootfs_dev && ino == info.rootfs_ino) ||
+            (dev == info.mem_dev && ino == info.mem_ino)
+        },
+        .None => false,
+    }
+}
+
+fn read_proc_small_quiet(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let b = std.sys.Fs.read_regular_bounded(path, 1_048_576u64)?
+        .Some(std.text.from_utf8_lossy(b.view_of()))
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+}
+
+fn scan_proc_refs(template: str, info: CacheTemplate) -> Usage needs { std.os.Libc, std.sys.Fs } {
+    let self_pid = std.os.current_pid().to_u64()
+    let euid = match std.os.current_euid() {
+        .Some(v) => v,
+        .None => return Usage { in_use: true, reason: "proc-uncertain".clone() },
+    }
+    let euid_text = "${euid}"
+    let canonical = try {
+        std.sys.Fs.resolve(template)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => template.clone(),
+    }
+    let entries = try {
+        std.sys.Fs.list("/proc")?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return Usage { in_use: true, reason: "proc-unavailable".clone() },
+    }
+    for ent in entries {
+        let pid = match parse_digits_opt(ent.name) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if pid == self_pid {
+            continue
+        }
+        let proc_base = "/proc/${ent.name}"
+        let cmdline_opt = read_proc_small_quiet("${proc_base}/cmdline")
+        let comm_opt = read_proc_small_quiet("${proc_base}/comm")
+        let cmdline = match cmdline_opt {
+            .Some(v) => v,
+            .None => "".clone(),
+        }
+        let comm = match comm_opt {
+            .Some(v) => v,
+            .None => "".clone(),
+        }
+        let firecracker_like = cmdline.contains("firecracker") || comm.trim() == "firecracker"
+        let status_path = "${proc_base}/status"
+        let status_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(status_path)?)
+        } catch {
+            std.sys.IoError { kind, path: _ } => {
+                match kind {
+                    .NotFound => .None,
+                    _ => {
+                        if firecracker_like {
+                            return Usage { in_use: true, reason: "proc-uncertain".clone() }
+                        }
+                        .None
+                    }
+                }
+            },
+            std.Malformed { .. } => .None,
+        }
+        let status_text = match status_opt {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let same_uid = false
+        let have_uid = false
+        for line in status_text.split("\n") {
+            if line.starts_with("Uid:") {
+                have_uid = true
+                let norm = line.replace("\t", " ")
+                for part in norm.split(" ") {
+                    if part.len() > 0u64 && part != "Uid:" && part == euid_text {
+                        same_uid = true
+                    }
+                }
+            }
+        }
+        if !have_uid {
+            if firecracker_like {
+                return Usage { in_use: true, reason: "proc-uncertain".clone() }
+            }
+            continue
+        }
+        if !same_uid {
+            continue
+        }
+        let fd_base = "${proc_base}/fd"
+        let fds_opt: Option<Vec<std.sys.DirEntry>> = try {
+            .Some(std.sys.Fs.list(fd_base)?)
+        } catch {
+            std.sys.IoError { kind, path: _ } => {
+                match kind {
+                    .NotFound => .None,
+                    _ => {
+                        if firecracker_like {
+                            return Usage { in_use: true, reason: "proc-uncertain".clone() }
+                        }
+                        .None
+                    }
+                }
+            },
+        }
+        let fds = match fds_opt {
+            .Some(v) => v,
+            .None => continue,
+        }
+        for fdent in fds {
+            let fd_path = "${fd_base}/${fdent.name}"
+            let target_opt: Option<str> = try {
+                .Some(std.sys.Fs.read_link(fd_path)?)
+            } catch {
+                std.sys.IoError { kind, path: _ } => {
+                    match kind {
+                        .NotFound => .None,
+                        _ => {
+                            if firecracker_like {
+                                return Usage { in_use: true, reason: "proc-uncertain".clone() }
+                            }
+                            .None
+                        }
+                    }
+                },
+            }
+            let target = match target_opt {
+                .Some(v) => v,
+                .None => continue,
+            }
+            if target_is_template(target, template, canonical, info) {
+                return Usage { in_use: true, reason: "live-reference-fd".clone() }
+            }
+        }
+        let maps_path = "${proc_base}/maps"
+        let maps_opt: Option<std.bytes.Bytes> = try {
+            .Some(std.sys.Fs.read_regular_bounded(maps_path, 16_777_216u64)?)
+        } catch {
+            std.sys.IoError { kind, path: _ } => {
+                match kind {
+                    .NotFound => .None,
+                    _ => {
+                        if firecracker_like {
+                            return Usage { in_use: true, reason: "proc-uncertain".clone() }
+                        }
+                        .None
+                    }
+                }
+            },
+        }
+        let maps_bytes = match maps_opt {
+            .Some(v) => v,
+            .None => continue,
+        }
+        let maps_text = std.text.from_utf8_lossy(maps_bytes.view_of())
+        if maps_text.contains("${template}/") || maps_text.contains("${canonical}/") {
+            return Usage { in_use: true, reason: "live-reference-map".clone() }
+        }
+        for line in maps_text.split("\n") {
+            for token in line.split(" ") {
+                if token.starts_with("/") {
+                    if target_is_template(token, template, canonical, info) {
+                        return Usage { in_use: true, reason: "live-reference-map".clone() }
+                    }
+                }
+            }
+        }
+        let cwd_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_link("${proc_base}/cwd")?)
+        } catch {
+            std.sys.IoError { kind, path: _ } => {
+                match kind {
+                    .NotFound => .None,
+                    _ => {
+                        if firecracker_like {
+                            return Usage { in_use: true, reason: "proc-uncertain".clone() }
+                        }
+                        .None
+                    }
+                }
+            },
+        }
+        let cwd_target = match cwd_opt {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if target_is_template(cwd_target, template, canonical, info) {
+            return Usage { in_use: true, reason: "live-reference-cwd".clone() }
+        }
+    }
+    Usage { in_use: false, reason: "".clone() }
+}
+
+fn same_file_id_main(a: std.sys.CStat, b: std.sys.CStat) -> bool {
+    std.sys.stat_dev(a) == std.sys.stat_dev(b) && std.sys.stat_ino(a) == std.sys.stat_ino(b)
+}
+
+fn open_template_dir_safe(path: str) -> std.os.Fd needs { std.os.Libc } fails { Failure } {
+    let before = match path_lstat(path, "template directory")? {
+        .Some(st) => st,
+        .None => fail Failure { message: "template directory is missing: ${path}" },
+    }
+    if kind_of(before) != 0o040000u16 || uid_of(before) != current_euid()? {
+        fail Failure { message: "template directory is not owned/private: ${path}" }
+    }
+    let flags: i32 = std.os.O_RDONLY | 0o200000 | 0o400000 | std.os.O_CLOEXEC
+    let fd = try {
+        std.os.open(path, flags, 0u32)?
+    } catch {
+        std.os.Errno { code: _ } => fail Failure { message: "cannot open template directory without following symlinks: ${path}" },
+    }
+    let opened = try {
+        fd.borrow().fstat()?
+    } catch {
+        std.os.Errno { code: _ } => {
+            std.os.close_quiet(move fd)
+            fail Failure { message: "cannot inspect opened template directory: ${path}" }
+        },
+    }
+    if !same_file_id_main(before, opened) {
+        std.os.close_quiet(move fd)
+        fail Failure { message: "template directory was replaced while opening: ${path}" }
+    }
+    fd
+}
+
+fn probe_template_usage(template: str, info: CacheTemplate) -> Usage needs { std.os.Libc, std.sys.Fs } {
+    let tfd_opt: Option<std.os.Fd> = try {
+        .Some(open_template_dir_safe(template)?)
+    } catch {
+        Failure { message: _ } => .None,
+    }
+    let tfd = match tfd_opt {
+        .Some(v) => v,
+        .None => return Usage { in_use: true, reason: "template-open-uncertain".clone() },
+    }
+    defer std.sys.Fs.close_quiet(move tfd)
+    let tstate = lock_state_nonblocking(tfd)
+    if tstate == 1u64 {
+        return Usage { in_use: true, reason: "template-lock".clone() }
+    }
+    if tstate == 2u64 {
+        return Usage { in_use: true, reason: "template-lock-uncertain".clone() }
+    }
+    let img_usage = probe_image_lock_existing(template)
+    if img_usage.in_use {
+        return img_usage
+    }
+    scan_proc_refs(template, info)
+}
+
+fn parse_digits_opt(s: str) -> Option<u64> {
+    if s.len() == 0u64 || s.len() > 20u64 {
+        return .None
+    }
+    let v: u64 = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d = (b - '0').to_u64()
+        if v > (std.u64.MAX - d) / 10u64 {
+            return .None
+        }
+        v = v * 10u64 + d
+    }
+    .Some(v)
+}
+
+fn parse_hours_to_ns(raw: str) -> u64 fails { Failure } {
+    let s = raw.trim()
+    if s.len() == 0u64 || s.len() > 64u64 {
+        fail Failure { message: "--older-than requires a non-negative number of hours" }
+    }
+    let dot: i64 = -1i64
+    let int_part: u64 = 0u64
+    let frac: u64 = 0u64
+    let frac_digits: u64 = 0u64
+    let seen_digit = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '.' {
+            if dot >= 0i64 {
+                fail Failure { message: "invalid --older-than value: ${raw}" }
+            }
+            dot = i.to_i64()
+        } else if b >= '0' && b <= '9' {
+            seen_digit = true
+            let d = (b - '0').to_u64()
+            if dot < 0i64 {
+                if int_part > (std.u64.MAX - d) / 10u64 {
+                    fail Failure { message: "--older-than is too large" }
+                }
+                int_part = int_part * 10u64 + d
+            } else if frac_digits < 9u64 {
+                frac = frac * 10u64 + d
+                frac_digits += 1u64
+            }
+        } else {
+            fail Failure { message: "invalid --older-than value: ${raw}" }
+        }
+    }
+    if !seen_digit || (dot >= 0i64 && dot == s.len().to_i64() - 1i64) || (dot == 0i64) {
+        fail Failure { message: "invalid --older-than value: ${raw}" }
+    }
+    let hour_ns: u64 = 3_600_000_000_000u64
+    if int_part > std.u64.MAX / hour_ns {
+        fail Failure { message: "--older-than is too large" }
+    }
+    let base_ns = int_part * hour_ns
+    let scaled = frac
+    let digits = frac_digits
+    while digits < 9u64 {
+        scaled = scaled * 10u64
+        digits += 1u64
+    }
+    let frac_ns = scaled * 3600u64
+    if base_ns > std.u64.MAX - frac_ns {
+        fail Failure { message: "--older-than is too large" }
+    }
+    base_ns + frac_ns
+}
+
+fn age_seconds_from(now_ns: i64, mtime_ns: i64) -> u64 {
+    if now_ns <= mtime_ns {
+        return 0u64
+    }
+    let diff = now_ns - mtime_ns
+    (diff / 1_000_000_000i64).to_u64()
+}
+
+fn age_ns_from(now_ns: i64, mtime_ns: i64) -> u64 {
+    if now_ns <= mtime_ns {
+        return 0u64
+    }
+    (now_ns - mtime_ns).to_u64()
+}
+
+fn make_cache_row(info: CacheTemplate, usage: Usage, now_ns: i64, older_ns: u64, action: str) -> CacheRow {
+    let age_ns = age_ns_from(now_ns, info.mtime_ns)
+    CacheRow {
+        name: info.name.clone(),
+        path: info.path.clone(),
+        size_bytes: info.size_bytes,
+        age_seconds: age_ns / 1_000_000_000u64,
+        in_use: usage.in_use,
+        reason: usage.reason.clone(),
+        digest: info.digest.clone(),
+        mem_mib: info.mem_mib,
+        vcpus: info.vcpus,
+        identity_sha256: info.identity_sha256.clone(),
+        old_enough: age_ns > older_ns,
+        action: action.clone(),
+    }
+}
+
+fn push_json_bool(mut out: std.bytes.Bytes, first: bool, key: str, value: bool) {
+    if !first {
+        out.push_byte(',')
+    }
+    push_json_str(mut out, key)
+    out.push_byte(':')
+    if value {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+fn push_cache_row(mut out: std.bytes.Bytes, row: CacheRow, include_decision: bool) {
+    out.push_byte('{')
+    push_kv(mut out, true, "name", row.name)
+    push_kv(mut out, false, "path", row.path)
+    push_kv_u64(mut out, false, "size_bytes", row.size_bytes)
+    push_kv_u64(mut out, false, "age_seconds", row.age_seconds)
+    push_json_bool(mut out, false, "in_use", row.in_use)
+    push_kv(mut out, false, "reason", row.reason)
+    push_kv(mut out, false, "digest", row.digest)
+    push_kv_u64(mut out, false, "mem_mib", row.mem_mib)
+    push_kv_u64(mut out, false, "vcpus", row.vcpus)
+    push_kv(mut out, false, "identity_sha256", row.identity_sha256)
+    if include_decision {
+        push_json_bool(mut out, false, "old_enough", row.old_enough)
+        push_kv(mut out, false, "action", row.action)
+    }
+    out.push_byte('}')
+}
+
+fn cache_ls_json(rows: Vec<CacheRow>) -> str fails { Failure } {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_byte('[')
+    let first = true
+    for row in rows {
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        push_cache_row(mut out, row, false)
+    }
+    out.push_str("]\n")
+    bytes_to_str(out, "cache list")?
+}
+
+fn cache_ls_text(rows: Vec<CacheRow>) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    for row in rows {
+        out.push_str(row.path)
+        out.push_str(" size_bytes=")
+        out.push_u64(row.size_bytes)
+        out.push_str(" age_seconds=")
+        out.push_u64(row.age_seconds)
+        out.push_str(" in_use=")
+        if row.in_use {
+            out.push_str("yes")
+            out.push_str(" reason=")
+            out.push_str(row.reason)
+        } else {
+            out.push_str("no")
+        }
+        out.push_byte('\n')
+    }
+    if out.len() == 0u64 {
+        "no templates\n"
+    } else {
+        try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    }
+}
+
+fn cache_ls(as_json: bool) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Clock } fails { Failure } {
+    let templates = list_cache_templates()?
+    let now_ns = std.sys.Clock.wall().ns
+    let rows: Vec<CacheRow> = Vec.new<CacheRow>()
+    for info in templates {
+        let usage = probe_template_usage(info.path, info)
+        rows.push(make_cache_row(info, usage, now_ns, 0u64, "keep".clone()))
+    }
+    if as_json {
+        write_stdout(cache_ls_json(rows)?)?
+    } else {
+        write_stdout(cache_ls_text(rows))?
+    }
+}
+
+fn delete_validated_template(template: str) -> () needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    let snap = join_path(template, "snapshot")
+    let assets = join_path(template, "assets")
+    remove_file_strict(join_path(snap, "snapshot.vmstate"), "snapshot.vmstate")?
+    remove_file_strict(join_path(snap, "snapshot.mem"), "snapshot.mem")?
+    remove_empty_dir_strict(snap, "snapshot directory")?
+    remove_file_strict(join_path(assets, "rootfs-base.ext4"), "assets/rootfs-base.ext4")?
+    remove_file_strict(join_path(assets, "vmlinux-6.1.102"), "assets/vmlinux-6.1.102")?
+    remove_empty_dir_strict(assets, "assets directory")?
+    remove_file_strict(join_path(template, "identity.json"), "identity.json")?
+    remove_file_strict(join_path(template, "rootfs.ext4"), "rootfs.ext4")?
+    let entries = try {
+        std.sys.Fs.list(template)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Failure { message: "cannot list template for cleanup ${p}: ${kind.message()}" },
+    }
+    for ent in entries {
+        if !is_meta_name(ent.name) {
+            fail Failure { message: "refusing to remove unexpected template entry: ${ent.name}" }
+        }
+        remove_file_strict(join_path(template, ent.name), "template config metadata")?
+    }
+    remove_empty_dir_strict(template, "template directory")?
+}
+
+fn remove_file_strict(path: str, label: str) needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    match lstat_quiet(path) {
+        .Some(st) => {
+            if kind_of(st) != 0o100000u16 {
+                fail Failure { message: "refusing to remove non-regular ${label}: ${path}" }
+            }
+            try {
+                std.sys.Fs.remove(path)?
+            } catch {
+                std.sys.IoError { kind, path: p } => fail Failure { message: "cannot remove ${label} ${p}: ${kind.message()}" },
+            }
+        },
+        .None => {},
+    }
+}
+
+fn remove_empty_dir_strict(path: str, label: str) needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    match lstat_quiet(path) {
+        .Some(st) => {
+            if kind_of(st) != 0o040000u16 {
+                fail Failure { message: "refusing to remove non-directory ${label}: ${path}" }
+            }
+            try {
+                std.sys.Fs.remove(path)?
+            } catch {
+                std.sys.IoError { kind, path: p } => fail Failure { message: "cannot remove ${label} ${p}: ${kind.message()}" },
+            }
+        },
+        .None => {},
+    }
+}
+
+fn apply_prune_template(template: str, name: str, expected: CacheTemplate) -> DeleteOutcome needs { std.os.Libc, std.sys.Fs, std.sys.FsSys } {
+    let lock_path = image_lock_path(template)
+    let lock_fd = try {
+        std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return DeleteOutcome { action: "in_use".clone(), reason: "image-lock-unsafe".clone() },
+    }
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    let lock_state = lock_state_nonblocking(lock_fd)
+    if lock_state == 1u64 {
+        return DeleteOutcome { action: "in_use".clone(), reason: "image-lock".clone() }
+    }
+    if lock_state == 2u64 {
+        return DeleteOutcome { action: "in_use".clone(), reason: "image-lock-uncertain".clone() }
+    }
+    let tfd_opt: Option<std.os.Fd> = try {
+        .Some(open_template_dir_safe(template)?)
+    } catch {
+        Failure { message: _ } => .None,
+    }
+    let tfd = match tfd_opt {
+        .Some(v) => v,
+        .None => return DeleteOutcome { action: "skipped".clone(), reason: "template-open-unsafe".clone() },
+    }
+    defer std.sys.Fs.close_quiet(move tfd)
+    let tstate = lock_state_nonblocking(tfd)
+    if tstate == 1u64 {
+        return DeleteOutcome { action: "in_use".clone(), reason: "template-lock".clone() }
+    }
+    if tstate == 2u64 {
+        return DeleteOutcome { action: "in_use".clone(), reason: "template-lock-uncertain".clone() }
+    }
+    let revalidated_opt = validate_cache_template(template, name)
+    let current = match revalidated_opt {
+        .Some(v) => v,
+        .None => return DeleteOutcome { action: "skipped".clone(), reason: "changed-or-invalid".clone() },
+    }
+    if current.identity_sha256 != expected.identity_sha256 || current.rootfs_dev != expected.rootfs_dev || current.rootfs_ino != expected.rootfs_ino || current.mem_dev != expected.mem_dev || current.mem_ino != expected.mem_ino {
+        return DeleteOutcome { action: "skipped".clone(), reason: "changed-during-check".clone() }
+    }
+    let usage = scan_proc_refs(template, current)
+    if usage.in_use {
+        return DeleteOutcome { action: "in_use".clone(), reason: usage.reason }
+    }
+    try {
+        delete_validated_template(template)?
+    } catch {
+        Failure { message: m } => {
+            return DeleteOutcome { action: "failed".clone(), reason: m }
+        },
+    }
+    DeleteOutcome { action: "removed".clone(), reason: "".clone() }
+}
+
+fn prune_cache(older_raw: str, older_ns: u64, apply: bool, as_json: bool) needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Clock } fails { Failure } {
+    let templates = list_cache_templates()?
+    let now_ns = std.sys.Clock.wall().ns
+    let rows: Vec<CacheRow> = Vec.new<CacheRow>()
+    let removed: Vec<str> = Vec.new<str>()
+    let would_remove: Vec<str> = Vec.new<str>()
+    let in_use_paths: Vec<str> = Vec.new<str>()
+    let kept: Vec<str> = Vec.new<str>()
+    for info in templates {
+        let info_path = info.path.clone()
+        let info_name = info.name.clone()
+        let age_ns = age_ns_from(now_ns, info.mtime_ns)
+        let old_enough = age_ns > older_ns
+        let usage = probe_template_usage(info_path, info)
+        if !old_enough {
+            rows.push(make_cache_row(info, usage, now_ns, older_ns, "kept".clone()))
+            kept.push(info_path)
+            continue
+        }
+        if usage.in_use {
+            rows.push(make_cache_row(info, usage, now_ns, older_ns, "in_use".clone()))
+            in_use_paths.push(info_path)
+            continue
+        }
+        if !apply {
+            rows.push(make_cache_row(info, usage, now_ns, older_ns, "would_remove".clone()))
+            would_remove.push(info_path)
+            continue
+        }
+        let outcome = apply_prune_template(info_path, info_name, info)
+        if outcome.action == "removed" {
+            let usage_removed = Usage { in_use: false, reason: "".clone() }
+            rows.push(make_cache_row(info, usage_removed, now_ns, older_ns, "removed".clone()))
+            removed.push(info_path)
+        } else if outcome.action == "in_use" {
+            let usage2 = Usage { in_use: true, reason: outcome.reason }
+            rows.push(make_cache_row(info, usage2, now_ns, older_ns, "in_use".clone()))
+            in_use_paths.push(info_path)
+        } else {
+            let usage3 = Usage { in_use: false, reason: outcome.reason }
+            rows.push(make_cache_row(info, usage3, now_ns, older_ns, "skipped".clone()))
+            kept.push(info_path)
+        }
+    }
+    if as_json {
+        let out = std.bytes.Bytes.with_capacity(8192u64)
+        out.push_byte('{')
+        push_json_bool(mut out, true, "dry_run", !apply)
+        push_kv(mut out, false, "older_than_hours", older_raw)
+        out.push_str(",\"templates\":[")
+        let first = true
+        for row in rows {
+            if !first {
+                out.push_byte(',')
+            }
+            first = false
+            push_cache_row(mut out, row, true)
+        }
+        out.push_str("],\"removed\":")
+        push_json_path_array(mut out, removed)
+        out.push_str(",\"would_remove\":")
+        push_json_path_array(mut out, would_remove)
+        out.push_str(",\"in_use\":")
+        push_json_path_array(mut out, in_use_paths)
+        out.push_str(",\"kept\":")
+        push_json_path_array(mut out, kept)
+        out.push_str("}\n")
+        write_stdout(bytes_to_str(out, "cache prune")?)?
+    } else {
+        let out = std.bytes.Bytes.with_capacity(1024u64)
+        for row in rows {
+            if row.action == "removed" {
+                out.push_str("removed ")
+            } else if row.action == "would_remove" {
+                out.push_str("would remove ")
+            } else if row.action == "in_use" {
+                out.push_str("in use ")
+            } else {
+                out.push_str("keep ")
+            }
+            out.push_str(row.path)
+            if row.reason.len() > 0u64 {
+                out.push_str(" (")
+                out.push_str(row.reason)
+                out.push_str(")")
+            }
+            out.push_byte('\n')
+        }
+        if !apply {
+            out.push_str("dry-run: would remove ")
+        } else {
+            out.push_str("removed ")
+        }
+        out.push_u64(would_remove.len() + removed.len())
+        out.push_str(" template(s)\n")
+        let text = try { out.to_str()? } catch { std.Malformed { .. } => fail Failure { message: "cannot encode cache prune output" } }
+        write_stdout(text)?
+    }
+}
+
+fn push_json_path_array(mut out: std.bytes.Bytes, paths: Vec<str>) {
+    out.push_byte('[')
+    let first = true
+    for p in paths {
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        push_json_str(mut out, p)
+    }
+    out.push_byte(']')
+}
+
+fn run_cache(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Clock } fails { Failure } {
+    if args.len() < 2u64 {
+        fail Failure { message: "cache requires ls or prune\n${usage()}" }
+    }
+    let sub = args[1]
+    if sub == "help" || sub == "--help" || sub == "-h" {
+        write_stdout(usage())?
+        return 0u8
+    }
+    if sub == "ls" {
+        let as_json = false
+        let i: u64 = 2u64
+        while i < args.len() {
+            if args[i] == "--json" {
+                as_json = true
+                i += 1u64
+            } else {
+                fail Failure { message: "unknown option or argument for cache ls: ${args[i]}" }
+            }
+        }
+        cache_ls(as_json)?
+        return 0u8
+    }
+    if sub == "prune" {
+        let older_opt: Option<str> = .None
+        let apply = false
+        let as_json = false
+        let i: u64 = 2u64
+        while i < args.len() {
+            let arg = args[i]
+            if arg == "--older-than" {
+                if older_opt is .Some(_) {
+                    fail Failure { message: "duplicate --older-than option" }
+                }
+                if i + 1u64 >= args.len() {
+                    fail Failure { message: "--older-than requires a value" }
+                }
+                older_opt = .Some(args[i + 1u64].clone())
+                i += 2u64
+            } else if arg.starts_with("--older-than=") {
+                if older_opt is .Some(_) {
+                    fail Failure { message: "duplicate --older-than option" }
+                }
+                let v = arg[13u64..].trim()
+                if v.len() == 0u64 {
+                    fail Failure { message: "--older-than requires a value" }
+                }
+                older_opt = .Some(v.clone())
+                i += 1u64
+            } else if arg == "--apply" {
+                apply = true
+                i += 1u64
+            } else if arg == "--json" {
+                as_json = true
+                i += 1u64
+            } else {
+                fail Failure { message: "unknown option or argument for cache prune: ${arg}" }
+            }
+        }
+        let older_raw = match older_opt {
+            .Some(v) => v,
+            .None => fail Failure { message: "cache prune requires --older-than HOURS" },
+        }
+        let older_ns = parse_hours_to_ns(older_raw)?
+        prune_cache(older_raw, older_ns, apply, as_json)?
+        return 0u8
+    }
+    fail Failure { message: "unknown cache subcommand '${sub}'\n${usage()}" }
+}
+
+fn parse_pos_u64(raw: str, label: str, max_value: u64) -> u64 fails { Failure } {
+    if raw.len() == 0u64 {
+        fail Failure { message: "${label} requires a positive integer" }
+    }
+    let value: u64 = 0u64
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' {
+            fail Failure { message: "${label} must be a positive integer" }
+        }
+        let d: u64 = (b - '0').to_u64()
+        if value > (std.u64.MAX - d) / 10u64 {
+            fail Failure { message: "${label} is too large" }
+        }
+        value = value * 10u64 + d
+    }
+    if value == 0u64 {
+        fail Failure { message: "${label} must be greater than zero" }
+    }
+    if value > max_value {
+        fail Failure { message: "${label} must be at most ${max_value}" }
+    }
+    value
+}
+
+fn run(args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { Failure } {
+    if args.len() == 0u64 {
+        fail Failure { message: usage() }
+    }
+    let command = args[0]
+    if command == "help" || command == "--help" || command == "-h" {
+        write_stdout(usage())?
+        return 0u8
+    }
+    if command == "cache" {
+        return run_cache(args)?
+    }
+    if command != "prepare" && command != "key" {
+        fail Failure { message: "unknown command '${command}'\n${usage()}" }
+    }
+    let max_pos: u64 = if command == "key" { 1u64 } else { 2u64 }
+    let positionals: Vec<str> = Vec.new<str>()
+    let mem_opt: Option<u64> = .None
+    let vcpu_opt: Option<u64> = .None
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--mem" {
+            if i + 1u64 >= args.len() {
+                fail Failure { message: "--mem requires a value" }
+            }
+            if mem_opt is .Some(_) {
+                fail Failure { message: "duplicate --mem option" }
+            }
+            mem_opt = .Some(parse_pos_u64(args[i + 1u64], "--mem", MAX_MEM_MIB)?)
+            i += 2u64
+        } else if arg.starts_with("--mem=") {
+            if mem_opt is .Some(_) {
+                fail Failure { message: "duplicate --mem option" }
+            }
+            let v = arg[6u64..].trim()
+            mem_opt = .Some(parse_pos_u64(v, "--mem", MAX_MEM_MIB)?)
+            i += 1u64
+        } else if arg == "--vcpu" {
+            if i + 1u64 >= args.len() {
+                fail Failure { message: "--vcpu requires a value" }
+            }
+            if vcpu_opt is .Some(_) {
+                fail Failure { message: "duplicate --vcpu option" }
+            }
+            vcpu_opt = .Some(parse_pos_u64(args[i + 1u64], "--vcpu", MAX_VCPUS)?)
+            i += 2u64
+        } else if arg.starts_with("--vcpu=") {
+            if vcpu_opt is .Some(_) {
+                fail Failure { message: "duplicate --vcpu option" }
+            }
+            let v = arg[7u64..].trim()
+            vcpu_opt = .Some(parse_pos_u64(v, "--vcpu", MAX_VCPUS)?)
+            i += 1u64
+        } else if arg.starts_with("-") {
+            fail Failure { message: "unknown option '${arg}'" }
+        } else {
+            if positionals.len() >= max_pos {
+                fail Failure { message: "unexpected argument '${arg}'" }
+            }
+            positionals.push(arg.clone())
+            i += 1u64
+        }
+    }
+    let mem_mib = match mem_opt {
+        .Some(v) => v,
+        .None => DEFAULT_MEM_MIB,
+    }
+    let vcpus = match vcpu_opt {
+        .Some(v) => v,
+        .None => DEFAULT_VCPUS,
+    }
+    if command == "key" {
+        if positionals.len() != 1u64 {
+            fail Failure { message: "key requires IMAGE_REF\n${usage()}" }
+        }
+        let key = key_identity(positionals[0], mem_mib, vcpus)?
+        write_stdout("${key}\n")?
+        return 0u8
+    }
+    if positionals.len() != 2u64 {
+        fail Failure { message: "prepare requires IMAGE_REF TEMPLATE_DIR\n${usage()}" }
+    }
+    prepare_template(positionals[0], positionals[1], mem_mib, vcpus)?
+    0u8
+}
+
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    std.sys.Process.ignore_sigpipe()
+    let args = std.os.args()
+    let code: u8 = try {
+        run(args)?
+    } catch {
+        Failure { message } => {
+            std.sys.Stdio.eprintln("error: ${message}")
+            1u8
+        },
+    }
+    code
+}

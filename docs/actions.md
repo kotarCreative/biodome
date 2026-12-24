@@ -239,14 +239,41 @@ before teardown on command failure or timeout; cleanup failures are reported
 separately and retain the run's state file. In-process cancellation/interruption
 also attempts teardown, but SIGKILL or host failure still needs manual recovery.
 
-The native runtime lives in this repo at `runtime/microvm/`. From the Biodome root,
-run `npm run microvm:build` and `npm run microvm:rootfs` before building fresh
-images after a guest-agent update; see [native setup](../runtime/microvm/README.md).
-The driver locates the bundled CLI automatically. Prefer allocated host ports over pinned `hostPort` values when running
+The native runtime is implemented in Blood under [`blood/`](../blood/microvm/README.md)
+(compatibility CLI at `blood/bin/microvm`), with external assets and historical
+prototype benchmarks in `packages/core/runtime/microvm/`. From the Biodome root,
+run `make -C blood toolchain docker-image` once, then `npm run microvm:build` and
+`npm run microvm:rootfs` before building fresh images after a runtime or
+guest-agent update; see [native setup](../packages/core/runtime/microvm/README.md).
+The driver resolves `blood/bin/microvm` automatically in a source checkout;
+installed npm packages require an absolute `BIODOME_MICROVM_BIN`. Use a clean,
+private, short `MICROVM_HOME` separate from legacy Go state, and rebuild
+images/templates after runtime or guest-asset changes. Docker images must be
+available locally; image import never pulls. Prefer allocated host ports over pinned `hostPort` values when running
 concurrently. There is not yet an admission queue or memory budget for fan-out.
 
-This first slice uploads the current checkout, not an immutable Git archive. Keep
-it unchanged during the runs, or use a dedicated checkout of the desired revision.
+The microVM driver uploads the current checkout by default. To reduce transfer
+time, set `workspacePath` to a staged input directory or opt into
+`workspaceExclude` in your target. Rebuild the native CLI with
+`npm run microvm:build` before using exclusions.
+
+```js
+export default (ctx) =>
+  ctx.useRuntime("microvm", {
+    workspaceExclude: [".git", ".biodome-build", "node_modules"],
+  });
+```
+
+Names like `node_modules` match at any depth. Paths containing `/` match
+relative to the upload root. Use `**` for multiple path segments and a
+trailing `/` for directories only. See the [native push options](../packages/core/runtime/microvm/README.md)
+for details. Rebuild the guest rootfs and images to pick up the guest-side
+ownership optimization.
+
+Only omit dependencies if the image already provides them. Exclusions apply
+to the workspace upload only: they do not remove files baked into the image
+or control what Docker receives at build time. Keep the checkout unchanged
+during the runs, or use a dedicated checkout of the desired revision.
 Host-side configuration remains trusted JavaScript: do not load arbitrary PR
 configuration or expose production credentials. Browser-QA acceptance and stronger
 untrusted-PR boundaries remain follow-up work.

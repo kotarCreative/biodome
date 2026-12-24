@@ -1,0 +1,556 @@
+// Minimal USTAR/PAX tar reader and writer for the push/pull RPCs.
+namespace guest.tar
+
+priv fn pad_len(n: u64) -> u64 {
+    let rem = n % 512u64
+    if rem == 0 { 0u64 } else { 512u64 - rem }
+}
+
+priv fn put_bytes(mut h: std.bytes.Bytes, off: u64, s: str) {
+    let i: u64 = 0
+    while i < s.len() && i < 100 {
+        h.set(off + i, s.byte(i))
+        i += 1
+    }
+}
+
+priv fn put_octal(mut h: std.bytes.Bytes, off: u64, width: u64, value: u64) {
+    let v = value
+    let i = width - 1
+    h.set(off + i, 0u8)
+    while i > 0 {
+        i -= 1
+        h.set(off + i, '0' + (v & 7u64).to_u8())
+        v = v >> 3
+    }
+}
+
+priv fn write_checksum(mut h: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < 8 {
+        h.set(148 + i, 32u8)
+        i += 1
+    }
+    let sum: u64 = 0
+    let j: u64 = 0
+    while j < 512 {
+        sum += h.view_of()[j].to_u64()
+        j += 1
+    }
+    let k: u64 = 0
+    let v = sum
+    while k < 6 {
+        let pos = 153 - k
+        h.set(pos, '0' + (v & 7u64).to_u8())
+        v = v >> 3
+        k += 1
+    }
+    h.set(154, 0u8)
+    h.set(155, 32u8)
+}
+
+priv fn dec_len(n: u64) -> u64 {
+    let v = if n == 0 { 1u64 } else { n }
+    let count: u64 = 0
+    while v > 0 {
+        count += 1
+        // integer div
+        // v = v / 10
+        let q = v / 10u64
+        if q == 0 {
+            v = 0
+        } else {
+            v = q
+        }
+    }
+    count
+}
+
+priv fn pax_record(key: str, value: str) -> std.bytes.Bytes {
+    let payload = key.len() + 1u64 + value.len() + 1u64
+    let n0 = payload + 2u64
+    let n = n0
+    let iter: u64 = 0
+    while iter < 4 {
+        let total = dec_len(n) + 1u64 + payload
+        if total == n {
+            iter = 4
+        } else {
+            n = total
+            iter += 1
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_u64(n)
+    out.push_byte(' ')
+    out.push_str(key)
+    out.push_byte('=')
+    out.push_str(value)
+    out.push_byte('\n')
+    out
+}
+
+priv fn write_raw_header(
+    mut out: std.bytes.Bytes,
+    name: str,
+    link: str,
+    typeflag: u8,
+    mode: u64,
+    size: u64,
+    mtime: u64,
+) {
+    let h = std.bytes.Bytes.zeroed(512)
+    put_bytes(mut h, 0, name)
+    put_octal(mut h, 100, 8, mode)
+    put_octal(mut h, 108, 8, 0)
+    put_octal(mut h, 116, 8, 0)
+    put_octal(mut h, 124, 12, size)
+    put_octal(mut h, 136, 12, mtime)
+    put_bytes(mut h, 157, link)
+    h.set(156, typeflag)
+    put_bytes(mut h, 257, "ustar")
+    h.set(263, '0')
+    h.set(264, '0')
+    write_checksum(mut h)
+    out.push_bytes(h.view_of())
+}
+
+pub fn write_entry(
+    mut out: std.bytes.Bytes,
+    name: str,
+    link: str,
+    typeflag: u8,
+    mode: u64,
+    size: u64,
+    mtime: u64,
+    data: [u8],
+) {
+    let long_name = name.len() > 100u64
+    let long_link = link.len() > 100u64
+    if long_name || long_link {
+        let pax = std.bytes.Bytes.new()
+        if long_name {
+            let r = pax_record("path", name)
+            pax.push_bytes(r.view_of())
+        }
+        if long_link {
+            let r = pax_record("linkpath", link)
+            pax.push_bytes(r.view_of())
+        }
+        write_raw_header(mut out, "PaxHeaders.0/entry", "", 'x', 420u64, pax.len(), mtime)
+        out.push_bytes(pax.view_of())
+        let pad = pad_len(pax.len())
+        let j: u64 = 0
+        while j < pad {
+            out.push_byte(0u8)
+            j += 1
+        }
+    }
+    let hdr_name = if long_name { "longpath" } else { name }
+    let hdr_link = if long_link { "longlink" } else { link }
+    write_raw_header(mut out, hdr_name, hdr_link, typeflag, mode, size, mtime)
+    if data.len() > 0 {
+        out.push_bytes(data)
+        let pad = pad_len(data.len())
+        let j: u64 = 0
+        while j < pad {
+            out.push_byte(0u8)
+            j += 1
+        }
+    }
+}
+
+priv fn mtime_of(st: std.sys.Stat) -> u64 {
+    let ns = st.modified.ns
+    if ns <= 0 {
+        return 0
+    }
+    (ns / 1000000000i64).to_u64()
+}
+
+priv fn join_slash(a: str, b: str) -> str {
+    if a.len() == 0 {
+        return b.clone()
+    }
+    if b.len() == 0 {
+        return a.clone()
+    }
+    "${a}/${b}"
+}
+
+priv fn parent_of(path: str) -> str {
+    let end = path.len()
+    let i = end
+    while i > 0 && path.byte(i - 1) == '/' {
+        i -= 1
+    }
+    let j = i
+    while j > 0 && path.byte(j - 1) != '/' {
+        j -= 1
+    }
+    if j == 0 {
+        return ""
+    }
+    let p = j
+    while p > 0 && path.byte(p - 1) == '/' {
+        p -= 1
+    }
+    if p == 0 {
+        return "/"
+    }
+    path[0..p]
+}
+
+pub fn clean_rel(name: str) -> str {
+    let parts: Vec<str> = []
+    let raw = name.split("/")
+    for part in raw {
+        if part.len() == 0 || part == "." {
+            continue
+        }
+        if part == ".." {
+            if parts.len() > 0 {
+                let _ = parts.pop() ?? ""
+            }
+            continue
+        }
+        parts.push(part.clone())
+    }
+    if parts.len() == 0 {
+        return ""
+    }
+    let out = ""
+    let first = true
+    for p in parts {
+        if !first {
+            out.push("/")
+        }
+        first = false
+        out.push(p)
+    }
+    out
+}
+
+pub fn clean_join(base: str, name: str) -> str {
+    let rel = clean_rel(name)
+    let b = base
+    if base.len() == 0 {
+        b = "/"
+    }
+    while b.len() > 1 && b.byte(b.len() - 1) == '/' {
+        // trim trailing slashes through owned slice assignment
+        b = b[0..b.len() - 1]
+    }
+    if rel.len() == 0 {
+        return b.clone()
+    }
+    if b == "/" {
+        return "/${rel}"
+    }
+    "${b}/${rel}"
+}
+
+pub fn mkdir_all(path: str) needs { guest.sys.Libc } {
+    if path.len() == 0 || path == "/" || path == "." {
+        return
+    }
+    let p = path
+    while p.len() > 1 && p.byte(p.len() - 1) == '/' {
+        p = p[0..p.len() - 1]
+    }
+    let fd = guest.sys.open(p, 2 | 524288, 0)
+    if fd >= 0 {
+        let _ = guest.sys.Libc.close(fd)
+        return
+    }
+    let parent = parent_of(p)
+    if parent.len() > 0 && parent != p && parent != "/" {
+        mkdir_all(parent)
+    }
+    let _ = guest.sys.mkdir(p, 493u32)
+}
+
+priv fn cstr_at(data: [u8], start: u64, width: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(width)
+    let i: u64 = 0
+    while i < width && start + i < data.len() {
+        let c = data[start + i]
+        if c == 0u8 {
+            i = width
+        } else {
+            b.push_byte(c)
+            i += 1
+        }
+    }
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn parse_octal(data: [u8], start: u64, width: u64) -> u64 {
+    let v: u64 = 0
+    let i: u64 = 0
+    let started = false
+    while i < width && start + i < data.len() {
+        let c = data[start + i]
+        if c == 0u8 || c == 32u8 {
+            if started {
+                // trailing separator
+            }
+            i += 1
+        } else if c >= '0' && c <= '7' {
+            started = true
+            v = (v << 3) + (c - '0').to_u64()
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    v
+}
+
+priv fn data_slice_str(data: [u8], start: u64, len: u64) -> str fails { guest.err.Failure } {
+    let b = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0
+    while i < len && start + i < data.len() {
+        b.push_byte(data[start + i])
+        i += 1
+    }
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => fail guest.err.Failure { message: "invalid tar text field" },
+    }
+}
+
+priv fn apply_pax(data: [u8], start: u64, len: u64, mut pending_path: str, mut pending_link: str) {
+    let end = start + len
+    let pos = start
+    while pos < end {
+        let n_start = pos
+        let val: u64 = 0
+        let saw_space = false
+        while pos < end && data[pos] != 32u8 {
+            let c = data[pos]
+            if c >= '0' && c <= '9' {
+                val = val * 10u64 + (c - '0').to_u64()
+                pos += 1
+            } else {
+                pos = end
+            }
+        }
+        if pos >= end || pos == n_start {
+            return
+        }
+        pos += 1
+        let rec_end = n_start + val
+        if rec_end > end || rec_end <= pos {
+            return
+        }
+        let rel_end = rec_end - 1u64
+        if rel_end < pos {
+            return
+        }
+        let rec = data_slice_str(data, pos, rel_end - pos) ?? ""
+        let eq = rec.find("=") ?? 0
+        let has_eq = rec.contains("=")
+        if has_eq {
+            let k = rec[0..eq].clone()
+            let v = rec[(eq + 1)..].clone()
+            if k == "path" {
+                pending_path = v
+            } else if k == "linkpath" {
+                pending_link = v
+            }
+        }
+        pos = rec_end
+    }
+}
+
+pub fn extract(data: [u8], dest: str, uid: i32, gid: i32) needs { guest.sys.Libc } fails { guest.err.Failure } {
+    let _ = guest.tar.mkdir_all(dest)
+    let off: u64 = 0
+    let pending_path = ""
+    let pending_link = ""
+    while off + 512 <= data.len() {
+        let all_zero = true
+        let z: u64 = 0
+        while z < 512 {
+            if data[off + z] != 0u8 {
+                all_zero = false
+                z = 512
+            } else {
+                z += 1
+            }
+        }
+        if all_zero {
+            return
+        }
+        let ustar_name = cstr_at(data, off, 100)
+        let prefix = cstr_at(data, off + 345, 155)
+        let base_name = if prefix.len() > 0 { "${prefix}/${ustar_name}" } else { ustar_name }
+        let linkname_raw = cstr_at(data, off + 157, 100)
+        let size = parse_octal(data, off + 124, 12)
+        let mode = parse_octal(data, off + 100, 8)
+        let tflag = data[off + 156]
+        let dstart = off + 512
+        if dstart + size > data.len() {
+            fail guest.err.Failure { message: "truncated tar entry" }
+        }
+        let next = dstart + size + pad_len(size)
+        if tflag == 'x' {
+            apply_pax(data, dstart, size, mut pending_path, mut pending_link)
+            off = next
+            continue
+        }
+        if tflag == 'g' {
+            off = next
+            continue
+        }
+        if tflag == 'L' {
+            pending_path = try { data_slice_str(data, dstart, size)? } catch { guest.err.Failure { .. } => {
+                fail guest.err.Failure { message: "bad GNU long name" }
+            } }
+            off = next
+            continue
+        }
+        if tflag == 'K' {
+            pending_link = try { data_slice_str(data, dstart, size)? } catch { guest.err.Failure { .. } => {
+                fail guest.err.Failure { message: "bad GNU long link" }
+            } }
+            off = next
+            continue
+        }
+        let name = if pending_path.len() > 0 { pending_path.clone() } else { base_name }
+        let link = if pending_link.len() > 0 { pending_link.clone() } else { linkname_raw }
+        pending_path = ""
+        pending_link = ""
+        if name.len() == 0 {
+            off = next
+            continue
+        }
+        let target = clean_join(dest, name)
+        let is_dir = tflag == '5'
+        let is_symlink = tflag == '2'
+        let is_link = tflag == '1'
+        let is_reg = tflag == '0' || tflag == 0u8 || tflag == '7'
+        if is_dir {
+            let _ = guest.tar.mkdir_all(target)
+            let _ = guest.sys.chmod(target, (mode & 4095u64).to_u32())
+        } else if is_symlink {
+            let parent = parent_of(target)
+            if parent.len() > 0 {
+                guest.tar.mkdir_all(parent)
+            }
+            let _ = guest.sys.unlink(target)
+            if guest.sys.symlink(link, target) != 0 {
+                fail guest.err.Failure { message: "cannot create symlink" }
+            }
+        } else if is_link {
+            let parent = parent_of(target)
+            if parent.len() > 0 {
+                guest.tar.mkdir_all(parent)
+            }
+            let _ = guest.sys.unlink(target)
+            let src = clean_join(dest, link)
+            if guest.sys.link(src, target) != 0 {
+                fail guest.err.Failure { message: "cannot create hard link" }
+            }
+        } else if is_reg {
+            let parent = parent_of(target)
+            if parent.len() > 0 {
+                guest.tar.mkdir_all(parent)
+            }
+            let fd = guest.sys.open(target, 1 | 64 | 512 | 524288, (mode & 4095u64).to_u32())
+            if fd < 0 {
+                fail guest.err.Failure { message: "cannot create file" }
+            }
+            if size > 0 {
+                if !guest.sys.write_all(fd, data[dstart..dstart + size]) {
+                    let _ = guest.sys.Libc.close(fd)
+                    fail guest.err.Failure { message: "cannot write file" }
+                }
+            }
+            let _ = guest.sys.Libc.close(fd)
+        } else {
+            off = next
+            continue
+        }
+        if uid != 0 || gid != 0 {
+            let _ = guest.sys.lchown(target, uid, gid)
+        }
+        off = next
+    }
+}
+
+priv fn add_entry(
+    mut out: std.bytes.Bytes,
+    mut walk_root: str,
+    mut entry_name: str,
+    path: str,
+) needs { std.sys.Fs } fails { std.sys.IoError, guest.err.Failure } {
+    let st = std.sys.Fs.lstat(path)?
+    let kind = st.kind
+    let mode = (st.mode.to_u64() & 4095u64)
+    let mt = mtime_of(st)
+    if kind is .Dir {
+        let dir_name = if entry_name.ends_with("/") { entry_name.clone() } else { "${entry_name}/" }
+        write_entry(mut out, dir_name, "", '5', mode, 0, mt, b"")
+        let entries = std.sys.Fs.list(path)?
+        for ent in entries {
+            let full = guest.tar.clean_join(path, ent.name)
+            let sub = guest.tar.clean_join(entry_name, ent.name)
+            add_entry(mut out, mut walk_root, mut sub, full)?
+        }
+    } else if kind is .Symlink {
+        let target = std.sys.Fs.read_link(path)?
+        write_entry(mut out, entry_name, target, '2', mode, 0, mt, b"")
+    } else if kind is .File {
+        let data = std.sys.Fs.read(path)?
+        let name_use = entry_name
+        write_entry(mut out, name_use, "", '0', mode, data.len(), mt, data.view_of())
+    }
+}
+
+priv fn base_leaf(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let start = end
+    while start > 0 && path.byte(start - 1) != '/' {
+        start -= 1
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str(path[start..end])
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+pub fn create_tar(base: str, paths: Vec<str>) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, guest.err.Failure } {
+    let out = std.bytes.Bytes.new()
+    for rel in paths {
+        let root = clean_join(base, rel)
+        let st = std.sys.Fs.lstat(root)?
+        let cleaned = clean_rel(rel)
+        let mut_name = if cleaned.len() == 0 {
+            base_leaf(base)
+        } else {
+            cleaned
+        }
+        if st.kind is .Dir {
+            // Directory entries are emitted recursively by add_entry.
+            add_entry(mut out, mut root.clone(), mut mut_name, root)?
+        } else {
+            add_entry(mut out, mut root.clone(), mut mut_name, root)?
+        }
+    }
+    let end = std.bytes.Bytes.zeroed(1024)
+    out.push_bytes(end.view_of())
+    out
+}

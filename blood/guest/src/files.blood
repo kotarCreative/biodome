@@ -1,0 +1,96 @@
+namespace guest.files
+
+fn join_path(a: str, b: str) -> str {
+    if a.len() == 0 {
+        return b.clone()
+    }
+    if b.len() == 0 {
+        return a.clone()
+    }
+    if a.byte(a.len() - 1) == '/' {
+        return "${a}${b}"
+    }
+    "${a}/${b}"
+}
+
+pub fn chown_tree(path: str, uid: i32, gid: i32) needs { std.sys.Fs, guest.sys.Libc } fails { std.sys.IoError } {
+    let is_dir = false
+    if guest.sys.lstat_info(path) is .Some(info) {
+        let matches = false
+        if uid >= 0 && gid >= 0 {
+            if info.0 == uid.to_u32() && info.1 == gid.to_u32() {
+                matches = true
+            }
+        }
+        if !matches {
+            let _ = guest.sys.lchown(path, uid, gid)
+        }
+        // S_IFMT / S_IFDIR from lstat, so symlinks are never followed.
+        is_dir = (info.2 & 0o170000u32) == 0o040000u32
+    } else {
+        // Keep the existing IoError reporting for unreadable/vanished paths.
+        let st = std.sys.Fs.lstat(path)?
+        is_dir = st.kind is .Dir
+        if uid != 0 || gid != 0 {
+            let _ = guest.sys.lchown(path, uid, gid)
+        }
+    }
+    if is_dir {
+        let entries = std.sys.Fs.list(path)?
+        for ent in entries {
+            let child = join_path(path, ent.name)
+            chown_tree(child, uid, gid)?
+        }
+    }
+}
+
+pub fn run_put(req: guest.json.Request) -> guest.proto.Response needs { std.sys.Fs, guest.sys.Libc } {
+    let start = guest.sys.now_ns()
+    let raw = try { guest.b64.decode(req.tar)? } catch { guest.err.Failure { message: msg } => {
+        return guest.proto.error_at(req.id, "decode tar: ${msg}", guest.sys.now_ns() - start)
+    } }
+    let dest = if req.dest.len() == 0 { "/workspace" } else { req.dest }
+    guest.tar.mkdir_all(dest)
+    let uid: i32 = req.uid.to_i32()
+    let gid: i32 = req.gid.to_i32()
+    if req.chown.len() > 0 {
+        let info = try { guest.users.resolve(req.chown)? } catch { guest.err.Failure { message: msg } => {
+            return guest.proto.error_at(req.id, msg, guest.sys.now_ns() - start)
+        } }
+        uid = info.uid.to_i32()
+        gid = info.gid.to_i32()
+    }
+    try {
+        guest.tar.extract(raw.view_of(), dest, uid, gid)?
+    } catch {
+        guest.err.Failure { message: msg } => {
+            return guest.proto.error_at(req.id, msg, guest.sys.now_ns() - start)
+        },
+    }
+    if req.chown.len() > 0 {
+        try {
+            chown_tree(dest, uid, gid)?
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => {
+                return guest.proto.error_at(req.id, "cannot chown workspace", guest.sys.now_ns() - start)
+            },
+        }
+    }
+    guest.proto.ok_at(req.id, guest.sys.now_ns() - start)
+}
+
+pub fn run_get(req: guest.json.Request) -> guest.proto.Response needs { std.sys.Fs, guest.sys.Libc } {
+    let start = guest.sys.now_ns()
+    let base = if req.cwd.len() == 0 { "/workspace" } else { req.cwd }
+    let data = try {
+        guest.tar.create_tar(base, req.paths)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            return guest.proto.error_at(req.id, "cannot pack requested path", guest.sys.now_ns() - start)
+        },
+        guest.err.Failure { message: msg } => {
+            return guest.proto.error_at(req.id, msg, guest.sys.now_ns() - start)
+        },
+    }
+    guest.proto.tar_at(req.id, data, guest.sys.now_ns() - start)
+}

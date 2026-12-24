@@ -1,23 +1,31 @@
 # Biodome
 
-Development environments from small, composable files. Declare languages,
-services, applications, and hooks; Biodome generates the image and startup
-configuration. External agents can invoke commands with explicit intent, JSON
-input, and expected output files—without installing an agent in the container.
+Biodome builds and runs development environments from a project's `.biodome/`
+directory. Declare languages, services, applications, and hooks once. Developers
+can open the environment from a terminal, and CI jobs or evaluation tools can
+run the same project through a Node.js API.
 
 Targets select Docker Compose, Docker Sandboxes, local Firecracker microVMs, or
 AWS ECS. AWS ECS remains experimental until its credentialed live acceptance
 workflow passes.
 
-See the [docs](docs/index.md) for full documentation.
+## Which package should I use?
 
-The optional Firecracker runtime is maintained in this repository at
-[`runtime/microvm/`](runtime/microvm/README.md), including the Go host CLI, guest
-agent, native tests and benchmarks. Build it with `npm run microvm:build` and
-`npm run microvm:rootfs`; native prerequisites are documented there. Biodome finds
-the local binary automatically—no separate runtime checkout is needed.
+| Package | Use it for | What it owns |
+| --- | --- | --- |
+| [`@kotarcreative/biodome`](packages/cli/) | Working in a terminal or shell script | The `biodome` command, argument parsing, prompts, and output formatting |
+| [`@kotarcreative/biodome-core`](packages/core/) | Embedding Biodome in a Node.js tool, worker, or service | Configuration, plans, runtime drivers, environment lifecycle, command execution, and cleanup |
 
-## Quick start
+The CLI depends on Core. A product can import Core directly and work with
+typed results without spawning the CLI or parsing terminal output. Existing
+imports from `@kotarcreative/biodome`, its `/app` entry point, and
+`/recipes/computer-use` still work. Use Core for new integrations.
+
+The [native Blood runtime](blood/README.md) builds separately from the two
+npm packages. It powers the Firecracker driver. You can use Docker Compose
+without building any native binaries.
+
+## CLI quick start
 
 ```bash
 npx @kotarcreative/biodome init
@@ -27,6 +35,83 @@ npx @kotarcreative/biodome info
 npx @kotarcreative/biodome shell local
 npx @kotarcreative/biodome down local
 ```
+
+## Building tools with Core
+
+Install Core with Node.js 22 or newer:
+
+```bash
+npm install @kotarcreative/biodome-core
+```
+
+For example, a verification worker can run the project's tests and return
+their output. This example assumes a stopped `local` target with Node.js,
+installed dependencies, and a `test` script.
+
+```js
+import { withEnvironment } from "@kotarcreative/biodome-core";
+
+const result = await withEnvironment({ project: process.cwd(), target: "local" }, (env) =>
+  env.exec(["npm", "test"], { timeoutMs: 120_000 }),
+);
+console.log(result.stdout);
+```
+
+`withEnvironment` builds and starts the target, then cleans up even if the
+callback throws. A timeout or nonzero exit rejects the promise. The caller
+decides whether to retry, fail a check, or report a score.
+
+### Choosing an environment lifecycle
+
+| Use case | Core API | Example workflow |
+| --- | --- | --- |
+| **Dev** | `createEnvironment` | Keep a web server and database running across edits. Run commands through the handle and call `destroy()` when the session ends. |
+| **Verify** | `withEnvironment` | Run a test suite for a branch and publish the result to CI. Use a separate checkout or target for each concurrent job. |
+| **Evals** | `prepareEnvironment` | Prepare one starting workspace, give each candidate an independent VM fork, and score its output in the evaluation runner. |
+| **Experiments** | `buildTargetPlan`, `prepareEnvironment` | Inspect each setup, then compare repeated trials from the same snapshot. Prepare a new template when the starting files or profile change. |
+
+For example, an evaluation runner can test two candidates against the same
+starting files. Here `sandbox` is an offline `microvm` target that includes
+the evaluation script and its dependencies.
+
+```js
+import { prepareEnvironment } from "@kotarcreative/biodome-core";
+
+const template = await prepareEnvironment({ project: process.cwd(), target: "sandbox" });
+try {
+  for (const candidate of ["baseline", "revision"]) {
+    const result = await template.withEnvironment((guest) =>
+      guest.exec(["node", "scripts/evaluate.mjs", candidate]),
+    );
+    console.log(candidate, result.stdout);
+  }
+} finally {
+  await template.destroy();
+}
+```
+
+Each callback gets a fresh fork. Writes from `baseline` are invisible to
+`revision`. Every fork can read the files captured during preparation, so
+exclude credentials from the workspace. See the [Core API](docs/api.md)
+for lifecycle constraints and [profiles](docs/profiles.md) for named setups.
+
+## Optional Firecracker runtime
+
+On a Linux x86-64 worker with KVM and Docker, build the Blood host tools
+and guest from the repository root:
+
+```bash
+make -C blood toolchain docker-image
+npm run microvm:build
+npm run microvm:rootfs
+```
+
+Source checkouts discover `blood/bin/microvm` automatically. For an installed
+npm package, set `BIODOME_MICROVM_BIN` to the executable's absolute path and
+keep its sibling helpers together. See [runtime setup](packages/core/runtime/microvm/README.md)
+for prerequisites, networking, and migration from Go. The experimental
+[native CLI](blood/README.md) also supports TOML projects through
+`@kotarcreative/biodome-core/native`.
 
 ## Commands
 
@@ -70,7 +155,7 @@ Every lifecycle command captures a structured event stream by default. Target-sc
 - [Actions, branch QA, performance tests, and interactive sessions](docs/actions.md)
 - [Named setup profiles for experiment loops](docs/profiles.md)
 
-## An action, not an agent workflow
+## Defining an action
 
 ```javascript
 // .biodome/actions/e2e.mjs
@@ -94,9 +179,23 @@ removed harness-based APIs.
 
 ## Development
 
+Run these commands from the repository root. The root is a private npm
+workspace. The build compiles `packages/core` before `packages/cli`.
+
 ```bash
 npm install
 npm run typecheck
 npm run test:run
 npm run build
 ```
+
+Run the local CLI with `npm run dev -- --help`. For a release, pack the
+workspaces individually:
+
+```bash
+npm pack -w @kotarcreative/biodome-core
+npm pack -w @kotarcreative/biodome
+```
+
+The CLI depends on an exact Core version. Release Core first and keep the
+dependency in `packages/cli/package.json` aligned with it.

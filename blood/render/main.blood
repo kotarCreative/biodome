@@ -1,0 +1,1730 @@
+// Native Blood 0.0.19 renderer for the Air Sentry image and recipe subset.
+//
+// Usage:
+//   biodome-render FILE_PLAN_JSON PROJECT_ROOT OUTPUT_DIR
+//
+// The helper validates a resolved plan JSON document and writes a
+// Dockerfile-specific ignore file, a self-contained Dockerfile, and a
+// single-service Compose file (service "workspace", image
+// "biodome-native-${COMPOSE_PROJECT_NAME}:latest") into OUTPUT_DIR. It never
+// reads .env files, never copies host sources into the runtime through bind
+// mounts, and never invokes Docker itself.
+
+namespace render
+
+const AGENT_BROWSER_VERSION: str = "0.34.0"
+const AGENT_BROWSER_LINUX_X64_SHA256: str = "69eadf5d8d6003a06a5cd2f914ebb261c7754fe1335a9190122c334e91909789"
+const AGENT_BROWSER_LINUX_ARM64_SHA256: str = "ca70bf7c2d269a152b3824cbb65befb7b8258b8aa1cf34767c64ada2abc3d7c8"
+const AGENT_BROWSER_LINUX_MUSL_X64_SHA256: str = "dd4752ba1def81c7443504c284b6559d28dad8ecd02b5faeca6caf4fc1fb948e"
+const AGENT_BROWSER_LINUX_MUSL_ARM64_SHA256: str = "c0864fb206e321af48a46fb8331cf08ae60b3fcc1046232c1d1c842db4fc40ca"
+
+struct Failure {
+    message: str
+}
+
+struct EnvVar {
+    key: str
+    value: str
+}
+
+struct ProcessSpec {
+    name: str
+    command: Vec<str>
+    port: u64
+    health: str
+}
+
+struct Recipes {
+    node_version: str
+    browser: bool
+}
+
+struct Plan {
+    project: str
+    target: str
+    runtime: str
+    profile: str
+    env: Vec<EnvVar>
+    node_version: str
+    browser: bool
+    processes: Vec<ProcessSpec>
+    action: str
+    command: Vec<str>
+    outputs: Vec<str>
+    required_processes: Vec<str>
+    timeout: str
+    cleanup: str
+    input_json: str
+}
+
+priv fn has_byte(s: str, target: u8) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == target {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn contains_str(xs: Vec<str>, needle: str) -> bool {
+    for x in xs {
+        if x == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_name_byte(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == '.' || b == '_' || b == '-'
+}
+
+priv fn ensure_no_nul(s: str, label: str) fails { Failure } {
+    if has_byte(s, 0) {
+        fail Failure { message: "${label} must not contain a NUL byte" }
+    }
+}
+
+priv fn validate_name(s: str, label: str) fails { Failure } {
+    if s.len() == 0 {
+        fail Failure { message: "${label} must not be empty" }
+    }
+    if s.len() > 100 {
+        fail Failure { message: "${label} is too long" }
+    }
+    if has_byte(s, 0) {
+        fail Failure { message: "${label} contains a NUL byte" }
+    }
+    let first = s.byte(0)
+    if !(is_ascii_alpha(first) || is_ascii_digit(first)) {
+        fail Failure { message: "${label} must start with an ASCII letter or digit" }
+    }
+    let last = s.byte(s.len() - 1)
+    if !(is_ascii_alpha(last) || is_ascii_digit(last)) {
+        fail Failure { message: "${label} must end with an ASCII letter or digit" }
+    }
+    let i: u64 = 1
+    while i < s.len() {
+        if !is_name_byte(s.byte(i)) {
+            fail Failure { message: "${label} contains an unsupported character" }
+        }
+        i += 1
+    }
+}
+
+priv fn validate_env_name(s: str, label: str) fails { Failure } {
+    if s.len() == 0 || s.len() > 128 {
+        fail Failure { message: "${label} must be a non-empty environment variable name" }
+    }
+    if has_byte(s, 0) {
+        fail Failure { message: "${label} contains a NUL byte" }
+    }
+    let first = s.byte(0)
+    if !(is_ascii_alpha(first) || first == '_') {
+        fail Failure { message: "${label} must start with a letter or underscore" }
+    }
+    let i: u64 = 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if !(is_ascii_alpha(b) || is_ascii_digit(b) || b == '_') {
+            fail Failure { message: "${label} contains an invalid character" }
+        }
+        i += 1
+    }
+}
+
+priv fn validate_relative_path(s: str, label: str) fails { Failure } {
+    if s.len() == 0 || s.len() > 2048 {
+        fail Failure { message: "${label} must be a short non-empty relative path" }
+    }
+    if has_byte(s, 0) {
+        fail Failure { message: "${label} contains a NUL byte" }
+    }
+    if s.starts_with("/") {
+        fail Failure { message: "${label} must be relative: $s" }
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\\' || b < 32 || b == 127 {
+            fail Failure { message: "${label} contains an unsupported character: $s" }
+        }
+        i += 1
+    }
+    for part in s.split("/") {
+        if part.len() == 0 || part == "." || part == ".." {
+            fail Failure { message: "${label} contains an unsafe path component: $s" }
+        }
+    }
+}
+
+priv fn validate_health(s: str, label: str) fails { Failure } {
+    if s.len() == 0 || s.len() > 2048 {
+        fail Failure { message: "${label} must be a non-empty health URL or command" }
+    }
+    if has_byte(s, 0) || has_byte(s, '\n') || has_byte(s, '\r') {
+        fail Failure { message: "${label} contains a control byte" }
+    }
+}
+
+priv fn is_data_service_name(name: str) -> bool {
+    name == "postgres" || name == "redis"
+}
+
+priv fn is_data_service_executable(exe: str) -> bool {
+    exe == "/usr/local/bin/biodome-postgres" || exe == "/usr/local/bin/biodome-redis"
+}
+
+priv fn format_u64(value: u64) -> str {
+    let out = ""
+    out.push_u64(value)
+    out
+}
+
+priv fn valid_lower_sql_identifier(s: str) -> bool {
+    if s.len() == 0 || s.len() > 63 {
+        return false
+    }
+    let first = s.byte(0)
+    if !((first >= 'a' && first <= 'z') || first == '_') {
+        return false
+    }
+    let i: u64 = 1
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn validate_builtin_process(
+    name: str,
+    command: Vec<str>,
+    port: u64,
+    health: str,
+) -> () fails { Failure } {
+    let exe = command[0]
+    if name == "postgres" {
+        if exe != "/usr/local/bin/biodome-postgres" {
+            fail Failure { message: "process 'postgres' must use /usr/local/bin/biodome-postgres" }
+        }
+        if command.len() != 4 {
+            fail Failure { message: "process 'postgres' command must be [biodome-postgres, PORT, USER, DATABASE]" }
+        }
+        let expected_port = format_u64(port)
+        if command[1] != expected_port {
+            fail Failure { message: "process 'postgres' command port must match process port $port" }
+        }
+        if !valid_lower_sql_identifier(command[2]) {
+            fail Failure { message: "process 'postgres' user must be a lowercase SQL identifier" }
+        }
+        if !valid_lower_sql_identifier(command[3]) {
+            fail Failure { message: "process 'postgres' database must be a lowercase SQL identifier" }
+        }
+        let expected_health = "pg_isready -q -h 127.0.0.1 -p "
+        expected_health.push(expected_port)
+        expected_health.push(" -U ")
+        expected_health.push(command[2])
+        expected_health.push(" -d ")
+        expected_health.push(command[3])
+        if health != expected_health {
+            fail Failure { message: "process 'postgres' health does not match its port, user, and database" }
+        }
+    } else if name == "redis" {
+        if exe != "/usr/local/bin/biodome-redis" {
+            fail Failure { message: "process 'redis' must use /usr/local/bin/biodome-redis" }
+        }
+        if command.len() != 2 {
+            fail Failure { message: "process 'redis' command must be [biodome-redis, PORT]" }
+        }
+        let expected_port = format_u64(port)
+        if command[1] != expected_port {
+            fail Failure { message: "process 'redis' command port must match process port $port" }
+        }
+        let expected_health = "redis-cli -h 127.0.0.1 -p "
+        expected_health.push(expected_port)
+        expected_health.push(" ping | grep -qx PONG")
+        if health != expected_health {
+            fail Failure { message: "process 'redis' health does not match its port" }
+        }
+    } else if is_data_service_executable(exe) {
+        fail Failure { message: "built-in service executable '${exe}' requires process name 'postgres' or 'redis'" }
+    }
+}
+
+priv fn has_process_named(processes: Vec<ProcessSpec>, needle: str) -> bool {
+    for proc in processes {
+        if proc.name == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_script_file(mut out: std.bytes.Bytes, path: str, lines: Vec<str>) -> () {
+    let cmd = "RUN printf '%s\\n'"
+    for line in lines {
+        cmd.push(" ")
+        cmd.push(shell_quote(line))
+    }
+    cmd.push(" > ")
+    cmd.push(shell_quote(path))
+    cmd.push(" && chmod 0755 ")
+    cmd.push(shell_quote(path))
+    push_line(mut out, cmd)
+}
+
+priv fn validate_duration(s: str, label: str) fails { Failure } {
+    if s.len() < 2 || s.len() > 64 {
+        fail Failure { message: "${label} is not a valid duration: $s" }
+    }
+    let unit = s.byte(s.len() - 1)
+    if unit != 's' && unit != 'm' && unit != 'h' {
+        fail Failure { message: "${label} is not a valid duration: $s" }
+    }
+    let value: u64 = 0
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            fail Failure { message: "${label} is not a valid duration: $s" }
+        }
+        value = value * 10 + (b - '0').to_u64()
+        i += 1
+    }
+    if value == 0 {
+        fail Failure { message: "${label} must be a positive duration: $s" }
+    }
+}
+
+priv fn lower_str(s: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            if i > start {
+                out.push(s[start..i])
+            }
+            let tmp = std.bytes.Bytes.with_capacity(1)
+            tmp.push_byte(upper_to_lower(b))
+            let ch = try {
+                tmp.to_str()?
+            } catch {
+                std.Malformed { at: _ } => "",
+            }
+            out.push(ch)
+            start = i + 1
+        }
+        i += 1
+    }
+    if s.len() > start {
+        out.push(s[start..s.len()])
+    }
+    out
+}
+
+priv fn upper_to_lower(b: u8) -> u8 {
+    b + 32
+}
+
+priv fn shell_quote(s: str) -> str {
+    let out = "'"
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '\'' {
+            if i > start {
+                out.push(s[start..i])
+            }
+            out.push("'\\''")
+            start = i + 1
+        }
+        i += 1
+    }
+    if s.len() > start {
+        out.push(s[start..s.len()])
+    }
+    out.push("'")
+    out
+}
+
+priv fn push_hex_byte(mut out: std.bytes.Bytes, d: u8) {
+    if d < 10 {
+        out.push_byte('0' + d)
+    } else {
+        out.push_byte('a' + d - 10)
+    }
+}
+
+priv fn push_json_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == 8 {
+            out.push_str("\\b")
+        } else if b == 12 {
+            out.push_str("\\f")
+        } else if b < 32 {
+            out.push_str("\\u00")
+            push_hex_byte(mut out, (b >> 4) & 15)
+            push_hex_byte(mut out, b & 15)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte('"')
+}
+
+priv fn json_string(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    push_json_string(mut out, s)
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { at: _ } => "\"\"",
+    }
+}
+
+priv fn json_string_array(xs: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_byte('[')
+    let first = true
+    for x in xs {
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        push_json_string(mut out, x)
+    }
+    out.push_byte(']')
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { at: _ } => "[]",
+    }
+}
+
+priv fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { Failure } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            fail Failure { message: "cannot read file '$path'" }
+        },
+        std.Malformed { at: _ } => {
+            fail Failure { message: "file is not valid UTF-8: '$path'" }
+        },
+    }
+}
+
+priv fn lexical_abs(raw: str, label: str) -> str needs { std.sys.FsSys } fails { Failure } {
+    if raw.len() == 0 || raw.len() > 4096 {
+        fail Failure { message: "${label} must be a non-empty path of reasonable length" }
+    }
+    if has_byte(raw, 0) {
+        fail Failure { message: "${label} contains a NUL byte" }
+    }
+    let base = if raw.starts_with("/") {
+        raw.clone()
+    } else {
+        let cwd = try {
+            std.sys.cwd()?
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => {
+                fail Failure { message: "cannot determine current directory for ${label}" }
+            },
+        }
+        let joined = cwd.clone()
+        joined.push("/")
+        joined.push(raw)
+        joined
+    }
+    let parts: Vec<str> = []
+    for part in base.split("/") {
+        if part.len() == 0 || part == "." {
+            continue
+        }
+        if part == ".." {
+            if parts.len() > 0 {
+                parts.truncate(parts.len() - 1)
+            }
+        } else {
+            parts.push(part.clone())
+        }
+    }
+    let out = ""
+    for part in parts {
+        out.push("/")
+        out.push(part)
+    }
+    if out.len() == 0 {
+        out.push("/")
+    }
+    out
+}
+
+priv fn join_path(base: str, child: str) -> str {
+    if base == "/" {
+        let out = "/"
+        out.push(child)
+        return out
+    }
+    if child.len() == 0 {
+        return base.clone()
+    }
+    let out = base.clone()
+    out.push("/")
+    out.push(child)
+    out
+}
+
+priv fn require_dir(path: str, label: str) -> () needs { std.sys.Fs } fails { Failure } {
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            fail Failure { message: "${label} does not exist: $path" }
+        },
+    }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        fail Failure { message: "${label} is not a directory: $path" }
+    }
+}
+
+priv fn require_regular_file(path: str, label: str) -> () needs { std.sys.Fs } fails { Failure } {
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            fail Failure { message: "${label} is missing: $path" }
+        },
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail Failure { message: "${label} is not a regular file: $path" }
+    }
+}
+
+priv fn ensure_dir(path: str, label: str) -> () needs { std.sys.Fs } fails { Failure } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            fail Failure { message: "cannot create ${label} '$path': ${kind.message()}" }
+        },
+    }
+    require_dir(path, label)?
+}
+
+priv fn write_text_file(path: str, text: str) -> () needs { std.sys.Fs } fails { Failure } {
+    let raw = std.bytes.of_str(text)
+    let view = raw.view_of()
+    try {
+        std.sys.Fs.write_atomic(path, view)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            fail Failure { message: "cannot write file '$path'" }
+        },
+    }
+}
+
+priv fn field_required(root: std.json.DocNode, key: str, label: str) -> std.json.DocNode fails { Failure } {
+    match root.get(key) {
+        .Some(node) => node,
+        .None => fail Failure { message: "plan is missing required field '${label}'" },
+    }
+}
+
+priv fn node_string(node: std.json.DocNode, label: str) -> str fails { Failure } {
+    if !node.is_str() {
+        fail Failure { message: "${label} must be a string" }
+    }
+    match node.as_str() {
+        .Some(v) => {
+            ensure_no_nul(v, label)?
+            v
+        },
+        .None => fail Failure { message: "${label} must be a string" },
+    }
+}
+
+priv fn required_string(root: std.json.DocNode, key: str, label: str) -> str fails { Failure } {
+    let node = field_required(root, key, label)?
+    node_string(node, label)?
+}
+
+priv fn optional_string(root: std.json.DocNode, key: str, fallback: str, label: str) -> str fails { Failure } {
+    match root.get(key) {
+        .Some(node) => node_string(node, label)?,
+        .None => fallback.clone(),
+    }
+}
+
+priv fn string_array_node(node: std.json.DocNode, label: str) -> Vec<str> fails { Failure } {
+    if !node.is_array() {
+        fail Failure { message: "${label} must be an array of strings" }
+    }
+    let out: Vec<str> = []
+    let elems = node.elems()
+    while elems.next(node) is .Some(elem) {
+        let value = node_string(elem, "${label}[]")?
+        out.push(value)
+    }
+    out
+}
+
+priv fn optional_string_array(root: std.json.DocNode, key: str, label: str) -> Vec<str> fails { Failure } {
+    match root.get(key) {
+        .Some(node) => string_array_node(node, label)?,
+        .None => [],
+    }
+}
+
+priv fn parse_plan_env(root: std.json.DocNode) -> Vec<EnvVar> fails { Failure } {
+    let out: Vec<EnvVar> = []
+    match root.get("env") {
+        .None => {},
+        .Some(node) => {
+            if !node.is_object() {
+                fail Failure { message: "plan.env must be an object of string values" }
+            }
+            let keys: Vec<str> = []
+            let fields = node.fields()
+            while fields.next(node) is .Some(field) {
+                let key = field.key_str()
+                validate_env_name(key, "env key")?
+                if contains_str(keys, key) {
+                    fail Failure { message: "plan.env contains duplicate key '$key'" }
+                }
+                let value = node_string(field.value, "env.$key")?
+                keys.push(key.clone())
+                out.push(EnvVar { key: key.clone(), value: value })
+            }
+        },
+    }
+    out
+}
+
+priv fn parse_recipes(root: std.json.DocNode) -> Recipes fails { Failure } {
+    let node = field_required(root, "recipes", "recipes")?
+    if !node.is_object() {
+        fail Failure { message: "plan.recipes must be an object" }
+    }
+    let node_seen = false
+    let browser_seen = false
+    let node_version = ""
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        let name = field.key_str()
+        if name == "node" {
+            node_version = parse_node_recipe(field.value, "recipes.node")?
+            node_seen = true
+        } else if name == "browser" {
+            let browser_source = read_recipe_source(field.value, "recipes.browser")?
+            if browser_source != "biodome/computer-use@1" {
+                fail Failure { message: "recipes.browser.source '${browser_source}' is not supported (expected 'biodome/computer-use@1')" }
+            }
+            browser_seen = true
+        } else {
+            fail Failure { message: "unsupported recipe '${name}' in plan.recipes" }
+        }
+    }
+    if !node_seen {
+        fail Failure { message: "plan.recipes.node (biodome/node@20, biodome/node@22, or biodome/node@24) is required" }
+    }
+    Recipes { node_version: node_version, browser: browser_seen }
+}
+
+priv fn parse_node_recipe(node: std.json.DocNode, label: str) -> str fails { Failure } {
+    let source = read_recipe_source(node, label)?
+    if source == "biodome/node@20" {
+        return "20"
+    }
+    if source == "biodome/node@22" {
+        return "22"
+    }
+    if source == "biodome/node@24" {
+        return "24"
+    }
+    fail Failure { message: "${label}.source '${source}' is not supported (expected 'biodome/node@20', 'biodome/node@22', or 'biodome/node@24')" }
+}
+
+priv fn read_recipe_source(node: std.json.DocNode, label: str) -> str fails { Failure } {
+    if !node.is_object() {
+        fail Failure { message: "${label} must be an object" }
+    }
+    let source_seen = false
+    let source = ""
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        let key = field.key_str()
+        if key != "source" {
+            fail Failure { message: "${label} has unsupported field '${key}'" }
+        }
+        inspect_recipe_source(field.value, label, mut source, mut source_seen)?
+    }
+    if !source_seen {
+        fail Failure { message: "${label}.source is required" }
+    }
+    source
+}
+
+priv fn inspect_recipe_source(
+    node: std.json.DocNode,
+    label: str,
+    mut source: str,
+    mut source_seen: bool,
+) -> () fails { Failure } {
+    let value = node_string(node, "${label}.source")?
+    source = value
+    source_seen = true
+}
+
+priv fn accept_optional_metadata(root: std.json.DocNode, key: str, label: str) -> () fails { Failure } {
+    match root.get(key) {
+        .None => {},
+        .Some(node) => {
+            if !node.is_null() {
+                let value = node_string(node, label)?
+                if value.len() > 65536 {
+                    fail Failure { message: "${label} is too long" }
+                }
+            }
+        },
+    }
+}
+
+priv fn valid_secret_name(s: str) -> bool {
+    if s.len() == 0 || s.len() > 128 {
+        return false
+    }
+    let first = s.byte(0)
+    if !((first >= 'A' && first <= 'Z') || first == '_') {
+        return false
+    }
+    let i: u64 = 1
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn parse_secrets(root: std.json.DocNode) -> () fails { Failure } {
+    match root.get("secrets") {
+        .None => {},
+        .Some(node) => {
+            if !node.is_array() {
+                fail Failure { message: "plan.secrets must be an array of uppercase environment variable names" }
+            }
+            let names: Vec<str> = []
+            let elems = node.elems()
+            while elems.next(node) is .Some(elem) {
+                let name = node_string(elem, "secrets[]")?
+                if !valid_secret_name(name) {
+                    fail Failure { message: "plan.secrets contains an invalid uppercase environment variable name" }
+                }
+                if contains_str(names, name) {
+                    fail Failure { message: "plan.secrets contains duplicate name '$name'" }
+                }
+                names.push(name)
+            }
+        },
+    }
+}
+
+priv fn parse_processes(root: std.json.DocNode) -> Vec<ProcessSpec> fails { Failure } {
+    let node = field_required(root, "processes", "processes")?
+    if !node.is_object() {
+        fail Failure { message: "plan.processes must be an object" }
+    }
+    let out: Vec<ProcessSpec> = []
+    let names: Vec<str> = []
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        let name = field.key_str()
+        validate_name(name, "process name")?
+        if contains_str(names, name) {
+            fail Failure { message: "plan.processes contains duplicate process '$name'" }
+        }
+        names.push(name.clone())
+        let spec = field.value
+        if !spec.is_object() {
+            fail Failure { message: "plan.processes.$name must be an object" }
+        }
+        let command: Vec<str> = []
+        let command_seen = false
+        let port: u64 = 0
+        let port_seen = false
+        let health = ""
+        let health_seen = false
+        let sfields = spec.fields()
+        while sfields.next(spec) is .Some(sf) {
+            let key = sf.key_str()
+            if key == "command" {
+                command = string_array_node(sf.value, "processes.$name.command")?
+                command_seen = true
+            } else if key == "port" {
+                if !sf.value.is_number() {
+                    fail Failure { message: "processes.$name.port must be an integer" }
+                }
+                let parsed = match sf.value.as_u64() {
+                    .Some(v) => v,
+                    .None => fail Failure { message: "processes.$name.port must be a positive integer" },
+                }
+                if parsed < 1 || parsed > 65535 {
+                    fail Failure { message: "processes.$name.port is out of range" }
+                }
+                port = parsed
+                port_seen = true
+            } else if key == "health" {
+                health = node_string(sf.value, "processes.$name.health")?
+                validate_health(health, "processes.$name.health")?
+                health_seen = true
+            } else {
+                fail Failure { message: "processes.$name has unsupported field '$key'" }
+            }
+        }
+        if !command_seen || command.len() == 0 {
+            fail Failure { message: "process '$name' requires a non-empty command array" }
+        }
+        if command[0].len() == 0 {
+            fail Failure { message: "process '$name' command executable must not be empty" }
+        }
+        if !port_seen {
+            fail Failure { message: "process '$name' requires a port" }
+        }
+        if !health_seen {
+            fail Failure { message: "process '$name' requires a health value" }
+        }
+        validate_builtin_process(name, command, port, health)?
+        out.push(ProcessSpec {
+            name: name.clone(),
+            command: command,
+            port: port,
+            health: health,
+        })
+    }
+    if out.len() == 0 {
+        fail Failure { message: "plan.processes must declare at least one process" }
+    }
+    out
+}
+
+priv fn parse_plan(text: str) -> Plan fails { Failure } {
+    let doc = try {
+        std.json.Doc.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail Failure { message: "plan is not valid JSON" },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail Failure { message: "plan JSON must be a top-level object" }
+    }
+
+    let project = required_string(root, "project", "project")?
+    validate_name(project, "project")?
+    let target = required_string(root, "target", "target")?
+    validate_name(target, "target")?
+    let runtime = required_string(root, "runtime", "runtime")?
+    if runtime != "docker-compose" && runtime != "firecracker" {
+        fail Failure { message: "unsupported runtime '${runtime}' (expected docker-compose or firecracker)" }
+    }
+    let profile = optional_string(root, "profile", "", "profile")?
+    if profile.len() > 0 {
+        validate_name(profile, "profile")?
+    }
+
+    let env = parse_plan_env(root)?
+    let recipes = parse_recipes(root)?
+    let browser = recipes.browser
+    let node_version = recipes.node_version.clone()
+    let processes = parse_processes(root)?
+
+    let action = optional_string(root, "action", "", "action")?
+    if action.len() > 0 {
+        validate_name(action, "action")?
+    }
+    let command = optional_string_array(root, "command", "command")?
+    if action.len() > 0 {
+        if command.len() == 0 {
+            fail Failure { message: "action '${action}' requires a non-empty command" }
+        }
+        if command[0].len() == 0 {
+            fail Failure { message: "action '${action}' command executable must not be empty" }
+        }
+    } else if command.len() > 0 {
+        if command[0].len() == 0 {
+            fail Failure { message: "command executable must not be empty" }
+        }
+    }
+
+    let outputs = optional_string_array(root, "outputs", "outputs")?
+    for output in outputs {
+        validate_relative_path(output, "outputs[]")?
+    }
+
+    let required_list = optional_string_array(root, "requires", "requires")?
+    let process_names: Vec<str> = []
+    for proc in processes {
+        process_names.push(proc.name.clone())
+    }
+    for required in required_list {
+        validate_name(required, "requires[]")?
+        if !contains_str(process_names, required) {
+            fail Failure { message: "requires references unknown process '$required'" }
+        }
+    }
+
+    let timeout = optional_string(root, "timeout", "10m", "timeout")?
+    validate_duration(timeout, "timeout")?
+    let cleanup = optional_string(root, "cleanup", "always", "cleanup")?
+    if cleanup != "always" && cleanup != "on-success" && cleanup != "never" {
+        fail Failure { message: "cleanup must be 'always', 'on-success', or 'never'" }
+    }
+
+    accept_optional_metadata(root, "intent", "intent")?
+    accept_optional_metadata(root, "result", "result")?
+    parse_secrets(root)?
+
+    let input_json = "{}"
+    match root.get("input") {
+        .None => {},
+        .Some(node) => {
+            if !node.is_object() {
+                fail Failure { message: "input must be a JSON object" }
+            }
+            let encoded = node.encode()
+            if encoded.len() > 65536 {
+                fail Failure { message: "input exceeds the 64 KiB plan input limit" }
+            }
+            input_json = encoded
+        },
+    }
+
+    Plan {
+        project: project,
+        target: target,
+        runtime: runtime,
+        profile: profile,
+        env: env,
+        node_version: node_version,
+        browser: browser,
+        processes: processes,
+        action: action,
+        command: command,
+        outputs: outputs,
+        required_processes: required_list,
+        timeout: timeout,
+        cleanup: cleanup,
+        input_json: input_json,
+    }
+}
+
+priv fn set_env(mut env: Vec<EnvVar>, key: str, value: str) -> () {
+    let i: u64 = 0
+    while i < env.len() {
+        if env[i].key == key {
+            env[i].value = value.clone()
+            return
+        }
+        i += 1
+    }
+    env.push(EnvVar { key: key.clone(), value: value.clone() })
+}
+
+priv fn find_process_port(processes: Vec<ProcessSpec>, preferred: str) -> u64 {
+    for proc in processes {
+        if proc.name == preferred {
+            return proc.port
+        }
+    }
+    if processes.len() > 0 {
+        return processes[0].port
+    }
+    0
+}
+
+priv fn recipe_env(plan: Plan) -> Vec<EnvVar> {
+    let env: Vec<EnvVar> = []
+    set_env(mut env, "HOME", "/home/biodome")
+    set_env(mut env, "BIODOME_WORKSPACE", "/workspace")
+    if plan.browser {
+        let port = find_process_port(plan.processes, "web")
+        let base_url = "http://localhost:"
+        base_url.push_u64(port)
+        set_env(mut env, "BIODOME_QA_BASE_URL", base_url)
+        set_env(mut env, "BIODOME_QA_ARTIFACT_DIR", "/workspace/qa")
+        set_env(mut env, "AGENT_BROWSER_EXECUTABLE_PATH", "/usr/local/bin/biodome-chromium")
+        set_env(mut env, "AGENT_BROWSER_ARGS", "--no-sandbox,--disable-dev-shm-usage")
+        set_env(mut env, "AGENT_BROWSER_SESSION", "biodome-qa")
+        set_env(mut env, "AGENT_BROWSER_CONTENT_BOUNDARIES", "1")
+        set_env(mut env, "AGENT_BROWSER_MAX_OUTPUT", "50000")
+        set_env(mut env, "AGENT_BROWSER_HIDE_SCROLLBARS", "1")
+        set_env(mut env, "AGENT_BROWSER_COLOR_SCHEME", "light")
+        set_env(mut env, "AGENT_BROWSER_SCREENSHOT_DIR", "/workspace/qa")
+        set_env(mut env, "AGENT_BROWSER_DOWNLOAD_PATH", "/workspace/qa/downloads")
+        set_env(mut env, "AGENT_BROWSER_ALLOWED_DOMAINS", "localhost,127.0.0.1,fonts.googleapis.com,fonts.gstatic.com")
+    }
+    env
+}
+
+priv fn compose_env(plan: Plan) -> Vec<EnvVar> {
+    let env = recipe_env(plan)
+    if plan.action.len() > 0 {
+        set_env(mut env, "BIODOME_ACTION_NAME", plan.action)
+        set_env(mut env, "BIODOME_ACTION_INPUT", plan.input_json)
+        let outputs_json = json_string_array(plan.outputs)
+        set_env(mut env, "BIODOME_ACTION_OUTPUTS", outputs_json)
+    }
+    for item in plan.env {
+        set_env(mut env, item.key, item.value)
+    }
+    env
+}
+
+priv fn image_tag() -> str {
+    let tag = "biodome-native-$$"
+    tag.push("{COMPOSE_PROJECT_NAME}:latest")
+    tag
+}
+
+priv fn command_text(command: Vec<str>) -> str {
+    let out = ""
+    let first = true
+    for arg in command {
+        if !first {
+            out.push(" ")
+        }
+        first = false
+        out.push(shell_quote(arg))
+    }
+    out
+}
+
+priv fn health_shell(health: str) -> str {
+    if health.starts_with("http://") || health.starts_with("https://") {
+        let out = "curl -fsS --max-time 3 "
+        out.push(shell_quote(health))
+        out.push(" >/dev/null")
+        out
+    } else {
+        health.clone()
+    }
+}
+
+priv fn compose_healthcheck(plan: Plan) -> str {
+    let out = ""
+    let first = true
+    for proc in plan.processes {
+        if !first {
+            out.push(" && ")
+        }
+        first = false
+        out.push(health_shell(proc.health))
+    }
+    out
+}
+
+priv fn output_parent_dirs(outputs: Vec<str>) -> Vec<str> {
+    let dirs: Vec<str> = []
+    for output in outputs {
+        let parts = output.split("/")
+        if parts.len() > 1 {
+            let rel = ""
+            let i: u64 = 0
+            while i + 1 < parts.len() {
+                if i > 0 {
+                    rel.push("/")
+                }
+                rel.push(parts[i])
+                i += 1
+            }
+            if rel.len() > 0 && !contains_str(dirs, rel) {
+                dirs.push(rel)
+            }
+        }
+    }
+    dirs
+}
+
+priv fn generate_startup_script(plan: Plan) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("#!/bin/sh\n")
+    out.push_str("set -u\n")
+    out.push_str("cd /workspace || exit 1\n")
+    out.push_str("mkdir -p /workspace/.biodome-build/logs /home/biodome/.cache /home/biodome/.npm 2>/dev/null || true\n\n")
+    for i in 0..plan.processes.len() {
+        out.push_str("p")
+        out.push_u64(i)
+        out.push_str("=\"\"\n")
+    }
+    out.push_str("\nstop_one() {\n")
+    out.push_str("  stop_pid=\"$$1\"\n")
+    out.push_str("  [ -n \"$$stop_pid\" ] || return 0\n")
+    out.push_str("  kill -TERM \"-$$stop_pid\" 2>/dev/null || kill -TERM \"$$stop_pid\" 2>/dev/null || true\n")
+    out.push_str("}\n\n")
+    out.push_str("wait_one() {\n")
+    out.push_str("  wait_pid=\"$$1\"\n")
+    out.push_str("  [ -n \"$$wait_pid\" ] || return 0\n")
+    out.push_str("  wait \"$$wait_pid\" 2>/dev/null || true\n")
+    out.push_str("}\n\n")
+    out.push_str("shutdown() {\n")
+    out.push_str("  trap '' TERM INT\n")
+    for i in 0..plan.processes.len() {
+        let prefix = "  stop_one \"$$p"
+        prefix.push_u64(i)
+        prefix.push("\"\n")
+        out.push_str(prefix)
+    }
+    for i in 0..plan.processes.len() {
+        let prefix = "  wait_one \"$$p"
+        prefix.push_u64(i)
+        prefix.push("\"\n")
+        out.push_str(prefix)
+    }
+    out.push_str("  exit 0\n")
+    out.push_str("}\n\n")
+    out.push_str("trap shutdown TERM INT\n\n")
+
+    let has_services = has_process_named(plan.processes, "postgres") || has_process_named(plan.processes, "redis")
+    if has_services {
+        out.push_str("wait_health() {\n")
+        out.push_str("  wait_name=\"$$1\"\n")
+        out.push_str("  wait_cmd=\"$$2\"\n")
+        out.push_str("  wait_deadline=$(( $(date +%s) + 60 ))\n")
+        out.push_str("  while :; do\n")
+        out.push_str("    if sh -c \"$$wait_cmd\" >/dev/null 2>&1; then\n")
+        out.push_str("      return 0\n")
+        out.push_str("    fi\n")
+        out.push_str("    if [ \"$$(date +%s)\" -ge \"$$wait_deadline\" ]; then\n")
+        out.push_str("      echo \"biodome: service $$wait_name did not become healthy within 60s\" >&2\n")
+        out.push_str("      exit 1\n")
+        out.push_str("    fi\n")
+        out.push_str("    sleep 0.2\n")
+        out.push_str("  done\n")
+        out.push_str("}\n\n")
+    }
+
+    for pass in 0..2 {
+        for i in 0..plan.processes.len() {
+            let proc = plan.processes[i]
+            let service = is_data_service_name(proc.name)
+            if has_services && ((pass == 0 && !service) || (pass == 1 && service)) {
+                continue
+            }
+            if !has_services && pass == 1 {
+                continue
+            }
+            let cmd = command_text(proc.command)
+            let header = "# process "
+            header.push(proc.name)
+            header.push("\n")
+            out.push_str(header)
+            out.push_str("if command -v setsid >/dev/null 2>&1; then\n")
+            out.push_str("  setsid ")
+            out.push_str(cmd)
+            out.push_str(" &\n")
+            out.push_str("else\n")
+            out.push_str("  ")
+            out.push_str(cmd)
+            out.push_str(" &\n")
+            out.push_str("fi\n")
+            let pidline = "p"
+            pidline.push_u64(i)
+            pidline.push("=$$!\n\n")
+            out.push_str(pidline)
+        }
+        if has_services && pass == 0 {
+            for i in 0..plan.processes.len() {
+                let proc = plan.processes[i]
+                if is_data_service_name(proc.name) {
+                    let waitline = "wait_health "
+                    waitline.push(shell_quote(proc.name))
+                    waitline.push(" ")
+                    waitline.push(shell_quote(proc.health))
+                    waitline.push(" || exit 1")
+                    out.push_str(waitline)
+                    out.push_str("\n")
+                }
+            }
+            out.push_str("\n")
+        }
+    }
+
+    if plan.processes.len() == 1 {
+        out.push_str("wait \"$$p0\"\n")
+        out.push_str("status=$$?\n")
+        out.push_str("exit \"$$status\"\n")
+    } else {
+        out.push_str("status=0\n")
+        for i in 0..plan.processes.len() {
+            let line = "wait \"$$p"
+            line.push_u64(i)
+            line.push("\" || status=$$?\n")
+            out.push_str(line)
+        }
+        out.push_str("exit \"$$status\"\n")
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { at: _ } => "#!/bin/sh\nexit 1\n",
+    }
+}
+
+priv fn push_line(mut out: std.bytes.Bytes, line: str) -> () {
+    out.push_str(line)
+    out.push_byte('\n')
+}
+
+priv fn push_browser_install(mut out: std.bytes.Bytes) -> () {
+    let lines: Vec<str> = [
+        "RUN set -eux; \\",
+        "    if command -v apt-get >/dev/null 2>&1; then \\",
+        "      if [ -f /etc/os-release ] && grep -q \"^ID=ubuntu$$\" /etc/os-release; then \\",
+        "        echo \"agent-browser requires a Debian-based image; Ubuntu-based images such as eclipse-temurin provide no installable chromium package\" >&2; exit 1; \\",
+        "      fi; \\",
+        "      apt-get update; \\",
+        "      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates chromium curl ffmpeg fonts-liberation fonts-noto-cjk fonts-noto-color-emoji fonts-noto-core xvfb; \\",
+        "      rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*; \\",
+        "      libc=\"gnu\"; \\",
+        "    elif command -v apk >/dev/null 2>&1; then \\",
+        "      apk add --no-cache ca-certificates chromium curl ffmpeg font-noto font-noto-cjk font-noto-emoji xvfb-run; \\",
+        "      libc=\"musl\"; \\",
+        "    else \\",
+        "      echo \"agent-browser requires an apt- or apk-based image\" >&2; exit 1; \\",
+        "    fi; \\",
+        "    arch=\"$$(uname -m)\"; \\",
+        "    case \"$$libc-$$arch\" in \\",
+    ]
+    for line in lines {
+        push_line(mut out, line)
+    }
+    let case_lines: Vec<str> = [
+        "      gnu-x86_64) asset=\"agent-browser-linux-x64\"; checksum=\"${AGENT_BROWSER_LINUX_X64_SHA256}\" ;; \\",
+        "      gnu-aarch64|gnu-arm64) asset=\"agent-browser-linux-arm64\"; checksum=\"${AGENT_BROWSER_LINUX_ARM64_SHA256}\" ;; \\",
+        "      musl-x86_64) asset=\"agent-browser-linux-musl-x64\"; checksum=\"${AGENT_BROWSER_LINUX_MUSL_X64_SHA256}\" ;; \\",
+        "      musl-aarch64|musl-arm64) asset=\"agent-browser-linux-musl-arm64\"; checksum=\"${AGENT_BROWSER_LINUX_MUSL_ARM64_SHA256}\" ;; \\",
+        "      *) echo \"Unsupported platform for agent-browser: $$libc-$$arch\" >&2; exit 1 ;; \\",
+        "    esac; \\",
+    ]
+    for line in case_lines {
+        push_line(mut out, line)
+    }
+    let footer1 = "    curl -fsSL --retry 3 \"https://github.com/vercel-labs/agent-browser/releases/download/v${AGENT_BROWSER_VERSION}/$$asset\" -o /tmp/agent-browser; \\"
+    push_line(mut out, footer1)
+    push_line(mut out, "    echo \"$$checksum  /tmp/agent-browser\" | sha256sum -c -; \\")
+    push_line(mut out, "    install -m 0755 /tmp/agent-browser /usr/local/bin/agent-browser; \\")
+    push_line(mut out, "    rm /tmp/agent-browser; \\")
+    push_line(mut out, "    browser=\"$$(command -v chromium || command -v chromium-browser)\"; \\")
+    push_line(mut out, "    ln -sf \"$$browser\" /usr/local/bin/biodome-chromium")
+    push_line(mut out, "RUN agent-browser --version")
+}
+
+priv fn postgres_script_lines() -> Vec<str> {
+    let lines: Vec<str> = []
+    lines.push("#!/bin/sh")
+    lines.push("set -eu")
+    lines.push("if [ \"$$#\" -ne 3 ]; then")
+    lines.push("  echo \"usage: biodome-postgres PORT USER DATABASE\" >&2")
+    lines.push("  exit 64")
+    lines.push("fi")
+    lines.push("port=\"$$1\"")
+    lines.push("user=\"$$2\"")
+    lines.push("database=\"$$3\"")
+    lines.push("case \"$$port\" in")
+    lines.push("  ''|*[!0-9]*) echo \"biodome-postgres: invalid port\" >&2; exit 64 ;;")
+    lines.push("esac")
+    lines.push("if [ \"$$(id -u)\" -eq 0 ]; then")
+    lines.push("  echo \"biodome-postgres: refusing to run as root\" >&2")
+    lines.push("  exit 1")
+    lines.push("fi")
+    lines.push("export LC_ALL=C")
+    lines.push("pg_bin=\"\"")
+    lines.push("for candidate in /usr/lib/postgresql/*/bin; do")
+    lines.push("  if [ -x \"$$candidate/initdb\" ] && [ -x \"$$candidate/postgres\" ]; then")
+    lines.push("    pg_bin=\"$$candidate\"")
+    lines.push("  fi")
+    lines.push("done")
+    lines.push("if [ -n \"$$pg_bin\" ]; then")
+    lines.push("  PATH=\"$$pg_bin:$$PATH\"")
+    lines.push("  export PATH")
+    lines.push("fi")
+    lines.push("for ident in \"$$user\" \"$$database\"; do")
+    lines.push("  case \"$$ident\" in")
+    lines.push("    ''|[!a-z_]*|*[!a-z0-9_]*) echo \"biodome-postgres: invalid lowercase SQL identifier\" >&2; exit 64 ;;")
+    lines.push("  esac")
+    lines.push("  if [ \"$${#ident}\" -gt 63 ]; then")
+    lines.push("    echo \"biodome-postgres: SQL identifier is too long\" >&2")
+    lines.push("    exit 64")
+    lines.push("  fi")
+    lines.push("done")
+    lines.push("data_dir=\"$$(mktemp -d \"$${TMPDIR:-/tmp}/biodome-postgres.XXXXXX\")\"")
+    lines.push("socket_dir=\"$$(mktemp -d \"$${TMPDIR:-/tmp}/biodome-postgres-sock.XXXXXX\")\"")
+    lines.push("chmod 700 \"$$data_dir\" \"$$socket_dir\"")
+    lines.push("pg_pid=\"\"")
+    lines.push("cleanup() {")
+    lines.push("  if [ -n \"$$pg_pid\" ] && kill -0 \"$$pg_pid\" 2>/dev/null; then")
+    lines.push("    kill -TERM \"$$pg_pid\" 2>/dev/null || true")
+    lines.push("    wait \"$$pg_pid\" 2>/dev/null || true")
+    lines.push("  fi")
+    lines.push("  rm -rf \"$$data_dir\" \"$$socket_dir\"")
+    lines.push("}")
+    lines.push("trap cleanup EXIT INT TERM")
+    lines.push("initdb -D \"$$data_dir\" -U \"$$user\" --auth=trust --encoding=UTF8 --no-locale >/dev/null")
+    lines.push("postgres -D \"$$data_dir\" -h '' -k \"$$socket_dir\" -p \"$$port\" >\"$$data_dir/init.log\" 2>&1 &")
+    lines.push("pg_pid=$$!")
+    lines.push("deadline=$$(( $$(date +%s) + 60 ))")
+    lines.push("while ! pg_isready -q -h \"$$socket_dir\" -p \"$$port\" -U \"$$user\" >/dev/null 2>&1; do")
+    lines.push("  if ! kill -0 \"$$pg_pid\" 2>/dev/null; then")
+    lines.push("    cat \"$$data_dir/init.log\" >&2 || true")
+    lines.push("    echo \"biodome-postgres: temporary server exited before ready\" >&2")
+    lines.push("    exit 1")
+    lines.push("  fi")
+    lines.push("  if [ \"$$(date +%s)\" -ge \"$$deadline\" ]; then")
+    lines.push("    echo \"biodome-postgres: temporary server did not become ready within 60s\" >&2")
+    lines.push("    exit 1")
+    lines.push("  fi")
+    lines.push("  sleep 0.2")
+    lines.push("done")
+    lines.push("if ! psql -h \"$$socket_dir\" -p \"$$port\" -U \"$$user\" -d postgres -tAc \"SELECT 1 FROM pg_database WHERE datname = '$$database'\" 2>/dev/null | grep -q 1; then")
+    lines.push("  createdb -h \"$$socket_dir\" -p \"$$port\" -U \"$$user\" \"$$database\"")
+    lines.push("fi")
+    lines.push("kill -TERM \"$$pg_pid\"")
+    lines.push("wait \"$$pg_pid\" || true")
+    lines.push("pg_pid=\"\"")
+    lines.push("postgres -D \"$$data_dir\" -h 127.0.0.1 -k \"$$socket_dir\" -p \"$$port\" >\"$$data_dir/server.log\" 2>&1 &")
+    lines.push("pg_pid=$$!")
+    lines.push("wait \"$$pg_pid\"")
+    lines
+}
+
+priv fn redis_script_lines() -> Vec<str> {
+    let lines: Vec<str> = []
+    lines.push("#!/bin/sh")
+    lines.push("set -eu")
+    lines.push("if [ \"$$#\" -ne 1 ]; then")
+    lines.push("  echo \"usage: biodome-redis PORT\" >&2")
+    lines.push("  exit 64")
+    lines.push("fi")
+    lines.push("port=\"$$1\"")
+    lines.push("case \"$$port\" in")
+    lines.push("  ''|*[!0-9]*) echo \"biodome-redis: invalid port\" >&2; exit 64 ;;")
+    lines.push("esac")
+    lines.push("if [ \"$$(id -u)\" -eq 0 ]; then")
+    lines.push("  echo \"biodome-redis: refusing to run as root\" >&2")
+    lines.push("  exit 1")
+    lines.push("fi")
+    lines.push("data_dir=\"$$(mktemp -d \"$${TMPDIR:-/tmp}/biodome-redis.XXXXXX\")\"")
+    lines.push("chmod 700 \"$$data_dir\"")
+    lines.push("redis_pid=\"\"")
+    lines.push("cleanup() {")
+    lines.push("  if [ -n \"$$redis_pid\" ] && kill -0 \"$$redis_pid\" 2>/dev/null; then")
+    lines.push("    kill -TERM \"$$redis_pid\" 2>/dev/null || true")
+    lines.push("    wait \"$$redis_pid\" 2>/dev/null || true")
+    lines.push("  fi")
+    lines.push("  rm -rf \"$$data_dir\"")
+    lines.push("}")
+    lines.push("trap cleanup EXIT INT TERM")
+    lines.push("redis-server --bind 127.0.0.1 --port \"$$port\" --protected-mode yes --save \"\" --appendonly no --dir \"$$data_dir\" --daemonize no &")
+    lines.push("redis_pid=$$!")
+    lines.push("wait \"$$redis_pid\"")
+    lines
+}
+
+priv fn generate_dockerfile(plan: Plan) -> str {
+    let out = std.bytes.Bytes.with_capacity(8192)
+    push_line(mut out, "# syntax=docker/dockerfile:1")
+    push_line(mut out, "# Auto-generated by biodome-render. Do not edit directly.")
+    let from_line = "FROM node:"
+    from_line.push(plan.node_version)
+    from_line.push("-slim AS base")
+    push_line(mut out, from_line)
+    push_line(mut out, "")
+
+    if plan.browser {
+        push_line(mut out, "RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \\")
+        push_line(mut out, "    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \\")
+        push_line(mut out, "    apt-get update && apt-get install -y --no-install-recommends curl \\")
+        push_line(mut out, "    supervisor")
+        push_line(mut out, "")
+        push_browser_install(mut out)
+    } else {
+        push_line(mut out, "RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \\")
+        push_line(mut out, "    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \\")
+        push_line(mut out, "    apt-get update && apt-get install -y --no-install-recommends curl \\")
+        push_line(mut out, "    && rm -rf /var/lib/apt/lists/*")
+    }
+    push_line(mut out, "")
+
+    push_line(mut out, "# Non-root runtime identity: user workload never runs as root.")
+    push_line(mut out, "RUN set -eux; \\")
+    push_line(mut out, "    if getent passwd 1000 >/dev/null 2>&1; then userdel -r \"$$(getent passwd 1000 | cut -d: -f1)\" || true; fi; \\")
+    push_line(mut out, "    if getent group 1000 >/dev/null 2>&1; then groupdel \"$$(getent group 1000 | cut -d: -f1)\" || true; fi; \\")
+    push_line(mut out, "    groupadd --gid 1000 biodome; \\")
+    push_line(mut out, "    useradd --uid 1000 --gid 1000 --home-dir /home/biodome --create-home --shell /bin/sh biodome; \\")
+    push_line(mut out, "    install -d -o 1000 -g 1000 -m 0755 /home/biodome")
+    push_line(mut out, "")
+
+    push_line(mut out, "# Stage 2: dependencies from the project lockfile.")
+    push_line(mut out, "FROM base AS deps")
+    push_line(mut out, "WORKDIR /workspace")
+    push_line(mut out, "")
+    push_line(mut out, "COPY package.json package-lock.json /workspace/")
+    push_line(mut out, "")
+    push_line(mut out, "RUN --mount=type=cache,target=/root/.npm npm ci --prefer-offline && mkdir -p /workspace/node_modules && npm cache clean --force")
+    push_line(mut out, "")
+
+    push_line(mut out, "# Stage 3: self-contained runtime image.")
+    push_line(mut out, "FROM base AS dev")
+    push_line(mut out, "WORKDIR /workspace")
+    push_line(mut out, "")
+    push_line(mut out, "COPY --from=deps /workspace/node_modules /workspace/node_modules")
+    let has_postgres = has_process_named(plan.processes, "postgres")
+    let has_redis = has_process_named(plan.processes, "redis")
+    let has_services = has_postgres || has_redis
+    if has_services {
+        let packages = "    apt-get update && apt-get install -y --no-install-recommends"
+        if has_postgres {
+            packages.push(" postgresql postgresql-client")
+        }
+        if has_redis {
+            packages.push(" redis-server redis-tools")
+        }
+        if plan.runtime == "firecracker" {
+            packages.push(" iproute2")
+        }
+        packages.push(" \\")
+        push_line(mut out, "# Local development services (loopback only; no external binds).")
+        push_line(mut out, "RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \\")
+        push_line(mut out, "    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \\")
+        push_line(mut out, packages)
+        push_line(mut out, "    && rm -rf /var/lib/apt/lists/*")
+        push_line(mut out, "")
+    } else if plan.runtime == "firecracker" {
+        push_line(mut out, "# Firecracker guest init needs iproute2 (ip) to bring up loopback.")
+        push_line(mut out, "RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \\")
+        push_line(mut out, "    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \\")
+        push_line(mut out, "    apt-get update && apt-get install -y --no-install-recommends iproute2 \\")
+        push_line(mut out, "    && rm -rf /var/lib/apt/lists/*")
+        push_line(mut out, "")
+    }
+    push_line(mut out, "COPY . /workspace/")
+    push_line(mut out, "")
+
+    let mkdir_cmd = "RUN mkdir -p"
+    let dirs: Vec<str> = [
+        "/workspace/.biodome-build/qa",
+        "/workspace/.biodome-build/logs",
+        "/workspace/qa/downloads",
+        "/home/biodome/.cache",
+        "/home/biodome/.npm",
+    ]
+    for rel in output_parent_dirs(plan.outputs) {
+        let abs = "/workspace/"
+        abs.push(rel)
+        if !contains_str(dirs, abs) {
+            dirs.push(abs)
+        }
+    }
+    for dir in dirs {
+        mkdir_cmd.push(" ")
+        mkdir_cmd.push(shell_quote(dir))
+    }
+    mkdir_cmd.push(" \\")
+    push_line(mut out, mkdir_cmd)
+    push_line(mut out, "    && chown -R biodome:biodome /workspace /home/biodome \\")
+    push_line(mut out, "    && chmod -R u+rwX,g+rX /workspace")
+    push_line(mut out, "")
+
+    if has_postgres {
+        push_line(mut out, "# Fixed loopback-only development PostgreSQL launcher.")
+        push_script_file(mut out, "/usr/local/bin/biodome-postgres", postgres_script_lines())
+        push_line(mut out, "")
+    }
+    if has_redis {
+        push_line(mut out, "# Fixed loopback-only development Redis launcher.")
+        push_script_file(mut out, "/usr/local/bin/biodome-redis", redis_script_lines())
+        push_line(mut out, "")
+    }
+
+    push_line(mut out, "ENV HOME=/home/biodome \\")
+    push_line(mut out, "    XDG_CACHE_HOME=/home/biodome/.cache \\")
+    push_line(mut out, "    npm_config_cache=/home/biodome/.npm")
+    if plan.browser {
+        push_line(mut out, "ENV BIODOME_QA_ARTIFACT_DIR=/workspace/qa \\")
+        push_line(mut out, "    AGENT_BROWSER_EXECUTABLE_PATH=/usr/local/bin/biodome-chromium \\")
+        push_line(mut out, "    AGENT_BROWSER_ARGS=--no-sandbox,--disable-dev-shm-usage \\")
+        push_line(mut out, "    AGENT_BROWSER_SESSION=biodome-qa \\")
+        push_line(mut out, "    AGENT_BROWSER_CONTENT_BOUNDARIES=1 \\")
+        push_line(mut out, "    AGENT_BROWSER_MAX_OUTPUT=50000 \\")
+        push_line(mut out, "    AGENT_BROWSER_HIDE_SCROLLBARS=1 \\")
+        push_line(mut out, "    AGENT_BROWSER_COLOR_SCHEME=light \\")
+        push_line(mut out, "    AGENT_BROWSER_SCREENSHOT_DIR=/workspace/qa \\")
+        push_line(mut out, "    AGENT_BROWSER_DOWNLOAD_PATH=/workspace/qa/downloads \\")
+        push_line(mut out, "    AGENT_BROWSER_ALLOWED_DOMAINS=localhost,127.0.0.1,fonts.googleapis.com,fonts.gstatic.com")
+    }
+    push_line(mut out, "")
+
+    let script = generate_startup_script(plan)
+    let script_bytes = std.bytes.of_str(script)
+    let script_b64 = std.enc.base64_str(script_bytes.view_of(), std.enc.Base64.Standard)
+    push_line(mut out, "# Embedded signal-aware non-root startup entrypoint.")
+    let startup_run = "RUN printf '%s' '"
+    startup_run.push(script_b64)
+    startup_run.push("' | base64 -d > /usr/local/bin/biodome-startup && chmod 0755 /usr/local/bin/biodome-startup")
+    push_line(mut out, startup_run)
+    push_line(mut out, "")
+
+    let exposed: Vec<u64> = []
+    for proc in plan.processes {
+        if is_data_service_name(proc.name) {
+            continue
+        }
+        if !exposed.contains(proc.port) {
+            exposed.push(proc.port)
+        }
+    }
+    for port in exposed {
+        let line = "EXPOSE "
+        line.push_u64(port)
+        push_line(mut out, line)
+    }
+    push_line(mut out, "USER biodome")
+    push_line(mut out, "ENTRYPOINT [\"/usr/local/bin/biodome-startup\"]")
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { at: _ } => "# error\n",
+    }
+}
+
+priv fn generate_ignore() -> str {
+    let out = "# Dockerfile-specific ignore file generated by biodome-render.\n"
+    out.push("# Keeps secrets, VCS data, build outputs, dependencies, and credentials out of the context.\n")
+    out.push(".git\n**/.git\n")
+    out.push(".biodome-build\n**/.biodome-build\n")
+    out.push("node_modules\n**/node_modules\n")
+    out.push(".env\n.env.*\n.env*\n*.env\n*.env.*\n*.env-*\n**/.env\n**/.env.*\n**/.env*\n**/*.env\n**/*.env.*\n**/*.env-*\n")
+    out.push(".dockerignore\nDockerfile\nDockerfile.*\n")
+    out.push(".aws\n**/.aws\n.ssh\n**/.ssh\n.netrc\n**/.netrc\n.npmrc\n**/.npmrc\n.yarnrc\n**/.yarnrc\n.yarnrc.yml\n**/.yarnrc.yml\n.pypirc\n**/.pypirc\n")
+    out.push(".docker\n**/.docker\n.dockercfg\n**/.dockercfg\n.dockerconfigjson\n**/.dockerconfigjson\n.config/docker\n**/.config/docker\n.config/containers\n**/.config/containers\ncontainers/auth.json\n**/containers/auth.json\n.kube\n**/.kube\n.git-credentials\n**/.git-credentials\n.azure\n**/.azure\n.gnupg\n**/.gnupg\n.config/gcloud\n**/.config/gcloud\n")
+    out.push("*.pem\n**/*.pem\n*.key\n**/*.key\n*.p12\n**/*.p12\n*.pfx\n**/*.pfx\n*.jks\n**/*.jks\n*.ppk\n**/*.ppk\n")
+    out.push("id_rsa\n**/id_rsa\nid_rsa.*\n**/id_rsa.*\nid_ed25519\n**/id_ed25519\nid_ed25519.*\n**/id_ed25519.*\n")
+    out.push("credentials\n**/credentials\ncredentials.json\n**/credentials.json\n*credentials.json\n**/*credentials.json\n")
+    out.push("secrets\n**/secrets\nsecrets.*\n**/secrets.*\n")
+    out.push(".convex\n**/.convex\n")
+    out.push(".DS_Store\n**/.DS_Store\n")
+    out
+}
+
+priv fn protect_bake_dollar_brace(s: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '$' && i + 1 < s.len() && s.byte(i + 1) == '{' {
+            if i > start {
+                out.push(s[start..i])
+            }
+            out.push("$$$$")
+            start = i + 1
+        }
+        i += 1
+    }
+    if s.len() > start {
+        out.push(s[start..s.len()])
+    }
+    out
+}
+
+priv fn escape_compose_build_path(s: str) -> str {
+    let bake_safe = protect_bake_dollar_brace(s)
+    escape_compose_dollar(bake_safe)
+}
+
+priv fn escape_compose_dollar(s: str) -> str {
+    std.text.replace(s, "$$", "$$$$")
+}
+
+priv fn generate_compose(plan: Plan, project_root: str, output_dir: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("{\n")
+    out.push_str("  \"services\": {\n")
+    out.push_str("    \"workspace\": {\n")
+    out.push_str("      \"build\": {\n")
+    out.push_str("        \"context\": ")
+    let context_value = escape_compose_build_path(project_root)
+    push_json_string(mut out, context_value)
+    out.push_str(",\n")
+    out.push_str("        \"dockerfile\": ")
+    let dockerfile_path = join_path(output_dir, "Dockerfile")
+    let dockerfile_value = escape_compose_build_path(dockerfile_path)
+    push_json_string(mut out, dockerfile_value)
+    out.push_str("\n      },\n")
+    out.push_str("      \"image\": ")
+    push_json_string(mut out, image_tag())
+    out.push_str(",\n")
+    out.push_str("      \"working_dir\": \"/workspace\",\n")
+
+    let env = compose_env(plan)
+    if env.len() > 0 {
+        out.push_str("      \"environment\": {\n")
+        let first = true
+        for item in env {
+            if !first {
+                out.push_str(",\n")
+            }
+            first = false
+            out.push_str("        ")
+            push_json_string(mut out, item.key)
+            out.push_str(": ")
+            let escaped = escape_compose_dollar(item.value)
+            push_json_string(mut out, escaped)
+        }
+        out.push_str("\n      },\n")
+    }
+
+    out.push_str("      \"healthcheck\": {\n")
+    out.push_str("        \"test\": [\"CMD-SHELL\", ")
+    let health_cmd = escape_compose_dollar(compose_healthcheck(plan))
+    push_json_string(mut out, health_cmd)
+    out.push_str("],\n")
+    out.push_str("        \"interval\": \"1s\",\n")
+    out.push_str("        \"start_interval\": \"1s\",\n")
+    out.push_str("        \"timeout\": \"3s\",\n")
+    out.push_str("        \"retries\": 60,\n")
+    out.push_str("        \"start_period\": \"2s\"\n")
+    let published_ports: Vec<u64> = []
+    if plan.action.len() == 0 {
+        for proc in plan.processes {
+            if is_data_service_name(proc.name) {
+                continue
+            }
+            if !published_ports.contains(proc.port) {
+                published_ports.push(proc.port)
+            }
+        }
+    }
+    if published_ports.len() > 0 {
+        out.push_str("      },\n")
+        out.push_str("      \"ports\": [")
+        let first_port = true
+        for port in published_ports {
+            if !first_port {
+                out.push_byte(',')
+            }
+            first_port = false
+            let mapping = "127.0.0.1:"
+            mapping.push_u64(port)
+            mapping.push(":")
+            mapping.push_u64(port)
+            push_json_string(mut out, mapping)
+        }
+        out.push_str("]\n")
+    } else {
+        out.push_str("      }\n")
+    }
+    out.push_str("    }\n")
+    out.push_str("  }\n")
+    out.push_str("}\n")
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { at: _ } => "{\"services\":{}}\n",
+    }
+}
+
+priv fn render_file_plan(plan_path: str, project_raw: str, output_raw: str) -> () needs { std.sys.Fs, std.sys.FsSys } fails { Failure } {
+    let text = read_text_file(plan_path)?
+    let plan = parse_plan(text)?
+    let project_root = lexical_abs(project_raw, "PROJECT_ROOT")?
+    let output_dir = lexical_abs(output_raw, "OUTPUT_DIR")?
+    require_dir(project_root, "PROJECT_ROOT")?
+    require_regular_file(join_path(project_root, "package.json"), "package.json")?
+    require_regular_file(join_path(project_root, "package-lock.json"), "package-lock.json")?
+    if output_dir == "/" {
+        fail Failure { message: "OUTPUT_DIR must not be the filesystem root" }
+    }
+    if output_dir == project_root {
+        fail Failure { message: "OUTPUT_DIR must not equal PROJECT_ROOT" }
+    }
+
+    let compose = generate_compose(plan, project_root, output_dir)
+    let dockerfile = generate_dockerfile(plan)
+    let ignore = generate_ignore()
+
+    ensure_dir(output_dir, "OUTPUT_DIR")?
+    write_text_file(join_path(output_dir, "Dockerfile.dockerignore"), ignore)?
+    write_text_file(join_path(output_dir, "Dockerfile"), dockerfile)?
+    write_text_file(join_path(output_dir, "compose.yaml"), compose)?
+}
+
+priv fn usage() -> str {
+    "usage: biodome-render FILE_PLAN_JSON PROJECT_ROOT OUTPUT_DIR\n"
+}
+
+priv fn write_stderr(text: str) -> () needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Stdio } fails { Failure } {
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
+        let text = usage()
+        try {
+            std.sys.Stdio.write_out(std.bytes.of_str(text))?
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => return 1,
+        }
+        return 0
+    }
+    if args.len() != 3 {
+        fail Failure { message: usage() }
+    }
+    render_file_plan(args[0], args[1], args[2])?
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio } {
+    let args = std.os.args()
+    try {
+        run(args)?
+    } catch {
+        Failure { message } => {
+            write_stderr("error: ${message}")
+            1
+        },
+    }
+}

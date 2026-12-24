@@ -1,0 +1,39 @@
+schema = 1
+
+[project]
+name = "service-check"
+
+[defaults]
+target = "local"
+profile = "qa"
+
+[targets.local]
+runtime = "docker-compose"
+
+[targets.sandbox]
+runtime = "firecracker"
+
+[profiles.qa.env]
+NODE_ENV = "test"
+
+[recipes.node]
+source = "biodome/node@20"
+
+[services.postgres]
+user = "app"
+database = "example"
+
+[services.redis]
+port = 6380
+
+[processes.web]
+command = ["node", "server.mjs"]
+port = 8181
+health = "http://127.0.0.1:8181/"
+
+[actions.check]
+command = ["node", "check.mjs"]
+requires = ["web"]
+intent = "Verify PostgreSQL and Redis are ready before the web process starts"
+result = "qa/result.json"
+timeout = "30s"

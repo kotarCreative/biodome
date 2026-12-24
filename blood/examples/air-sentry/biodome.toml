@@ -1,0 +1,53 @@
+schema = 1
+
+[project]
+name = "air-sentry"
+
+[defaults]
+target = "local"
+profile = "development"
+
+[targets.local]
+runtime = "docker-compose"
+
+[targets.sandbox]
+runtime = "firecracker"
+
+[profiles.qa.env]
+VITE_CONVEX_URL = "http://127.0.0.1:3210"
+
+[profiles.development.env]
+VITE_APP_ENV = "development"
+
+[recipes.node]
+source = "biodome/node@22"
+
+[recipes.browser]
+source = "biodome/computer-use@1"
+
+[processes.web]
+command = ["npm", "run", "dev:web", "--", "--host", "0.0.0.0", "--port", "5173", "--strictPort"]
+port = 5173
+health = "http://localhost:5173/"
+
+[actions.smoke]
+command = ["node", ".biodome/scripts/smoke.mjs"]
+profile = "qa"
+baseUrl = "http://localhost:5173"
+outputs = [".biodome-build/qa/report.json", ".biodome-build/qa/desktop.png", ".biodome-build/qa/mobile.png"]
+requires = ["web"]
+timeout = "10m"
+cleanup = "always"
+
+[actions.typecheck]
+command = ["npm", "run", "typecheck"]
+outputs = []
+
+[actions.test]
+command = ["npm", "test"]
+outputs = []
+
+[actions.negative]
+command = ["node", ".biodome/scripts/negative.mjs"]
+profile = "qa"
+outputs = [".biodome-build/qa/negative.json"]

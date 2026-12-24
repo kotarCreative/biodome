@@ -1,0 +1,15 @@
+Package {
+    name: "guest-agent"
+    entry: "guest.main"
+    ffi: Ffi {
+        symbols: [
+            "accept", "access", "bind", "chdir", "chmod", "clock_gettime", "close",
+            "connect", "dup2", "fcntl", "fork", "getsockname", "getsockopt",
+            "ioctl", "kill", "lchown", "link", "listen", "lstat", "mkdir",
+            "open", "pidfd_open", "pipe2", "poll", "read", "readlink", "recv", "recvfrom", "rename",
+            "rmdir", "send", "sendto", "setenv", "setgid", "setgroups", "setpgid",
+            "setsockopt", "setuid", "socket", "symlink", "unlink", "usleep", "waitpid",
+            "shutdown", "signal", "write"
+        ]
+    }
+}

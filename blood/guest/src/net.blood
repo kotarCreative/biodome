@@ -1,0 +1,824 @@
+namespace guest.net
+
+pub const INGRESS_MAX_CONNECTIONS: u64 = 64
+pub const WORKER_HTTP: i32 = 0
+pub const WORKER_SOCKS: i32 = 1
+pub const WORKER_INGRESS: i32 = 2
+
+pub struct NetState {
+    pub egress: bool
+    pub shims_started: bool
+    pub ingress_started: Vec<i64>
+}
+
+pub fn new_state() -> NetState {
+    NetState { egress: false, shims_started: false, ingress_started: [] }
+}
+
+pub fn probe(port: i64) -> bool needs { guest.sys.Libc } {
+    if port < 1 || port > 65535 {
+        return false
+    }
+    let fd = guest.sys.Libc.socket(2, 1 | 2048 | 524288, 0)
+    if fd < 0 {
+        return false
+    }
+    let addr = guest.sys.sockaddr_in_loopback(port.to_u16())
+    let rc = guest.sys.Libc.connect_in(fd, addr, 16u32)
+    let mut_ok = false
+    if rc == 0 {
+        mut_ok = true
+    } else {
+        let pfds: Vec<guest.sys.PollFd> = [
+            guest.sys.PollFd { fd: fd, events: 4i16, revents: 0i16 },
+        ]
+        let p = guest.sys.poll_fds(mut pfds, 1000)
+        if p > 0 && (pfds[0].revents & 4i16) != 0i16 {
+            let soerr = guest.sys.Int32 { value: -1 }
+            let slen = guest.sys.Uint32 { value: 4u32 }
+            if guest.sys.Libc.getsockopt(fd, 1, 4, mut soerr, mut slen) == 0 && soerr.value == 0 {
+                mut_ok = true
+            }
+        }
+    }
+    let _ = guest.sys.Libc.close(fd)
+    mut_ok
+}
+
+priv fn close_inherited_except(keep: i32) needs { guest.sys.Libc } {
+    let fd: i32 = 3
+    while fd < 256 {
+        if fd != keep {
+            let _ = guest.sys.Libc.close(fd)
+        }
+        fd += 1
+    }
+}
+
+priv fn write_str(fd: i32, s: str) -> bool needs { guest.sys.Libc } {
+    let b = std.bytes.of_str(s)
+    guest.sys.write_all(fd, b.view_of())
+}
+
+priv fn listen_tcp(port: u16) -> i32 needs { guest.sys.Libc } {
+    let fd = guest.sys.Libc.socket(2, 1 | 524288, 0)
+    if fd < 0 {
+        return -1
+    }
+    let one = guest.sys.Int32 { value: 1 }
+    let _ = guest.sys.Libc.setsockopt(fd, 1, 2, one, 4u32)
+    let addr = guest.sys.sockaddr_in_loopback(port)
+    if guest.sys.Libc.bind_in(fd, addr, 16u32) != 0 {
+        let _ = guest.sys.Libc.close(fd)
+        return -1
+    }
+    if guest.sys.Libc.listen(fd, 32) != 0 {
+        let _ = guest.sys.Libc.close(fd)
+        return -1
+    }
+    fd
+}
+
+priv fn bind_udp_dns() -> i32 needs { guest.sys.Libc } {
+    let fd = guest.sys.Libc.socket(2, 2 | 524288, 0)
+    if fd < 0 {
+        return -1
+    }
+    let one = guest.sys.Int32 { value: 1 }
+    let _ = guest.sys.Libc.setsockopt(fd, 1, 2, one, 4u32)
+    let addr = guest.sys.sockaddr_in_loopback(53u16)
+    if guest.sys.Libc.bind_in(fd, addr, 16u32) != 0 {
+        let _ = guest.sys.Libc.close(fd)
+        return -1
+    }
+    fd
+}
+
+priv fn bind_ingress(port: u32) -> i32 needs { guest.sys.Libc } {
+    let fd = guest.sys.Libc.socket(40, 1 | 524288, 0)
+    if fd < 0 {
+        return -1
+    }
+    let addr = guest.sys.sockaddr_vm_any(port)
+    if guest.sys.Libc.bind(fd, addr, 16u32) != 0 {
+        let _ = guest.sys.Libc.close(fd)
+        return -1
+    }
+    if guest.sys.Libc.listen(fd, 128) != 0 {
+        let _ = guest.sys.Libc.close(fd)
+        return -1
+    }
+    fd
+}
+
+priv fn read_u8_fd(fd: i32) -> i32 needs { guest.sys.Libc } {
+    let b = std.bytes.Bytes.zeroed(1)
+    let v = b.slice_mut(0u64, 1u64)
+    let n = guest.sys.Libc.read(fd, mut v)
+    if n <= 0 {
+        return -1
+    }
+    b.view_of()[0].to_i32()
+}
+
+priv fn read_line_fd(fd: i32, max_len: u64) -> str needs { guest.sys.Libc } {
+    let out = std.bytes.Bytes.with_capacity(128)
+    let count: u64 = 0
+    while count < max_len {
+        let b = std.bytes.Bytes.zeroed(1)
+        let v = b.slice_mut(0u64, 1u64)
+        let n = guest.sys.Libc.read(fd, mut v)
+        if n <= 0 {
+            break
+        }
+        let c = b.view_of()[0]
+        if c == '\n' {
+            break
+        }
+        if c != '\r' {
+            out.push_byte(c)
+        }
+        count += 1
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn read_exact(fd: i32, count: u64) -> std.bytes.Bytes needs { guest.sys.Libc } {
+    let out = std.bytes.Bytes.with_capacity(count)
+    while out.len() < count {
+        let b = std.bytes.Bytes.zeroed(count - out.len())
+        let v = b.slice_mut(0u64, count - out.len())
+        let n = guest.sys.Libc.read(fd, mut v)
+        if n <= 0 {
+            break
+        }
+        out.push_bytes(b.view_of()[0..n.to_u64()])
+    }
+    out
+}
+
+priv fn vsock_dial(port: u32) -> i32 needs { guest.sys.Libc } {
+    let fd = guest.sys.Libc.socket(40, 1 | 524288, 0)
+    if fd < 0 {
+        return -1
+    }
+    let addr = guest.sys.sockaddr_vm_port(2u32, port)
+    if guest.sys.Libc.connect(fd, addr, 16u32) != 0 {
+        let _ = guest.sys.Libc.close(fd)
+        return -1
+    }
+    fd
+}
+
+priv fn tunnel(host: str, port: i32) -> i32 needs { guest.sys.Libc } {
+    let fd = vsock_dial(5001u32)
+    if fd < 0 {
+        return -1
+    }
+    let req = "CONNECT ${host}:${port}\n"
+    if !write_str(fd, req) {
+        let _ = guest.sys.Libc.close(fd)
+        return -1
+    }
+    let line = read_line_fd(fd, 1024u64)
+    if !line.starts_with("OK") {
+        let _ = guest.sys.Libc.close(fd)
+        return -1
+    }
+    fd
+}
+
+priv fn parse_last_colon(target: str) -> i64 {
+    let i = target.len()
+    while i > 0 {
+        if target.byte(i - 1) == ':' {
+            return (i - 1).to_i64()
+        }
+        i -= 1
+    }
+    -1
+}
+
+priv fn parse_port_digits(s: str) -> i32 {
+    if s.len() == 0 || s.len() > 5 {
+        return -1
+    }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return -1
+        }
+        v = v * 10u64 + (b - '0').to_u64()
+        i += 1
+    }
+    if v < 1u64 || v > 65535u64 {
+        return -1
+    }
+    v.to_i32()
+}
+
+priv fn split_target(target: str, default_port: i32) -> (str, i32) {
+    let idx = parse_last_colon(target)
+    if idx <= 0 {
+        return (target.clone(), default_port)
+    }
+    let at = idx.to_u64()
+    let port = parse_port_digits(target[(at + 1u64)..])
+    if port < 0 {
+        return (target.clone(), default_port)
+    }
+    let raw_host = target[0..at]
+    let host = if raw_host.len() >= 2 && raw_host.byte(0) == '[' && raw_host.byte(raw_host.len() - 1) == ']' {
+        raw_host[1..(raw_host.len() - 1)].clone()
+    } else {
+        raw_host.clone()
+    }
+    (host, port)
+}
+
+priv fn relay(a: i32, b: i32) needs { guest.sys.Libc } {
+    let a_read = true
+    let b_read = true
+    let a_write = true
+    let b_write = true
+    while a_read || b_read {
+        let pfds: Vec<guest.sys.PollFd> = [
+            guest.sys.PollFd { fd: if a_read { a } else { -1 }, events: guest.sys.POLLIN, revents: 0i16 },
+            guest.sys.PollFd { fd: if b_read { b } else { -1 }, events: guest.sys.POLLIN, revents: 0i16 },
+        ]
+        let p = guest.sys.poll_fds(mut pfds, -1)
+        if p <= 0 {
+            continue
+        }
+        if a_read && pfds[0].revents != 0i16 {
+            let buf = std.bytes.Bytes.new()
+            let r = guest.sys.read_chunk_errno(a, mut buf)
+            if r == 1 {
+                if b_write {
+                    if !guest.sys.send_all_nosignal(b, buf.view_of()) {
+                        b_write = false
+                        a_read = false
+                    }
+                } else {
+                    a_read = false
+                }
+            } else if r == 0 || r == -2 {
+                a_read = false
+                if b_write {
+                    guest.sys.shutdown_write(b)
+                    b_write = false
+                }
+            }
+        }
+        if b_read && pfds[1].revents != 0i16 {
+            let buf = std.bytes.Bytes.new()
+            let r = guest.sys.read_chunk_errno(b, mut buf)
+            if r == 1 {
+                if a_write {
+                    if !guest.sys.send_all_nosignal(a, buf.view_of()) {
+                        a_write = false
+                        b_read = false
+                    }
+                } else {
+                    b_read = false
+                }
+            } else if r == 0 || r == -2 {
+                b_read = false
+                if a_write {
+                    guest.sys.shutdown_write(a)
+                    a_write = false
+                }
+            }
+        }
+    }
+}
+
+priv fn send_forbidden(c: i32) needs { guest.sys.Libc } {
+    let body = "blocked\n"
+    let msg = "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    let _ = write_str(c, msg)
+}
+
+priv fn handle_http_conn(c: i32) needs { guest.sys.Libc } {
+    let first = read_line_fd(c, 16384u64)
+    if first.len() == 0 {
+        return
+    }
+    if first.starts_with("CONNECT ") {
+        let fields = first.split(" ")
+        if fields.len() < 2 {
+            return
+        }
+        let target = fields[1].clone()
+        let (host, port) = split_target(target, 443)
+        let up = tunnel(host, port)
+        if up < 0 {
+            send_forbidden(c)
+            return
+        }
+        let draining = true
+        while draining {
+            let h = read_line_fd(c, 8192u64)
+            if h.len() == 0 {
+                draining = false
+            }
+        }
+        let _ = write_str(c, "HTTP/1.1 200 Connection Established\r\n\r\n")
+        relay(c, up)
+        let _ = guest.sys.Libc.close(up)
+        return
+    }
+
+    let parts = first.split(" ")
+    if parts.len() < 3 {
+        send_forbidden(c)
+        return
+    }
+    let method = parts[0].clone()
+    let target = parts[1].clone()
+    let version = parts[2].clone()
+    let headers: Vec<str> = []
+    let reading = true
+    while reading {
+        let h = read_line_fd(c, 8192u64)
+        if h.len() == 0 {
+            reading = false
+        } else {
+            headers.push(h)
+        }
+    }
+
+    let host = ""
+    let port: i32 = 80
+    let path = if target.starts_with("http://") {
+        let rest = target[7..]
+        let slash = rest.find("/") ?? rest.len()
+        let authority = rest[0..slash].clone()
+        let (h, p) = split_target(authority, 80)
+        host = h
+        port = p
+        if slash < rest.len() {
+            rest[slash..].clone()
+        } else {
+            "/".clone()
+        }
+    } else {
+        let i: u64 = 0
+        while i < headers.len() {
+            let hline = headers[i]
+            if hline.len() >= 5 && (hline[0..5] == "Host:" || hline[0..5] == "host:") {
+                let hv = hline[5..].trim()
+                let (h, p) = split_target(hv, 80)
+                host = h
+                port = p
+                i = headers.len()
+            } else {
+                i += 1
+            }
+        }
+        target.clone()
+    }
+    if host.len() == 0 {
+        send_forbidden(c)
+        return
+    }
+    let up = tunnel(host, port)
+    if up < 0 {
+        send_forbidden(c)
+        return
+    }
+    let reqline = "${method} ${path} ${version}\r\n"
+    if !write_str(up, reqline) {
+        let _ = guest.sys.Libc.close(up)
+        return
+    }
+    for hline in headers {
+        let low = hline
+        let is_proxy = low.len() >= 17 && (low[0..17] == "Proxy-Connection:" || low[0..17] == "proxy-connection:")
+        if !is_proxy {
+            let _ = write_str(up, "${hline}\r\n")
+        }
+    }
+    let _ = write_str(up, "Connection: close\r\n\r\n")
+    relay(c, up)
+    let _ = guest.sys.Libc.close(up)
+}
+
+
+
+priv fn send_socks_reply(c: i32, code: u8) needs { guest.sys.Libc } {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(5u8)
+    b.push_byte(code)
+    b.push_byte(0u8)
+    b.push_byte(1u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    let _ = guest.sys.write_all(c, b.view_of())
+}
+
+priv fn handle_socks_conn(c: i32) needs { guest.sys.Libc } {
+    let ver = read_u8_fd(c)
+    let nm = read_u8_fd(c)
+    if ver != 5 || nm < 0 {
+        return
+    }
+    let i: i32 = 0
+    while i < nm {
+        if read_u8_fd(c) < 0 {
+            return
+        }
+        i += 1
+    }
+    let greet = std.bytes.Bytes.new()
+    greet.push_byte(5u8)
+    greet.push_byte(0u8)
+    if !guest.sys.write_all(c, greet.view_of()) {
+        return
+    }
+    let rver = read_u8_fd(c)
+    let cmd = read_u8_fd(c)
+    let rsv = read_u8_fd(c)
+    let atyp = read_u8_fd(c)
+    if rver != 5 || cmd != 1 || atyp < 0 {
+        return
+    }
+    let host = ""
+    if atyp == 1 {
+        let a = read_u8_fd(c)
+        let b = read_u8_fd(c)
+        let d = read_u8_fd(c)
+        let e = read_u8_fd(c)
+        if a < 0 || b < 0 || d < 0 || e < 0 {
+            return
+        }
+        host = "${a}.${b}.${d}.${e}"
+    } else if atyp == 3 {
+        let l = read_u8_fd(c)
+        if l < 0 {
+            return
+        }
+        let hb = read_exact(c, l.to_u64())
+        if hb.len() != l.to_u64() {
+            return
+        }
+        host = try { hb.to_str()? } catch { std.Malformed { .. } => "" }
+    } else {
+        send_socks_reply(c, 8u8)
+        return
+    }
+    let hi = read_u8_fd(c)
+    let lo = read_u8_fd(c)
+    if hi < 0 || lo < 0 {
+        return
+    }
+    let port = hi * 256 + lo
+    let up = tunnel(host, port)
+    if up < 0 {
+        send_socks_reply(c, 2u8)
+        return
+    }
+    send_socks_reply(c, 0u8)
+    relay(c, up)
+    let _ = guest.sys.Libc.close(up)
+}
+
+
+
+priv fn forward_dns_query(query: [u8]) -> std.bytes.Bytes needs { guest.sys.Libc } {
+    let out = std.bytes.Bytes.new()
+    let fd = vsock_dial(5002u32)
+    if fd < 0 {
+        return out
+    }
+    let lb = std.bytes.Bytes.new()
+    lb.push_byte(((query.len() >> 8) & 255u64).to_u8())
+    lb.push_byte((query.len() & 255u64).to_u8())
+    if !guest.sys.write_all(fd, lb.view_of()) || !guest.sys.write_all(fd, query) {
+        let _ = guest.sys.Libc.close(fd)
+        return out
+    }
+    let hdr = read_exact(fd, 2u64)
+    if hdr.len() == 2u64 {
+        let rlen = hdr.view_of()[0].to_u64() * 256u64 + hdr.view_of()[1].to_u64()
+        if rlen > 0u64 && rlen <= 4096u64 {
+            let resp = read_exact(fd, rlen)
+            if resp.len() == rlen {
+                out.push_bytes(resp.view_of())
+            }
+        }
+    }
+    let _ = guest.sys.Libc.close(fd)
+    out
+}
+
+priv fn serve_dns(fd: i32) needs { guest.sys.Libc } {
+    guest.sys.ignore_sigpipe()
+    let buf = std.bytes.Bytes.zeroed(2048)
+    while true {
+        let mut_addr = guest.sys.SockAddrIn {
+            family: 0u16,
+            port: 0u16,
+            addr: 0u32,
+            zero: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        }
+        let mut_len = guest.sys.Uint32 { value: 16u32 }
+        let v = buf.slice_mut(0u64, 2048u64)
+        let n = guest.sys.Libc.recvfrom(fd, mut v, 0, mut mut_addr, mut mut_len)
+        if n <= 0 {
+            continue
+        }
+        let query = buf.view_of()[0..n.to_u64()]
+        let resp = forward_dns_query(query)
+        if resp.len() > 0 {
+            let _ = guest.sys.Libc.sendto(fd, resp.view_of(), 0, mut_addr, 16u32)
+        }
+    }
+}
+
+priv fn handle_ingress_conn(conn: i32, port: u32) needs { guest.sys.Libc } {
+    let local = guest.sys.Libc.socket(2, 1 | 524288, 0)
+    if local < 0 {
+        return
+    }
+    let target = guest.sys.sockaddr_in_loopback(port.to_u16())
+    if guest.sys.Libc.connect_in(local, target, 16u32) != 0 {
+        let _ = guest.sys.Libc.close(local)
+        return
+    }
+    relay(conn, local)
+    let _ = guest.sys.Libc.close(local)
+}
+
+priv fn worker_handle(conn: i32, mode: i32, port: u32) needs { guest.sys.Libc } {
+    if mode == WORKER_HTTP {
+        handle_http_conn(conn)
+    } else if mode == WORKER_SOCKS {
+        handle_socks_conn(conn)
+    } else {
+        handle_ingress_conn(conn, port)
+    }
+}
+
+// Bounded concurrent accept loop shared by all TCP shims and ingress
+// forwarders. The listener process forks one worker per connection (at most
+// INGRESS_MAX_CONNECTIONS), tracks worker pidfds, reaps through waitpid, and
+// stops accepting while full so queued connections provide backpressure.
+priv fn serve_tcp_bounded(lfd: i32, mode: i32, port: u32) needs { guest.sys.Libc, std.sys.ProcSys } {
+    guest.sys.ignore_sigpipe()
+    let worker_pids: [i32; 64] = [0; 64]
+    let worker_pidfds: [i32; 64] = [-1; 64]
+    let active: u64 = 0
+    let status = guest.sys.WaitStatus { value: 0 }
+    while true {
+        // Reap any workers that already exited (pidfd event or fallback scan).
+        let i: u64 = 0
+        while i < guest.net.INGRESS_MAX_CONNECTIONS {
+            let wpid = worker_pids[i]
+            if wpid > 0 {
+                let r = guest.sys.waitpid_try(wpid, mut status, guest.sys.WNOHANG)
+                if r == wpid || (r < 0 && r != -guest.sys.EINTR) {
+                    let pfd = worker_pidfds[i]
+                    if pfd >= 0 {
+                        let _ = guest.sys.Libc.close(pfd)
+                        worker_pidfds[i] = -1
+                    }
+                    worker_pids[i] = 0
+                    if active > 0 {
+                        active -= 1
+                    }
+                }
+            }
+            i += 1
+        }
+
+        let pfds: Vec<guest.sys.PollFd> = []
+        let kinds: Vec<i32> = []
+        if active < guest.net.INGRESS_MAX_CONNECTIONS {
+            pfds.push(guest.sys.PollFd { fd: lfd, events: guest.sys.POLLIN, revents: 0i16 })
+            kinds.push(-1)
+        }
+        let need_scan = false
+        let j: u64 = 0
+        while j < guest.net.INGRESS_MAX_CONNECTIONS {
+            if worker_pids[j] > 0 {
+                let pfd = worker_pidfds[j]
+                if pfd >= 0 {
+                    pfds.push(guest.sys.PollFd { fd: pfd, events: guest.sys.POLLIN, revents: 0i16 })
+                    kinds.push(j.to_i32())
+                } else {
+                    need_scan = true
+                }
+            }
+            j += 1
+        }
+        let timeout_ms: i32 = if need_scan { 20 } else { -1 }
+        let p = guest.sys.poll_fds(mut pfds, timeout_ms)
+        if p > 0 {
+            let k: u64 = 0
+            while k < pfds.len() {
+                if pfds[k].revents != 0i16 {
+                    let kind = kinds[k]
+                    if kind < 0 {
+                        let conn = guest.sys.Libc.accept(lfd, 0u64, 0u64)
+                        if conn >= 0 {
+                            let _ = guest.sys.Libc.fcntl(conn, 2, 1)
+                            let child = guest.sys.Libc.fork()
+                            if child == 0 {
+                                close_inherited_except(conn)
+                                guest.sys.ignore_sigpipe()
+                                worker_handle(conn, mode, port)
+                                let _ = guest.sys.Libc.close(conn)
+                                std.sys.ProcSys._exit(0)
+                            }
+                            let _ = guest.sys.Libc.close(conn)
+                            if child > 0 {
+                                let slot: i64 = -1
+                                let s: u64 = 0
+                                while s < guest.net.INGRESS_MAX_CONNECTIONS {
+                                    if slot < 0 && worker_pids[s] == 0 {
+                                        slot = s.to_i64()
+                                    }
+                                    s += 1
+                                }
+                                if slot >= 0 {
+                                    let su = slot.to_u64()
+                                    worker_pids[su] = child
+                                    worker_pidfds[su] = guest.sys.pidfd_open_child(child)
+                                    active += 1
+                                } else {
+                                    let _ = guest.sys.Libc.kill(child, guest.sys.SIGKILL)
+                                    let _ = guest.sys.waitpid_blocking(child, mut status)
+                                }
+                            }
+                        }
+                    } else {
+                        let slot = kind.to_u64()
+                        let wpid = worker_pids[slot]
+                        if wpid > 0 {
+                            let _ = guest.sys.waitpid_blocking(wpid, mut status)
+                            let pfd = worker_pidfds[slot]
+                            if pfd >= 0 {
+                                let _ = guest.sys.Libc.close(pfd)
+                                worker_pidfds[slot] = -1
+                            }
+                            worker_pids[slot] = 0
+                            if active > 0 {
+                                active -= 1
+                            }
+                        }
+                    }
+                }
+                k += 1
+            }
+        }
+    }
+}
+
+priv fn fork_tcp_shim(lfd: i32, mode: i32, port: u32) -> i32 needs { guest.sys.Libc, std.sys.ProcSys } {
+    let pid = guest.sys.Libc.fork()
+    if pid == 0 {
+        close_inherited_except(lfd)
+        guest.sys.ignore_sigpipe()
+        serve_tcp_bounded(lfd, mode, port)
+        std.sys.ProcSys._exit(0)
+    }
+    pid
+}
+
+priv fn fork_dns_shim(fd: i32) -> i32 needs { guest.sys.Libc, std.sys.ProcSys } {
+    let pid = guest.sys.Libc.fork()
+    if pid == 0 {
+        close_inherited_except(fd)
+        guest.sys.ignore_sigpipe()
+        serve_dns(fd)
+        std.sys.ProcSys._exit(0)
+    }
+    pid
+}
+
+priv fn wait_ready_port(port: i64, tries: u64) needs { guest.sys.Libc } {
+    let i: u64 = 0
+    while i < tries {
+        if probe(port) {
+            return
+        }
+        let _ = guest.sys.Libc.usleep(5000u32)
+        i += 1
+    }
+}
+
+pub fn configure(mut state: NetState, egress: bool, ports: Vec<i64>) -> str needs { guest.sys.Libc, std.sys.ProcSys } {
+    if egress && !state.shims_started {
+        let http_fd = listen_tcp(3128u16)
+        if http_fd < 0 {
+            return "egress HTTP proxy bind 127.0.0.1:3128 failed"
+        }
+        let socks_fd = listen_tcp(1080u16)
+        if socks_fd < 0 {
+            let _ = guest.sys.Libc.close(http_fd)
+            return "egress SOCKS5 bind 127.0.0.1:1080 failed"
+        }
+        let dns_fd = bind_udp_dns()
+        if dns_fd < 0 {
+            let _ = guest.sys.Libc.close(http_fd)
+            let _ = guest.sys.Libc.close(socks_fd)
+            return "egress DNS bind 127.0.0.1:53 failed"
+        }
+        let p1 = fork_tcp_shim(http_fd, WORKER_HTTP, 0u32)
+        if p1 < 0 {
+            let _ = guest.sys.Libc.close(http_fd)
+            let _ = guest.sys.Libc.close(socks_fd)
+            let _ = guest.sys.Libc.close(dns_fd)
+            return "egress HTTP proxy fork failed"
+        }
+        let _ = guest.sys.Libc.close(http_fd)
+        let p2 = fork_tcp_shim(socks_fd, WORKER_SOCKS, 0u32)
+        if p2 < 0 {
+            let _ = guest.sys.Libc.close(socks_fd)
+            let _ = guest.sys.Libc.close(dns_fd)
+            return "egress SOCKS5 fork failed"
+        }
+        let _ = guest.sys.Libc.close(socks_fd)
+        let p3 = fork_dns_shim(dns_fd)
+        if p3 < 0 {
+            let _ = guest.sys.Libc.close(dns_fd)
+            return "egress DNS fork failed"
+        }
+        let _ = guest.sys.Libc.close(dns_fd)
+        state.shims_started = true
+        wait_ready_port(3128, 50)
+        wait_ready_port(1080, 50)
+        let _ = guest.sys.Libc.usleep(5000u32)
+    }
+
+    // Bind every new ingress vsock port in the agent before forking so
+    // configure fails instead of reporting readiness the host cannot reach.
+    let new_ports: Vec<i64> = []
+    let new_fds: Vec<i32> = []
+    for port in ports {
+        if port >= 1 && port <= 65535 {
+            let seen = false
+            let i: u64 = 0
+            while i < state.ingress_started.len() {
+                if state.ingress_started[i] == port {
+                    seen = true
+                    i = state.ingress_started.len()
+                } else {
+                    i += 1
+                }
+            }
+            let j: u64 = 0
+            while j < new_ports.len() {
+                if new_ports[j] == port {
+                    seen = true
+                    j = new_ports.len()
+                } else {
+                    j += 1
+                }
+            }
+            if !seen {
+                let fd = bind_ingress(port.to_u32())
+                if fd < 0 {
+                    let c: u64 = 0
+                    while c < new_fds.len() {
+                        let _ = guest.sys.Libc.close(new_fds[c])
+                        c += 1
+                    }
+                    return "ingress port ${port} bind failed"
+                }
+                new_ports.push(port)
+                new_fds.push(fd)
+            }
+        }
+    }
+    let k: u64 = 0
+    while k < new_ports.len() {
+        let port = new_ports[k]
+        let fd = new_fds[k]
+        let pid = fork_tcp_shim(fd, WORKER_INGRESS, port.to_u32())
+        let _ = guest.sys.Libc.close(fd)
+        if pid < 0 {
+            let r = k + 1
+            while r < new_fds.len() {
+                let _ = guest.sys.Libc.close(new_fds[r])
+                r += 1
+            }
+            return "ingress port ${port} fork failed"
+        }
+        state.ingress_started.push(port)
+        k += 1
+    }
+    state.egress = egress
+    ""
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "biodome-sandbox"
+    entry: "sandbox.main"
+    ffi: Ffi {}
+}

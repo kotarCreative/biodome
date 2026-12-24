@@ -10,6 +10,8 @@
 !examples/orchestration-demo/.biodome/**
 !examples/environment-actions/.biodome/
 !examples/environment-actions/.biodome/**
+!blood/examples/services/.biodome/
+!blood/examples/services/.biodome/biodome.toml
 .biodome-build/
 node_modules
 dist

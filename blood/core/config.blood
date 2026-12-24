@@ -1,0 +1,1256 @@
+namespace biodome.core.config
+
+pub struct Target {
+    pub name: str
+    pub runtime: str
+}
+
+pub struct EnvVar {
+    pub key: str
+    pub value: str
+}
+
+pub struct Profile {
+    pub name: str
+    pub env: Vec<EnvVar>
+}
+
+pub struct Action {
+    pub name: str
+    pub command: Vec<str>
+    pub command_seen: bool
+    pub profile: str
+    pub profile_seen: bool
+    pub outputs: Vec<str>
+    pub outputs_seen: bool
+    pub requires_processes: Vec<str>
+    pub requires_seen: bool
+    pub timeout: str
+    pub cleanup: str
+    pub base_url: str
+    pub base_url_seen: bool
+    pub intent: str
+    pub intent_seen: bool
+    pub result: str
+    pub result_seen: bool
+    pub input_json: str
+    pub input_seen: bool
+    pub secrets: Vec<str>
+}
+
+pub struct Recipe {
+    pub name: str
+    pub source: str
+    pub source_seen: bool
+}
+
+pub struct Process {
+    pub name: str
+    pub command: Vec<str>
+    pub command_seen: bool
+    pub port: u64
+    pub port_seen: bool
+    pub health: str
+}
+
+pub struct Service {
+    pub name: str
+    pub port: u64
+    pub user: str
+    pub database: str
+}
+
+pub struct Config {
+    pub schema_seen: bool
+    pub schema: u64
+    pub project_name: str
+    pub project_seen: bool
+    pub defaults_target: str
+    pub defaults_target_seen: bool
+    pub defaults_profile: str
+    pub defaults_profile_seen: bool
+    pub targets: Vec<Target>
+    pub profiles: Vec<Profile>
+    pub actions: Vec<Action>
+    pub recipes: Vec<Recipe>
+    pub processes: Vec<Process>
+    pub services: Vec<Service>
+    pub tables: Vec<str>
+    pub keys: Vec<str>
+    pub current_table: str
+}
+
+priv fn new_config() -> Config {
+    Config {
+        schema_seen: false,
+        schema: 0,
+        project_name: "",
+        project_seen: false,
+        defaults_target: "",
+        defaults_target_seen: false,
+        defaults_profile: "",
+        defaults_profile_seen: false,
+        targets: [],
+        profiles: [],
+        actions: [],
+        recipes: [],
+        processes: [],
+        services: [],
+        tables: [],
+        keys: [],
+        current_table: "",
+    }
+}
+
+priv fn list_contains(xs: Vec<str>, needle: str) -> bool {
+    for x in xs {
+        if x == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_bare_key(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = b == '_' || b == '-' ||
+            (b >= 'a' && b <= 'z') ||
+            (b >= 'A' && b <= 'Z') ||
+            (b >= '0' && b <= '9')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_table_path(s: str) -> bool {
+    if s.len() == 0 || s.byte(0) == '.' || s.byte(s.len() - 1) == '.' {
+        return false
+    }
+    let prev_dot = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '.' {
+            if prev_dot {
+                return false
+            }
+            prev_dot = true
+        } else {
+            prev_dot = false
+            let ok = b == '_' || b == '-' ||
+                (b >= 'a' && b <= 'z') ||
+                (b >= 'A' && b <= 'Z') ||
+                (b >= '0' && b <= '9')
+            if !ok {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn strip_comment(line: str) -> str {
+    let i: u64 = 0
+    let in_double = false
+    let in_single = false
+    let escaped = false
+    let end = line.len()
+    while i < line.len() {
+        let b = line.byte(i)
+        if in_double {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_double = false
+            }
+        } else if in_single {
+            if b == '\'' {
+                in_single = false
+            }
+        } else if b == '"' {
+            in_double = true
+        } else if b == '\'' {
+            in_single = true
+        } else if b == '#' {
+            end = i
+            break
+        }
+        i += 1
+    }
+    line[0..end].trim()
+}
+
+priv fn array_complete(raw: str) -> bool {
+    let depth: i64 = 0
+    let i: u64 = 0
+    let quote: u8 = 0
+    let escaped = false
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if quote != 0 {
+            if quote == '"' {
+                if escaped {
+                    escaped = false
+                } else if b == '\\' {
+                    escaped = true
+                } else if b == quote {
+                    quote = 0
+                }
+            } else if b == quote {
+                quote = 0
+            }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '[' {
+            depth += 1
+        } else if b == ']' {
+            depth -= 1
+        }
+        i += 1
+    }
+    quote == 0 && depth == 0
+}
+
+priv fn parse_u64_value(raw: str, line_no: u64) -> u64 fails { biodome.core.Failure } {
+    let s = raw.trim()
+    if s.len() == 0 {
+        fail biodome.core.Failure { message: "line $line_no: expected an integer" }
+    }
+    if s.byte(0) == '0' && s.len() > 1 {
+        fail biodome.core.Failure { message: "line $line_no: malformed integer" }
+    }
+    let value: u64 = 0
+    let digits: u64 = 0
+    let i: u64 = 0
+    let last_underscore = false
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '_' {
+            if digits == 0 || last_underscore {
+                fail biodome.core.Failure { message: "line $line_no: malformed integer" }
+            }
+            last_underscore = true
+        } else if b >= '0' && b <= '9' {
+            let d: u64 = (b - '0').to_u64()
+            if value > (std.u64.MAX - d) / 10 {
+                fail biodome.core.Failure { message: "line $line_no: integer out of range" }
+            }
+            value = value * 10 + d
+            digits += 1
+            last_underscore = false
+        } else {
+            fail biodome.core.Failure { message: "line $line_no: malformed integer" }
+        }
+        i += 1
+    }
+    if digits == 0 || last_underscore {
+        fail biodome.core.Failure { message: "line $line_no: malformed integer" }
+    }
+    value
+}
+
+priv fn parse_string(raw: str, line_no: u64) -> str fails { biodome.core.Failure } {
+    if raw.len() < 2 {
+        fail biodome.core.Failure { message: "line $line_no: expected a quoted string" }
+    }
+    let quote = raw.byte(0)
+    if quote != '"' && quote != '\'' {
+        fail biodome.core.Failure { message: "line $line_no: expected a quoted string" }
+    }
+    let out = ""
+    let i: u64 = 1
+    let start: u64 = 1
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == '\n' || b == '\r' {
+            fail biodome.core.Failure { message: "line $line_no: newline in string" }
+        }
+        if quote == '"' && b == '\\' {
+            if i > start {
+                out.push(raw[start..i])
+            }
+            if i + 1 >= raw.len() {
+                fail biodome.core.Failure { message: "line $line_no: unterminated string escape" }
+            }
+            let esc = raw.byte(i + 1)
+            if esc == '"' {
+                out.push("\"")
+            } else if esc == '\\' {
+                out.push("\\")
+            } else if esc == 'n' {
+                out.push("\n")
+            } else if esc == 'r' {
+                out.push("\r")
+            } else if esc == 't' {
+                out.push("\t")
+            } else if esc == '/' {
+                out.push("/")
+            } else {
+                fail biodome.core.Failure { message: "line $line_no: unsupported string escape" }
+            }
+            i += 2
+            start = i
+        } else if b == quote {
+            if i > start {
+                out.push(raw[start..i])
+            }
+            let rest = raw[(i + 1)..].trim()
+            if rest.len() != 0 {
+                fail biodome.core.Failure { message: "line $line_no: trailing text after string" }
+            }
+            return out
+        } else {
+            i += 1
+        }
+    }
+    fail biodome.core.Failure { message: "line $line_no: unterminated string" }
+}
+
+priv fn parse_string_array(raw: str, line_no: u64) -> Vec<str> fails { biodome.core.Failure } {
+    let s = raw.trim()
+    if s.len() < 2 || s.byte(0) != '[' || s.byte(s.len() - 1) != ']' {
+        fail biodome.core.Failure { message: "line $line_no: expected a string array" }
+    }
+    let items: Vec<str> = []
+    let end = s.len() - 1
+    let i: u64 = 1
+    let expect_value = true
+    while i < end {
+        while i < end && is_ws(s.byte(i)) {
+            i += 1
+        }
+        if i >= end {
+            break
+        }
+        if !expect_value {
+            if s.byte(i) != ',' {
+                fail biodome.core.Failure { message: "line $line_no: expected ',' or ']' in array" }
+            }
+            i += 1
+            while i < end && is_ws(s.byte(i)) {
+                i += 1
+            }
+            if i >= end {
+                break
+            }
+            if s.byte(i) == ',' {
+                fail biodome.core.Failure { message: "line $line_no: unexpected comma in array" }
+            }
+            expect_value = true
+        }
+        if s.byte(i) == ',' {
+            fail biodome.core.Failure { message: "line $line_no: unexpected comma in array" }
+        }
+        let quote = s.byte(i)
+        if quote != '"' && quote != '\'' {
+            fail biodome.core.Failure { message: "line $line_no: array elements must be strings" }
+        }
+        let tok_start = i
+        i += 1
+        let escaped = false
+        let closed = false
+        while i < end {
+            let b = s.byte(i)
+            if quote == '"' && b == '\\' && !escaped {
+                escaped = true
+                i += 1
+            } else if b == quote && !escaped {
+                i += 1
+                closed = true
+                break
+            } else {
+                escaped = false
+                i += 1
+            }
+        }
+        if !closed {
+            fail biodome.core.Failure { message: "line $line_no: unterminated string in array" }
+        }
+        let token = s[tok_start..i].trim()
+        let value = parse_string(token, line_no)?
+        items.push(value)
+        expect_value = false
+    }
+    items
+}
+
+priv fn contains_nul(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn safe_relative_file(path: str) -> bool {
+    if path.len() == 0 || contains_nul(path) {
+        return false
+    }
+    if path.byte(0) == '/' {
+        return false
+    }
+    if path.len() >= 2 {
+        let first = path.byte(0)
+        let alpha = (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z')
+        if alpha && path.byte(1) == ':' {
+            return false
+        }
+    }
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == '\\' {
+            return false
+        }
+        i += 1
+    }
+    for segment in path.split("/") {
+        if segment == ".." {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_action_input_json(raw: str, line_no: u64, action_name: str) -> str fails { biodome.core.Failure } {
+    if raw.len() > 65536 {
+        fail biodome.core.Failure { message: "line $line_no: action '$action_name' input must not exceed 64 KiB" }
+    }
+    let doc = try {
+        std.json.Doc.parse_with(raw, std.json.ParseOptions { max_depth: 64u64 })?
+    } catch {
+        std.json.Bad { .. } => {
+            fail biodome.core.Failure { message: "line $line_no: action '$action_name' input must be a JSON object" }
+        },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail biodome.core.Failure { message: "line $line_no: action '$action_name' input must be a JSON object" }
+    }
+    let encoded = root.encode()
+    if encoded.len() > 65536 {
+        fail biodome.core.Failure { message: "line $line_no: action '$action_name' input must not exceed 64 KiB" }
+    }
+    encoded
+}
+
+priv fn valid_secret_env_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 128 {
+        return false
+    }
+    let first = name.byte(0)
+    if !((first >= 'A' && first <= 'Z') || first == '_') {
+        return false
+    }
+    let i: u64 = 1
+    while i < name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn reserved_secret_env_name(name: str) -> bool {
+    if name.starts_with("BIODOME_") || name.starts_with("MICROVM_") ||
+        name.starts_with("DOCKER_") || name.starts_with("COMPOSE_") ||
+        name.starts_with("LD_") || name.starts_with("DYLD_") ||
+        name.starts_with("MALLOC_") || name.starts_with("GLIBC_") ||
+        name.starts_with("BASH_FUNC_") || name.starts_with("LC_") ||
+        name.starts_with("XDG_") {
+        return true
+    }
+    name == "BIODOME" || name == "MICROVM" || name == "DOCKER" ||
+        name == "COMPOSE" || name == "LD" || name == "DYLD" ||
+        name == "PATH" || name == "HOME" || name == "USER" ||
+        name == "LOGNAME" || name == "SHELL" || name == "ENV" ||
+        name == "BASH_ENV" || name == "NODE_OPTIONS" || name == "TMPDIR" ||
+        name == "TMP" || name == "TEMP" || name == "PWD" ||
+        name == "OLDPWD" || name == "IFS" || name == "SHLVL" ||
+        name == "PS1" || name == "PS2" || name == "PS3" || name == "PS4" ||
+        name == "PROMPT_COMMAND" || name == "SHELLOPTS" || name == "BASHOPTS" ||
+        name == "CDPATH" || name == "GLOBIGNORE" || name == "HOSTNAME" ||
+        name == "TERM" || name == "COLORTERM" || name == "TZ" ||
+        name == "LANG" || name == "LANGUAGE" || name == "LC_ALL" ||
+        name == "EDITOR" || name == "VISUAL" || name == "PAGER" ||
+        name == "BROWSER" || name == "PYTHONPATH" || name == "PYTHONHOME" ||
+        name == "PYTHONSTARTUP" || name == "PYTHONINSPECT" ||
+        name == "PYTHONBREAKPOINT" || name == "NODE_PATH" ||
+        name == "NODE_EXTRA_CA_CERTS" || name == "NODE_NO_WARNINGS" ||
+        name == "NODE_REPL_EXTERNAL_MODULE" || name == "NODE_REPL_HISTORY" ||
+        name == "NODE_V8_COVERAGE" || name == "SSH_AUTH_SOCK" ||
+        name == "SSH_ASKPASS" || name == "BASH_LOADABLES_PATH" ||
+        name == "PERL5LIB" || name == "PERL5OPT" || name == "PERL5DB" ||
+        name == "RUBYLIB" || name == "RUBYOPT" ||
+        name == "JAVA_TOOL_OPTIONS" || name == "JDK_JAVA_OPTIONS" ||
+        name == "_JAVA_OPTIONS" || name == "GIT_SSH_COMMAND" ||
+        name == "GIT_ASKPASS"
+}
+
+priv fn parse_action_secrets(raw: str, line_no: u64, action_name: str) -> Vec<str> fails { biodome.core.Failure } {
+    let items = parse_string_array(raw, line_no)?
+    if items.len() > 32 {
+        fail biodome.core.Failure { message: "line $line_no: action '$action_name' secrets must contain at most 32 names" }
+    }
+    let seen: Vec<str> = []
+    for item in items {
+        if !valid_secret_env_name(item) {
+            fail biodome.core.Failure { message: "line $line_no: action '$action_name' secret must be an uppercase environment name" }
+        }
+        if reserved_secret_env_name(item) {
+            fail biodome.core.Failure { message: "line $line_no: action '$action_name' secret '$item' is a reserved runtime control" }
+        }
+        if list_contains(seen, item) {
+            fail biodome.core.Failure { message: "line $line_no: action '$action_name' has duplicate secret '$item'" }
+        }
+        seen.push(item.clone())
+    }
+    items
+}
+
+priv fn validate_secret_collisions(cfg: Config) fails { biodome.core.Failure } {
+    let service_env = service_env_vars(cfg.services)
+    for action in cfg.actions {
+        for secret in action.secrets {
+            for profile in cfg.profiles {
+                for kv in profile.env {
+                    if kv.key == secret {
+                        fail biodome.core.Failure { message: "action '${action.name}' secret '$secret' collides with profile '${profile.name}' env" }
+                    }
+                }
+            }
+            for kv in service_env {
+                if kv.key == secret {
+                    fail biodome.core.Failure { message: "action '${action.name}' secret '$secret' collides with service env" }
+                }
+            }
+        }
+    }
+}
+
+priv fn safe_lower_identifier(value: str) -> bool {
+    if value.len() == 0 || value.len() > 63 {
+        return false
+    }
+    let first = value.byte(0)
+    if !((first >= 'a' && first <= 'z') || first == '_') {
+        return false
+    }
+    let i: u64 = 1
+    while i < value.len() {
+        let b = value.byte(i)
+        let ok = b == '_' || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn port_contains(ports: Vec<u64>, needle: u64) -> bool {
+    for port in ports {
+        if port == needle {
+            return true
+        }
+    }
+    false
+}
+
+pub fn find_service_index(services: Vec<Service>, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < services.len() {
+        if services[i].name == name {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn service_env_vars(services: Vec<Service>) -> Vec<EnvVar> {
+    let env: Vec<EnvVar> = []
+    for service in services {
+        if service.name == "postgres" {
+            env.push(EnvVar { key: "PGHOST", value: "127.0.0.1" })
+            env.push(EnvVar { key: "PGPORT", value: "${service.port}" })
+            env.push(EnvVar { key: "PGUSER", value: service.user.clone() })
+            env.push(EnvVar { key: "PGDATABASE", value: service.database.clone() })
+            env.push(EnvVar {
+                key: "DATABASE_URL",
+                value: "postgresql://${service.user}@127.0.0.1:${service.port}/${service.database}",
+            })
+        } else if service.name == "redis" {
+            env.push(EnvVar {
+                key: "REDIS_URL",
+                value: "redis://127.0.0.1:${service.port}/0",
+            })
+        }
+    }
+    env
+}
+
+priv fn normalize_services(mut cfg: Config) fails { biodome.core.Failure } {
+    let names: Vec<str> = []
+    let ports: Vec<u64> = []
+    for service in cfg.services {
+        if list_contains(names, service.name) {
+            fail biodome.core.Failure { message: "duplicate service '${service.name}'" }
+        }
+        if port_contains(ports, service.port) {
+            fail biodome.core.Failure { message: "service '${service.name}' port ${service.port} collides with another process" }
+        }
+        names.push(service.name.clone())
+        ports.push(service.port)
+    }
+    for process in cfg.processes {
+        if list_contains(names, process.name) {
+            fail biodome.core.Failure { message: "duplicate process name '${process.name}'" }
+        }
+        if port_contains(ports, process.port) {
+            fail biodome.core.Failure { message: "process '${process.name}' port ${process.port} collides with another process" }
+        }
+        names.push(process.name.clone())
+        ports.push(process.port)
+    }
+
+    let lowered: Vec<Process> = []
+    for service in cfg.services {
+        if service.name == "postgres" {
+            let command: Vec<str> = []
+            command.push("/usr/local/bin/biodome-postgres")
+            command.push("${service.port}")
+            command.push(service.user.clone())
+            command.push(service.database.clone())
+            lowered.push(Process {
+                name: "postgres",
+                command: command,
+                command_seen: true,
+                port: service.port,
+                port_seen: true,
+                health: "pg_isready -q -h 127.0.0.1 -p ${service.port} -U ${service.user} -d ${service.database}",
+            })
+        } else if service.name == "redis" {
+            let command: Vec<str> = []
+            command.push("/usr/local/bin/biodome-redis")
+            command.push("${service.port}")
+            lowered.push(Process {
+                name: "redis",
+                command: command,
+                command_seen: true,
+                port: service.port,
+                port_seen: true,
+                health: "redis-cli -h 127.0.0.1 -p ${service.port} ping | grep -qx PONG",
+            })
+        }
+    }
+    for process in cfg.processes {
+        lowered.push(Process {
+            name: process.name.clone(),
+            command: process.command.clone(),
+            command_seen: process.command_seen,
+            port: process.port,
+            port_seen: process.port_seen,
+            health: process.health.clone(),
+        })
+    }
+    cfg.processes = lowered
+
+    let service_names: Vec<str> = []
+    for service in cfg.services {
+        service_names.push(service.name.clone())
+    }
+    if service_names.len() > 0 {
+        let action_count = cfg.actions.len()
+        let ai: u64 = 0
+        while ai < action_count {
+            let merged: Vec<str> = []
+            for service_name in service_names {
+                merged.push(service_name.clone())
+            }
+            for required in cfg.actions[ai].requires_processes {
+                if !list_contains(merged, required) {
+                    merged.push(required.clone())
+                }
+            }
+            cfg.actions[ai].requires_processes = merged
+            ai += 1
+        }
+    }
+}
+
+priv fn validate_service_env_conflicts(cfg: Config) fails { biodome.core.Failure } {
+    let service_env = service_env_vars(cfg.services)
+    for profile in cfg.profiles {
+        for kv in profile.env {
+            for service_kv in service_env {
+                if kv.key == service_kv.key && kv.value != service_kv.value {
+                    fail biodome.core.Failure { message: "profile '${profile.name}' env '${kv.key}' conflicts with service environment" }
+                }
+            }
+        }
+    }
+}
+
+pub fn find_target_index(targets: Vec<Target>, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < targets.len() {
+        if targets[i].name == name {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn find_profile_index(profiles: Vec<Profile>, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < profiles.len() {
+        if profiles[i].name == name {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn find_action_index(actions: Vec<Action>, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < actions.len() {
+        if actions[i].name == name {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn find_process_index(processes: Vec<Process>, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < processes.len() {
+        if processes[i].name == name {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn ensure_profile(mut cfg: Config, name: str) {
+    if find_profile_index(cfg.profiles, name) is .None {
+        cfg.profiles.push(Profile { name: name.clone(), env: [] })
+    }
+}
+
+priv fn handle_table(mut cfg: Config, header: str, line_no: u64) fails { biodome.core.Failure } {
+    if header.len() < 3 || header.byte(0) != '[' || header.byte(header.len() - 1) != ']' {
+        fail biodome.core.Failure { message: "line $line_no: malformed table header" }
+    }
+    let inner = header[1..(header.len() - 1)].trim()
+    if !is_table_path(inner) {
+        fail biodome.core.Failure { message: "line $line_no: malformed table name '$inner'" }
+    }
+    if list_contains(cfg.tables, inner) {
+        fail biodome.core.Failure { message: "line $line_no: duplicate table [$inner]" }
+    }
+    cfg.tables.push(inner.clone())
+
+    let parts = inner.split(".")
+    if parts.len() == 1 {
+        let root = parts[0]
+        if root != "project" && root != "defaults" {
+            fail biodome.core.Failure { message: "line $line_no: unknown table [$inner]" }
+        }
+    } else if parts.len() == 2 {
+        let root = parts[0]
+        let name = parts[1]
+        if root == "targets" {
+            cfg.targets.push(Target { name: name.clone(), runtime: "" })
+        } else if root == "profiles" {
+            ensure_profile(mut cfg, name)
+        } else if root == "actions" {
+            cfg.actions.push(Action {
+                name: name.clone(),
+                command: [],
+                command_seen: false,
+                profile: "",
+                profile_seen: false,
+                outputs: [],
+                outputs_seen: false,
+                requires_processes: [],
+                requires_seen: false,
+                timeout: "10m",
+                cleanup: "always",
+                base_url: "",
+                base_url_seen: false,
+                intent: "",
+                intent_seen: false,
+                result: "",
+                result_seen: false,
+                input_json: "",
+                input_seen: false,
+                secrets: [],
+            })
+        } else if root == "recipes" {
+            cfg.recipes.push(Recipe { name: name.clone(), source: "", source_seen: false })
+        } else if root == "processes" {
+            cfg.processes.push(Process {
+                name: name.clone(),
+                command: [],
+                command_seen: false,
+                port: 0,
+                port_seen: false,
+                health: "",
+            })
+        } else if root == "services" {
+            if name == "postgres" {
+                cfg.services.push(Service {
+                    name: name.clone(),
+                    port: 5432,
+                    user: "postgres",
+                    database: "postgres",
+                })
+            } else if name == "redis" {
+                cfg.services.push(Service {
+                    name: name.clone(),
+                    port: 6379,
+                    user: "",
+                    database: "",
+                })
+            } else {
+                fail biodome.core.Failure { message: "line $line_no: unknown service '$name'" }
+            }
+        } else {
+            fail biodome.core.Failure { message: "line $line_no: unknown table [$inner]" }
+        }
+    } else if parts.len() == 3 {
+        if parts[0] == "profiles" && parts[2] == "env" {
+            ensure_profile(mut cfg, parts[1])
+        } else {
+            fail biodome.core.Failure { message: "line $line_no: unknown table [$inner]" }
+        }
+    } else {
+        fail biodome.core.Failure { message: "line $line_no: unknown table [$inner]" }
+    }
+    cfg.current_table = inner.clone()
+}
+
+priv fn handle_kv(mut cfg: Config, key: str, value: str, line_no: u64) fails { biodome.core.Failure } {
+    if cfg.current_table.len() == 0 {
+        if key != "schema" {
+            fail biodome.core.Failure { message: "line $line_no: unknown top-level key '$key'" }
+        }
+        let v = parse_u64_value(value, line_no)?
+        if v != 1 {
+            fail biodome.core.Failure { message: "line $line_no: unsupported schema $v (expected 1)" }
+        }
+        cfg.schema_seen = true
+        cfg.schema = v
+        return
+    }
+    if cfg.current_table == "project" {
+        if key == "name" {
+            let v = parse_string(value, line_no)?
+            if v.len() == 0 {
+                fail biodome.core.Failure { message: "line $line_no: project.name must not be empty" }
+            }
+            cfg.project_name = v
+            cfg.project_seen = true
+        } else {
+            fail biodome.core.Failure { message: "line $line_no: unknown key '$key' in [project]" }
+        }
+        return
+    }
+    if cfg.current_table == "defaults" {
+        if key == "target" {
+            let v = parse_string(value, line_no)?
+            if v.len() == 0 {
+                fail biodome.core.Failure { message: "line $line_no: defaults.target must not be empty" }
+            }
+            cfg.defaults_target = v
+            cfg.defaults_target_seen = true
+        } else if key == "profile" {
+            let v = parse_string(value, line_no)?
+            if v.len() == 0 {
+                fail biodome.core.Failure { message: "line $line_no: defaults.profile must not be empty" }
+            }
+            cfg.defaults_profile = v
+            cfg.defaults_profile_seen = true
+        } else {
+            fail biodome.core.Failure { message: "line $line_no: unknown key '$key' in [defaults]" }
+        }
+        return
+    }
+
+    let parts = cfg.current_table.split(".")
+    if parts.len() == 2 {
+        let root = parts[0]
+        let name = parts[1]
+        if root == "targets" {
+            if key != "runtime" {
+                fail biodome.core.Failure { message: "line $line_no: unknown key '$key' in [targets.$name]" }
+            }
+            let v = parse_string(value, line_no)?
+            if v != "docker-compose" && v != "firecracker" {
+                fail biodome.core.Failure { message: "line $line_no: unsupported runtime '$v' for target '$name'" }
+            }
+            if find_target_index(cfg.targets, name) is .Some(idx) {
+                cfg.targets[idx].runtime = v
+            } else {
+                fail biodome.core.Failure { message: "line $line_no: internal missing target '$name'" }
+            }
+        } else if root == "actions" {
+            if find_action_index(cfg.actions, name) is .Some(idx) {
+                if key == "command" {
+                    cfg.actions[idx].command = parse_string_array(value, line_no)?
+                    cfg.actions[idx].command_seen = true
+                } else if key == "profile" {
+                    let v = parse_string(value, line_no)?
+                    if v.len() == 0 {
+                        fail biodome.core.Failure { message: "line $line_no: action '$name' profile must not be empty" }
+                    }
+                    cfg.actions[idx].profile = v
+                    cfg.actions[idx].profile_seen = true
+                } else if key == "outputs" {
+                    let parsed = parse_string_array(value, line_no)?
+                    for output_path in parsed {
+                        if !safe_relative_file(output_path) {
+                            fail biodome.core.Failure { message: "line $line_no: action '$name' outputs must be safe relative file paths" }
+                        }
+                    }
+                    cfg.actions[idx].outputs = parsed
+                    cfg.actions[idx].outputs_seen = true
+                } else if key == "requires" {
+                    cfg.actions[idx].requires_processes = parse_string_array(value, line_no)?
+                    cfg.actions[idx].requires_seen = true
+                } else if key == "intent" {
+                    let v = parse_string(value, line_no)?
+                    if v.trim().len() == 0 {
+                        fail biodome.core.Failure { message: "line $line_no: action '$name' intent must not be blank" }
+                    }
+                    if contains_nul(v) || v.len() > 16384 {
+                        fail biodome.core.Failure { message: "line $line_no: action '$name' intent must not contain NUL bytes or exceed 16 KiB" }
+                    }
+                    cfg.actions[idx].intent = v
+                    cfg.actions[idx].intent_seen = true
+                } else if key == "result" {
+                    let v = parse_string(value, line_no)?
+                    if !safe_relative_file(v) {
+                        fail biodome.core.Failure { message: "line $line_no: action '$name' result must be a safe relative file path" }
+                    }
+                    cfg.actions[idx].result = v
+                    cfg.actions[idx].result_seen = true
+                } else if key == "input" {
+                    let v = parse_string(value, line_no)?
+                    if cfg.actions[idx].base_url_seen {
+                        fail biodome.core.Failure { message: "line $line_no: action '$name' input conflicts with baseUrl" }
+                    }
+                    cfg.actions[idx].input_json = parse_action_input_json(v, line_no, name)?
+                    cfg.actions[idx].input_seen = true
+                } else if key == "secrets" {
+                    cfg.actions[idx].secrets = parse_action_secrets(value, line_no, name)?
+                } else if key == "timeout" {
+                    let v = parse_string(value, line_no)?
+                    if v.len() == 0 {
+                        fail biodome.core.Failure { message: "line $line_no: action '$name' timeout must not be empty" }
+                    }
+                    cfg.actions[idx].timeout = v
+                } else if key == "cleanup" {
+                    let v = parse_string(value, line_no)?
+                    if v != "always" && v != "on-success" && v != "never" {
+                        fail biodome.core.Failure { message: "line $line_no: unsupported cleanup '$v' for action '$name'" }
+                    }
+                    cfg.actions[idx].cleanup = v
+                } else if key == "baseUrl" {
+                    let v = parse_string(value, line_no)?
+                    if v.len() == 0 {
+                        fail biodome.core.Failure { message: "line $line_no: action '$name' baseUrl must not be empty" }
+                    }
+                    if cfg.actions[idx].input_seen {
+                        fail biodome.core.Failure { message: "line $line_no: action '$name' baseUrl conflicts with input" }
+                    }
+                    cfg.actions[idx].base_url = v
+                    cfg.actions[idx].base_url_seen = true
+                } else {
+                    fail biodome.core.Failure { message: "line $line_no: unknown key '$key' in [actions.$name]" }
+                }
+            } else {
+                fail biodome.core.Failure { message: "line $line_no: internal missing action '$name'" }
+            }
+        } else if root == "recipes" {
+            if key != "source" {
+                fail biodome.core.Failure { message: "line $line_no: unknown key '$key' in [recipes.$name]" }
+            }
+            let v = parse_string(value, line_no)?
+            if v.len() == 0 {
+                fail biodome.core.Failure { message: "line $line_no: recipe '$name' source must not be empty" }
+            }
+            let idx = 0
+            let found = false
+            for j in 0..cfg.recipes.len() {
+                if cfg.recipes[j].name == name {
+                    idx = j
+                    found = true
+                }
+            }
+            if !found {
+                fail biodome.core.Failure { message: "line $line_no: internal missing recipe '$name'" }
+            }
+            cfg.recipes[idx].source = v
+            cfg.recipes[idx].source_seen = true
+        } else if root == "processes" {
+            let idx = 0
+            let found = false
+            for j in 0..cfg.processes.len() {
+                if cfg.processes[j].name == name {
+                    idx = j
+                    found = true
+                }
+            }
+            if !found {
+                fail biodome.core.Failure { message: "line $line_no: internal missing process '$name'" }
+            }
+            if key == "command" {
+                cfg.processes[idx].command = parse_string_array(value, line_no)?
+                cfg.processes[idx].command_seen = true
+            } else if key == "port" {
+                let p = parse_u64_value(value, line_no)?
+                if p < 1 || p > 65535 {
+                    fail biodome.core.Failure { message: "line $line_no: process '$name' port out of range" }
+                }
+                cfg.processes[idx].port = p
+                cfg.processes[idx].port_seen = true
+            } else if key == "health" {
+                let v = parse_string(value, line_no)?
+                if v.len() == 0 {
+                    fail biodome.core.Failure { message: "line $line_no: process '$name' health must not be empty" }
+                }
+                cfg.processes[idx].health = v
+            } else {
+                fail biodome.core.Failure { message: "line $line_no: unknown key '$key' in [processes.$name]" }
+            }
+        } else if root == "services" {
+            let idx = match find_service_index(cfg.services, name) {
+                .Some(index) => index,
+                .None => fail biodome.core.Failure { message: "line $line_no: internal missing service '$name'" },
+            }
+            if name == "postgres" {
+                if key == "port" {
+                    let p = parse_u64_value(value, line_no)?
+                    if p < 1 || p > 65535 {
+                        fail biodome.core.Failure { message: "line $line_no: service '$name' port out of range" }
+                    }
+                    cfg.services[idx].port = p
+                } else if key == "user" {
+                    let v = parse_string(value, line_no)?
+                    if !safe_lower_identifier(v) {
+                        fail biodome.core.Failure { message: "line $line_no: service 'postgres' user must be a safe lowercase identifier" }
+                    }
+                    cfg.services[idx].user = v
+                } else if key == "database" {
+                    let v = parse_string(value, line_no)?
+                    if !safe_lower_identifier(v) {
+                        fail biodome.core.Failure { message: "line $line_no: service 'postgres' database must be a safe lowercase identifier" }
+                    }
+                    cfg.services[idx].database = v
+                } else {
+                    fail biodome.core.Failure { message: "line $line_no: unknown key '$key' in [services.$name]" }
+                }
+            } else {
+                if key == "port" {
+                    let p = parse_u64_value(value, line_no)?
+                    if p < 1 || p > 65535 {
+                        fail biodome.core.Failure { message: "line $line_no: service '$name' port out of range" }
+                    }
+                    cfg.services[idx].port = p
+                } else {
+                    fail biodome.core.Failure { message: "line $line_no: unknown key '$key' in [services.$name]" }
+                }
+            }
+        } else if root == "profiles" {
+            fail biodome.core.Failure { message: "line $line_no: keys must be in [profiles.$name.env]" }
+        } else {
+            fail biodome.core.Failure { message: "line $line_no: unknown table key '$key'" }
+        }
+    } else if parts.len() == 3 && parts[0] == "profiles" && parts[2] == "env" {
+        let name = parts[1]
+        let v = parse_string(value, line_no)?
+        if find_profile_index(cfg.profiles, name) is .Some(idx) {
+            cfg.profiles[idx].env.push(EnvVar { key: key.clone(), value: v })
+        } else {
+            fail biodome.core.Failure { message: "line $line_no: internal missing profile '$name'" }
+        }
+    } else {
+        fail biodome.core.Failure { message: "line $line_no: unknown table" }
+    }
+}
+
+priv fn validate_config(cfg: Config) fails { biodome.core.Failure } {
+    if !cfg.schema_seen {
+        fail biodome.core.Failure { message: "missing required schema = 1" }
+    }
+    if cfg.schema != 1 {
+        fail biodome.core.Failure { message: "unsupported schema ${cfg.schema}" }
+    }
+    if !cfg.project_seen || cfg.project_name.len() == 0 {
+        fail biodome.core.Failure { message: "missing required [project] name" }
+    }
+    if !cfg.defaults_target_seen || cfg.defaults_target.len() == 0 {
+        fail biodome.core.Failure { message: "missing required [defaults] target" }
+    }
+    if cfg.targets.len() == 0 {
+        fail biodome.core.Failure { message: "at least one [targets.<name>] is required" }
+    }
+    if cfg.actions.len() == 0 {
+        fail biodome.core.Failure { message: "at least one [actions.<name>] is required" }
+    }
+    for t in cfg.targets {
+        if t.runtime.len() == 0 {
+            fail biodome.core.Failure { message: "target '${t.name}' is missing runtime" }
+        }
+        if t.runtime != "docker-compose" && t.runtime != "firecracker" {
+            fail biodome.core.Failure { message: "target '${t.name}' has unsupported runtime '${t.runtime}'" }
+        }
+    }
+    if find_target_index(cfg.targets, cfg.defaults_target) is .None {
+        fail biodome.core.Failure { message: "defaults.target references unknown target '${cfg.defaults_target}'" }
+    }
+    if cfg.defaults_profile_seen && find_profile_index(cfg.profiles, cfg.defaults_profile) is .None {
+        fail biodome.core.Failure { message: "defaults.profile references unknown profile '${cfg.defaults_profile}'" }
+    }
+    for a in cfg.actions {
+        if !a.command_seen {
+            fail biodome.core.Failure { message: "action '${a.name}' is missing command" }
+        }
+        if a.command.len() == 0 {
+            fail biodome.core.Failure { message: "action '${a.name}' command must not be empty" }
+        }
+        if a.profile_seen && find_profile_index(cfg.profiles, a.profile) is .None {
+            fail biodome.core.Failure { message: "action '${a.name}' references unknown profile '${a.profile}'" }
+        }
+        for required in a.requires_processes {
+            if find_process_index(cfg.processes, required) is .None {
+                fail biodome.core.Failure { message: "action '${a.name}' references unknown process '$required'" }
+            }
+        }
+    }
+    for r in cfg.recipes {
+        if !r.source_seen || r.source.len() == 0 {
+            fail biodome.core.Failure { message: "recipe '${r.name}' is missing source" }
+        }
+    }
+    for p in cfg.processes {
+        if !p.command_seen {
+            fail biodome.core.Failure { message: "process '${p.name}' is missing command" }
+        }
+        if p.command.len() == 0 {
+            fail biodome.core.Failure { message: "process '${p.name}' command must not be empty" }
+        }
+        if !p.port_seen {
+            fail biodome.core.Failure { message: "process '${p.name}' is missing port" }
+        }
+        if p.port < 1 || p.port > 65535 {
+            fail biodome.core.Failure { message: "process '${p.name}' port out of range" }
+        }
+    }
+}
+
+pub fn parse_config(text: str) -> Config fails { biodome.core.Failure } {
+    let cfg = new_config()
+    let lines = text.split("\n")
+    let i: u64 = 0
+    while i < lines.len() {
+        let line_no = i + 1
+        let stripped = strip_comment(lines[i])
+        if stripped.len() != 0 {
+            if stripped.byte(0) == '[' {
+                handle_table(mut cfg, stripped, line_no)?
+            } else {
+                let eq: u64 = 0
+                let has_eq = false
+                let j: u64 = 0
+                while j < stripped.len() {
+                    if stripped.byte(j) == '=' {
+                        eq = j
+                        has_eq = true
+                        break
+                    }
+                    j += 1
+                }
+                if !has_eq {
+                    fail biodome.core.Failure { message: "line $line_no: expected key = value" }
+                }
+                let key = stripped[0..eq].trim()
+                if !is_bare_key(key) {
+                    fail biodome.core.Failure { message: "line $line_no: malformed key '$key'" }
+                }
+                let value = stripped[(eq + 1)..].trim()
+                if value.len() == 0 {
+                    fail biodome.core.Failure { message: "line $line_no: missing value for '$key'" }
+                }
+                if value.byte(0) == '[' {
+                    while !array_complete(value) {
+                        if i + 1 >= lines.len() {
+                            fail biodome.core.Failure { message: "line $line_no: unterminated array for '$key'" }
+                        }
+                        i += 1
+                        let more = strip_comment(lines[i])
+                        value.push("\n")
+                        value.push(more)
+                    }
+                }
+                let canonical = if cfg.current_table.len() == 0 {
+                    key.clone()
+                } else {
+                    "${cfg.current_table}.$key"
+                }
+                if list_contains(cfg.keys, canonical) {
+                    fail biodome.core.Failure { message: "line $line_no: duplicate key '${canonical}'" }
+                }
+                cfg.keys.push(canonical)
+                handle_kv(mut cfg, key, value, line_no)?
+            }
+        }
+        i += 1
+    }
+    normalize_services(mut cfg)?
+    validate_config(cfg)?
+    validate_service_env_conflicts(cfg)?
+    validate_secret_collisions(cfg)?
+    let action_count = cfg.actions.len()
+    let ai: u64 = 0
+    while ai < action_count {
+        if cfg.actions[ai].result_seen {
+            let result_path = cfg.actions[ai].result.clone()
+            let present = false
+            let oi: u64 = 0
+            while oi < cfg.actions[ai].outputs.len() {
+                if cfg.actions[ai].outputs[oi] == result_path {
+                    present = true
+                }
+                oi += 1
+            }
+            if !present {
+                cfg.actions[ai].outputs.push(result_path)
+            }
+        }
+        ai += 1
+    }
+    cfg
+}

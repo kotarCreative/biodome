@@ -1,0 +1,2543 @@
+// Native Blood 0.0.19 environment lifecycle engine for Biodome.
+//
+// The engine delegates configuration resolution to the trusted sibling
+// `biodome resolve`, rendering to `biodome-render`, and Firecracker work to
+// `biodome-sandbox`. Docker Compose is driven directly through `docker
+// compose`; project code never runs on the host and no shell is used.
+
+namespace engine
+
+const DEFAULT_FILE: str = ".biodome/biodome.toml"
+const MAX_HELPER_OUTPUT: u64 = 8_388_608
+const MAX_ACTION_OUTPUT: u64 = 33_554_432
+const MAX_COPY_OUTPUT: u64 = 4_194_304
+const MAX_INPUT_BYTES: u64 = 65_536
+const MAX_INTENT_BYTES: u64 = 16_384
+const MAX_OUTPUT_PATH: u64 = 1024
+const MAX_OUTPUTS: u64 = 256
+const RESOLVE_TIMEOUT_NS: u64 = 60_000_000_000
+const RENDER_TIMEOUT_NS: u64 = 120_000_000_000
+const COPY_TIMEOUT_NS: u64 = 120_000_000_000
+const TIMEOUT_EXIT_CODE: u8 = 124
+const MAX_PARALLEL_JOBS: u64 = 8
+const MAX_PREPARE_OUTPUT: u64 = 33_554_432
+const MAX_PARALLEL_CAPTURE: u64 = 33_554_432
+
+struct Failure {
+    message: str
+}
+
+struct Parsed {
+    target: str
+    runtime: str
+    profile: str
+    action: str
+    command: Vec<str>
+    outputs: Vec<str>
+    requires_processes: Vec<str>
+    timeout: str
+    timeout_ns: u64
+    cleanup: str
+    intent: str
+    result: str
+    secrets: Vec<str>
+    input_json: str
+}
+
+struct Resolved {
+    raw_plan: std.bytes.Bytes
+    data: Parsed
+}
+
+struct Cli {
+    verb: str
+    target: str
+    target_set: bool
+    profile: str
+    profile_set: bool
+    file: str
+    action: str
+    action_set: bool
+    exec_command: Vec<str>
+    actions: Vec<str>
+    jobs: u64
+    jobs_set: bool
+    template: str
+    template_set: bool
+    forward_process: str
+    forward_port: u64
+    forward_port_set: bool
+}
+
+struct ParallelResult {
+    action: str
+    status: u8
+    duration_ms: u64
+}
+
+struct TemplateResult {
+    code: u8
+    path: str
+}
+
+struct PlanTemp {
+    path: str
+    dir: str
+}
+
+// ---------------------------------------------------------------- small output helpers
+
+priv fn out_bytes(bytes: [u8]) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(bytes)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+}
+
+priv fn err_bytes(bytes: [u8]) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_err_bytes(bytes)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+}
+
+priv fn err_line(message: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("biodome-engine: $message")
+}
+
+priv fn usage() -> str {
+    "usage:\n  biodome-engine build|up|status|down|prepare [TARGET] [--profile NAME] [--file FILE]\n  biodome-engine run ACTION [--target NAME] [--file FILE] [--profile NAME]\n  biodome-engine parallel ACTION... --target NAME --profile NAME [--file FILE] [--jobs N] [--template PATH]\n  biodome-engine forward PROCESS --target NAME [--profile NAME] [--file FILE] [--port HOST_PORT]\n  biodome-engine exec [--target NAME] [--file FILE] [--profile NAME] -- COMMAND...\n"
+}
+
+priv fn exit_status(exit: std.sys.Exit) -> u8 {
+    match exit {
+        .Code(code) => code,
+        .Signal(number) => {
+            let status: u64 = 128u64 + number.to_u64()
+            if status > 255u64 {
+                1u8
+            } else {
+                status.to_u8()
+            }
+        },
+        .Unknown => 1u8,
+    }
+}
+
+// ---------------------------------------------------------------- validation helpers
+
+priv fn has_control(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_option(raw: str, label: str) fails { Failure } {
+    if raw.len() == 0u64 {
+        fail Failure { message: "${label} must not be empty" }
+    }
+    if raw.len() > 1024u64 {
+        fail Failure { message: "${label} is too long" }
+    }
+    if raw.byte(0) == '-' {
+        fail Failure { message: "${label} must not start with '-'" }
+    }
+    if has_control(raw) {
+        fail Failure { message: "${label} must not contain control characters" }
+    }
+}
+
+priv fn validate_response_str(raw: str, label: str) fails { Failure } {
+    if raw.len() == 0u64 {
+        fail Failure { message: "resolve result ${label} must not be empty" }
+    }
+    if has_nul(raw) {
+        fail Failure { message: "resolve result ${label} must not contain NUL" }
+    }
+}
+
+priv fn validate_command(command: Vec<str>) fails { Failure } {
+    if command.len() == 0u64 {
+        fail Failure { message: "action command must not be empty" }
+    }
+    if command[0].len() == 0u64 {
+        fail Failure { message: "action command executable must not be empty" }
+    }
+    for arg in command {
+        if has_nul(arg) {
+            fail Failure { message: "action command arguments must not contain NUL" }
+        }
+    }
+}
+
+priv fn validate_output_path(path: str) fails { Failure } {
+    if path.len() == 0u64 || path.len() > MAX_OUTPUT_PATH {
+        fail Failure { message: "invalid output path length" }
+    }
+    if path.byte(0) == '/' || path.contains("\\") {
+        fail Failure { message: "output path must be a workspace-relative POSIX path" }
+    }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 32u8 || b == 127u8 {
+            fail Failure { message: "output path must not contain control characters" }
+        }
+    }
+    let parts = path.split("/")
+    for part in parts {
+        if part.len() == 0u64 || part == "." || part == ".." {
+            fail Failure { message: "output path must not contain empty, '.', or '..' segments" }
+        }
+    }
+}
+
+priv fn validate_outputs(outputs: Vec<str>) fails { Failure } {
+    if outputs.len() > MAX_OUTPUTS {
+        fail Failure { message: "too many action outputs" }
+    }
+    for path in outputs {
+        validate_output_path(path)?
+    }
+}
+
+priv fn parse_timeout_ns(raw: str) -> u64 fails { Failure } {
+    let s = raw.trim()
+    if s.len() < 2u64 {
+        fail Failure { message: "invalid timeout '$raw'" }
+    }
+    let digits_end: u64 = 0u64
+    let mult: u64 = 0u64
+    if s.ends_with("ms") {
+        digits_end = s.len() - 2u64
+        mult = 1_000_000u64
+    } else if s.ends_with("s") {
+        digits_end = s.len() - 1u64
+        mult = 1_000_000_000u64
+    } else if s.ends_with("m") {
+        digits_end = s.len() - 1u64
+        mult = 60_000_000_000u64
+    } else if s.ends_with("h") {
+        digits_end = s.len() - 1u64
+        mult = 3_600_000_000_000u64
+    } else {
+        fail Failure { message: "invalid timeout '$raw'" }
+    }
+    if digits_end == 0u64 {
+        fail Failure { message: "invalid timeout '$raw'" }
+    }
+    let value: u64 = 0u64
+    let i: u64 = 0u64
+    while i < digits_end {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            fail Failure { message: "invalid timeout '$raw'" }
+        }
+        let d: u64 = (b - '0').to_u64()
+        if value > (std.u64.MAX - d) / 10u64 {
+            fail Failure { message: "timeout is too large" }
+        }
+        value = value * 10u64 + d
+        i += 1u64
+    }
+    if value == 0u64 {
+        fail Failure { message: "timeout must be greater than zero" }
+    }
+    if value > std.u64.MAX / mult {
+        fail Failure { message: "timeout is too large" }
+    }
+    value * mult
+}
+
+// ---------------------------------------------------------------- JSON extraction
+
+priv fn field_str(root: std.json.DocNode, key: str) -> str fails { Failure } {
+    match root.get(key) {
+        .Some(node) => match node.as_str() {
+            .Some(value) => value,
+            .None => fail Failure { message: "resolve result field '$key' must be a string" },
+        },
+        .None => fail Failure { message: "resolve result is missing field '$key'" },
+    }
+}
+
+priv fn optional_field_str(root: std.json.DocNode, key: str, fallback: str) -> str fails { Failure } {
+    match root.get(key) {
+        .None => fallback,
+        .Some(node) => match node.as_str() {
+            .Some(value) => value,
+            .None => fail Failure { message: "resolve result field '$key' must be a string" },
+        },
+    }
+}
+
+priv fn optional_string_array(root: std.json.DocNode, key: str, fallback: Vec<str>) -> Vec<str> fails { Failure } {
+    match root.get(key) {
+        .None => fallback,
+        .Some(node) => {
+            if !node.is_array() {
+                fail Failure { message: "resolve result field '$key' must be an array of strings" }
+            }
+            let out: Vec<str> = []
+            let elems = node.elems()
+            while elems.next(node) is .Some(elem) {
+                let value = match elem.as_str() {
+                    .Some(v) => v,
+                    .None => fail Failure { message: "resolve result field '$key' must be an array of strings" },
+                }
+                out.push(value)
+            }
+            out
+        },
+    }
+}
+
+priv fn parse_range_u64(raw: str, label: str, lo: u64, hi: u64) -> u64 fails { Failure } {
+    let parsed = try {
+        std.num.parse_u64(raw.trim())?
+    } catch {
+        std.Malformed { .. } => fail Failure { message: "${label} must be an integer from $lo to $hi" },
+        std.Overflow { .. } => fail Failure { message: "${label} must be an integer from $lo to $hi" },
+    }
+    if parsed < lo || parsed > hi {
+        fail Failure { message: "${label} must be between $lo and $hi" }
+    }
+    parsed
+}
+
+priv fn valid_secret_name(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > 128u64 {
+        return false
+    }
+    let first = name.byte(0)
+    if !((first >= 'A' && first <= 'Z') || first == '_') {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < name.len() {
+        let b = name.byte(i)
+        if !((b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_') {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn reserved_secret_name(name: str) -> bool {
+    if name.starts_with("BIODOME_") || name.starts_with("BASH_FUNC_") {
+        return true
+    }
+    let reserved: Vec<str> = [
+        "PATH", "HOME", "USER", "LOGNAME", "SHELL", "ENV", "BASH_ENV", "IFS",
+        "PROMPT_COMMAND", "NODE_OPTIONS", "NODE_PATH", "PYTHONPATH",
+        "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "TMPDIR", "TMP",
+        "TEMP", "PWD", "DOCKER_HOST", "COMPOSE_FILE", "LC_ALL",
+        "XDG_RUNTIME_DIR", "MALLOC_CHECK_", "GLIBC_TUNABLES", "SSH_AUTH_SOCK",
+        "MICROVM_HOME",
+    ]
+    for item in reserved {
+        if name == item {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_secret_names(root: std.json.DocNode) -> Vec<str> fails { Failure } {
+    match root.get("secrets") {
+        .None => [],
+        .Some(node) => {
+            if !node.is_array() {
+                fail Failure { message: "resolve result field 'secrets' must be an array of names" }
+            }
+            let out: Vec<str> = []
+            let elems = node.elems()
+            while elems.next(node) is .Some(elem) {
+                let name = match elem.as_str() {
+                    .Some(value) => value,
+                    .None => fail Failure { message: "resolve result field 'secrets' must be an array of names" },
+                }
+                if out.len() >= 32u64 {
+                    fail Failure { message: "resolve result field 'secrets' contains too many names" }
+                }
+                if !valid_secret_name(name) {
+                    fail Failure { message: "resolve result field 'secrets' contains an invalid uppercase environment name" }
+                }
+                if reserved_secret_name(name) {
+                    fail Failure { message: "resolve result field 'secrets' contains a reserved runtime name" }
+                }
+                if out.contains(name.clone()) {
+                    fail Failure { message: "resolve result field 'secrets' contains a duplicate name" }
+                }
+                out.push(name)
+            }
+            out
+        },
+    }
+}
+
+priv fn direct_secret_allowed(name: str) -> bool needs { std.sys.Env } {
+    let allowed = match std.sys.Env.var("BIODOME_ALLOW_DIRECT_SECRETS") {
+        .Some(raw) => raw,
+        .None => "",
+    }
+    if allowed.len() == 0u64 {
+        return false
+    }
+    let entries = allowed.split(",")
+    for entry in entries {
+        let trimmed = entry.trim()
+        if trimmed.len() > 0u64 && trimmed == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn check_declared_secrets(res: Resolved) -> () needs { std.sys.Env } fails { Failure } {
+    for name in res.data.secrets {
+        if !direct_secret_allowed(name) {
+            fail Failure { message: "direct secret injection disabled for $name" }
+        }
+        match std.sys.Env.var(name) {
+            .Some(value) => {
+                if value.trim().len() == 0u64 {
+                    fail Failure { message: "required secret environment variable '$name' is empty" }
+                }
+            },
+            .None => fail Failure { message: "required secret environment variable '$name' is not set" },
+        }
+    }
+}
+
+priv fn input_json(root: std.json.DocNode) -> str fails { Failure } {
+    match root.get("input") {
+        .None => "{}",
+        .Some(node) => {
+            if !node.is_object() {
+                fail Failure { message: "resolve result field 'input' must be an object" }
+            }
+            let raw = node.raw_bytes()
+            let buf = std.bytes.Bytes.with_capacity(raw.len())
+            buf.push_bytes(raw)
+            let text = try {
+                std.bytes.Bytes.into_str(move buf)?
+            } catch {
+                std.Malformed { .. } => fail Failure { message: "resolve result field 'input' is not valid JSON text" },
+            }
+            if text.len() > MAX_INPUT_BYTES {
+                fail Failure { message: "resolve result field 'input' exceeds 64 KiB" }
+            }
+            text
+        },
+    }
+}
+
+priv fn parse_resolved_view(raw: [u8]) -> Parsed fails { Failure } {
+    let doc = try {
+        std.json.Doc.parse_bytes(raw)?
+    } catch {
+        std.json.Bad { .. } => fail Failure { message: "biodome resolve returned invalid JSON" },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail Failure { message: "biodome resolve result must be a JSON object" }
+    }
+    let target = field_str(root, "target")?
+    let runtime = field_str(root, "runtime")?
+    let profile = optional_field_str(root, "profile", "")?
+    let action = optional_field_str(root, "action", "")?
+    let command = optional_string_array(root, "command", [])?
+    let outputs = optional_string_array(root, "outputs", [])?
+    let requires_list = optional_string_array(root, "requires", [])?
+    let timeout = optional_field_str(root, "timeout", "10m")?
+    let cleanup = optional_field_str(root, "cleanup", "always")?
+    let intent = optional_field_str(root, "intent", "")?
+    let result = optional_field_str(root, "result", "")?
+    let secrets = parse_secret_names(root)?
+    let input = input_json(root)?
+    validate_response_str(target, "target")?
+    validate_response_str(runtime, "runtime")?
+    if has_nul(profile) {
+        fail Failure { message: "resolve result profile must not contain NUL" }
+    }
+    if has_nul(action) {
+        fail Failure { message: "resolve result action must not contain NUL" }
+    }
+    if has_nul(intent) {
+        fail Failure { message: "resolve result intent must not contain NUL" }
+    }
+    if intent.len() > MAX_INTENT_BYTES {
+        fail Failure { message: "resolve result intent exceeds 16 KiB" }
+    }
+    if result.len() > 0u64 {
+        validate_output_path(result)?
+        if !outputs.contains(result.clone()) {
+            outputs.push(result.clone())
+        }
+    }
+    for arg in command {
+        if has_nul(arg) {
+            fail Failure { message: "resolve result command must not contain NUL" }
+        }
+    }
+    let timeout_ns = parse_timeout_ns(timeout)?
+    if cleanup != "always" {
+        fail Failure { message: "disposable actions require cleanup = \"always\"" }
+    }
+    Parsed {
+        target: target,
+        runtime: runtime,
+        profile: profile,
+        action: action,
+        command: command,
+        outputs: outputs,
+        requires_processes: requires_list,
+        timeout: timeout,
+        timeout_ns: timeout_ns,
+        cleanup: cleanup,
+        intent: intent,
+        result: result,
+        secrets: secrets,
+        input_json: input,
+    }
+}
+
+// ---------------------------------------------------------------- filesystem and hashing
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+}
+
+priv fn ensure_dir(path: str) needs { std.sys.Fs } fails { Failure } {
+    if path.len() == 0u64 || path.byte(0) != '/' {
+        fail Failure { message: "internal: directory path must be absolute" }
+    }
+    if path == "/" {
+        return
+    }
+    let parts = path.split("/")
+    let cur = ""
+    for part in parts {
+        if part.len() > 0u64 {
+            let next = cur.clone()
+            next.push("/")
+            next.push(part)
+            if !path_exists(next) {
+                let created = try {
+                    std.sys.Fs.create_dir_mode(next, 0o700u32)?
+                    true
+                } catch {
+                    std.sys.IoError { kind: _, path: _ } => false,
+                }
+                if !created && !path_exists(next) {
+                    fail Failure { message: "cannot create directory '$next'" }
+                }
+            }
+            cur = next
+        }
+    }
+}
+
+priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let ignored = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+}
+
+priv fn hash_hex(parts: Vec<str>, bytes: u64) -> str {
+    let h = std.crypto.Sha256.new()
+    for part in parts {
+        let data = std.bytes.of_str(part)
+        h.update(data.view_of())
+        let sep = std.bytes.of_str("|")
+        h.update(sep.view_of())
+    }
+    let digest = h.finish()
+    let out = ""
+    std.enc.push_hex(mut out, digest, bytes)
+    out
+}
+
+priv fn sanitize_name(raw: str, max_len: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(max_len)
+    let last_dash = false
+    for i in 0..raw.len() {
+        if out.len() >= max_len {
+            break
+        }
+        let b = raw.byte(i)
+        let lower: u8 = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        let alnum = (lower >= 'a' && lower <= 'z') || (lower >= '0' && lower <= '9')
+        if alnum {
+            out.push_byte(lower)
+            last_dash = false
+        } else if !last_dash && out.len() > 0u64 {
+            out.push_byte('-')
+            last_dash = true
+        }
+    }
+    try {
+        std.bytes.Bytes.into_str(move out)?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn target_key(root: str, target: str, profile: str) -> str {
+    let hash = hash_hex(["biodome-engine-target-v1", root.clone(), target.clone(), profile.clone()], 12u64)
+    let target_part = {
+        let s = sanitize_name(target, 16u64)
+        if s.len() == 0u64 { "target" } else { s }
+    }
+    if profile.len() == 0u64 {
+        "${target_part}--default-${hash}"
+    } else {
+        let profile_part = {
+            let s = sanitize_name(profile, 12u64)
+            if s.len() == 0u64 { "profile" } else { s }
+        }
+        "${target_part}--profile--${profile_part}-${hash}"
+    }
+}
+
+priv fn persistent_project_name(root: str, target: str, profile: str) -> str {
+    let hash = hash_hex(["biodome-engine-project-v1", root.clone(), target.clone(), profile.clone()], 12u64)
+    let target_part = {
+        let s = sanitize_name(target, 8u64)
+        if s.len() == 0u64 { "target" } else { s }
+    }
+    "biodome-${target_part}-${hash}"
+}
+
+priv fn random_hex(n: u64) -> str needs { std.sys.Random } {
+    let bytes: Vec<u8> = try {
+        std.sys.Random.bytes(n)?
+    } catch {
+        std.os.Errno { code: _ } => [],
+    }
+    if bytes.len() == 0u64 {
+        "0"
+    } else {
+        std.enc.hex_str(bytes.view_of())
+    }
+}
+
+priv fn make_run_id() -> str needs { std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let now = std.sys.Clock.now()
+    let pid = std.sys.Process.pid()
+    let rand = random_hex(8u64)
+    "${now}-${pid}-${rand}"
+}
+
+priv fn create_unique_run_dir(runs_dir: str) -> (str, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { Failure } {
+    let attempt: u64 = 0u64
+    while attempt < 32u64 {
+        let run_id = make_run_id()
+        let candidate = std.path.join(runs_dir, run_id)
+        if !path_exists(candidate) {
+            let created = try {
+                std.sys.Fs.create_dir_mode(candidate, 0o700u32)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            if created {
+                return (run_id, candidate)
+            }
+        }
+        attempt += 1u64
+    }
+    fail Failure { message: "cannot allocate a unique run directory" }
+}
+
+priv fn unique_temp_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { Failure } {
+    let attempt: u64 = 0u64
+    while attempt < 32u64 {
+        let base = std.sys.temp_dir()
+        let name = "biodome-engine-${make_run_id()}-${attempt}"
+        let candidate = std.path.join(base, name)
+        if !path_exists(candidate) {
+            let created = try {
+                std.sys.Fs.create_dir_mode(candidate, 0o700u32)?
+                true
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => false,
+            }
+            if created {
+                return candidate
+            }
+        }
+        attempt += 1u64
+    }
+    fail Failure { message: "cannot allocate a private temporary directory" }
+}
+
+priv fn write_private_plan(raw_plan: std.bytes.Bytes) -> PlanTemp needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { Failure } {
+    let dir = unique_temp_dir()?
+    let path = std.path.join(dir, "plan.json")
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(path),
+            std.sys.OpenHow.CreateNew,
+            0o600u32,
+        )?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            remove_tree_quiet(dir)
+            fail Failure { message: "cannot create private plan file" }
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let wrote = try {
+        std.sys.Fs.write_all(fd, raw_plan.view_of())?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !wrote {
+        remove_tree_quiet(dir)
+        fail Failure { message: "cannot write private plan file" }
+    }
+    PlanTemp { path: path, dir: dir }
+}
+
+// ---------------------------------------------------------------- process helpers
+
+priv fn make_command(argv: Vec<str>, cwd: str, timeout_ns: u64) -> std.sys.Command {
+    let cmd = std.sys.command(argv[0].clone())
+    let i: u64 = 1u64
+    while i < argv.len() {
+        std.sys.arg(mut cmd, argv[i].clone())
+        i += 1u64
+    }
+    if cwd.len() > 0u64 {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    if timeout_ns > 0u64 {
+        std.sys.timeout(mut cmd, timeout_ns)
+    }
+    cmd
+}
+
+priv fn run_capture(argv: Vec<str>, cwd: str, timeout_ns: u64, limit: u64) -> std.sys.BytesOutput needs { std.sys.Process } fails { Failure } {
+    if argv.len() == 0u64 {
+        fail Failure { message: "internal: empty command" }
+    }
+    let program = argv[0].clone()
+    let cmd = make_command(argv, cwd, timeout_ns)
+    try {
+        std.sys.run_bytes(cmd, limit)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => fail Failure { message: "cannot execute '$program': ${kind.message()}" },
+    }
+}
+
+priv fn run_inherit(argv: Vec<str>, cwd: str) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    if argv.len() == 0u64 {
+        err_line("internal: empty command")
+        return 1u8
+    }
+    let program = argv[0].clone()
+    let cmd = make_command(argv, cwd, 0u64)
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, options)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            err_line("cannot execute '$program'")
+            return 1u8
+        },
+    }
+    let exit = try {
+        move child.wait()?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            err_line("failed waiting for '$program'")
+            return 1u8
+        },
+    }
+    exit_status(exit)
+}
+
+priv fn close_signal_watcher_quiet(move watcher: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let ignored = try {
+        std.sys.Signals.close(move watcher)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+}
+
+priv fn signal_exit_code(number: i32) -> u8 {
+    let code: u64 = 128u64 + number.to_u64()
+    if code > 255u64 {
+        1u8
+    } else {
+        code.to_u8()
+    }
+}
+
+priv fn run_inherit_interruptible(argv: Vec<str>, cwd: str) -> u8 needs {
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Signals,
+    std.sys.Clock,
+} fails { Failure } {
+    if argv.len() == 0u64 {
+        fail Failure { message: "internal: empty command" }
+    }
+    let program = argv[0].clone()
+    let cmd = make_command(argv, cwd, 0u64)
+    let signals: Vec<std.sys.Signal> = [
+        std.sys.Signal.Int,
+        std.sys.Signal.Term,
+        std.sys.Signal.Hup,
+        std.sys.Signal.Quit,
+    ]
+    let watcher: std.sys.SignalWatcher = try {
+        std.sys.Signals.open(signals)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => fail Failure { message: "cannot watch termination signals: ${kind.message()}" },
+    }
+    defer close_signal_watcher_quiet(move watcher)
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, options)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => fail Failure { message: "cannot execute '$program': ${kind.message()}" },
+    }
+    let child_pid = child.pid()
+    let first_signal: Option<i32> = .None
+    let kill_deadline: u64 = 0u64
+    let killed = false
+    let exit_value: Option<std.sys.Exit> = .None
+    while exit_value is .None {
+        let signal_opt: Option<std.sys.Signal> = try {
+            std.sys.Signals.wait(watcher, .Some(50_000_000u64))?
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .None,
+        }
+        if signal_opt is .Some(sig) {
+            let number = sig.number()
+            if first_signal is .None {
+                first_signal = .Some(number)
+                kill_deadline = std.sys.Clock.now() + 5_000_000_000u64
+            }
+            let _ = try {
+                std.sys.Process.kill(child_pid.to_u64(), number)?
+                true
+            } catch {
+                std.os.Errno { code: _ } => false,
+            }
+        }
+        if first_signal is .Some(_) && !killed && std.sys.Clock.now() >= kill_deadline {
+            let _ = try {
+                std.sys.Process.kill(child_pid.to_u64(), 9)?
+                true
+            } catch {
+                std.os.Errno { code: _ } => false,
+            }
+            killed = true
+        }
+        let maybe_exit: Option<std.sys.Exit> = .None
+        let wait_error: Option<str> = .None
+        try {
+            maybe_exit = child.try_wait()?
+        } catch {
+            std.sys.IoError { kind, path: _ } => {
+                wait_error = .Some(kind.message())
+            },
+        }
+        if wait_error is .Some(message) {
+            move child.abort()
+            fail Failure { message: "failed waiting for '$program': ${message}" }
+        }
+        if maybe_exit is .Some(ex) {
+            exit_value = .Some(ex)
+        }
+    }
+    let closed = try {
+        move child.close()?
+    } catch {
+        std.sys.IoError { kind, path: _ } => fail Failure { message: "failed closing '$program': ${kind.message()}" },
+    }
+    let _ = closed
+    match first_signal {
+        .Some(number) => signal_exit_code(number),
+        .None => {
+            let final_exit = match exit_value {
+                .Some(ex) => ex,
+                .None => std.sys.Exit.Unknown,
+            }
+            exit_status(final_exit)
+        },
+    }
+}
+
+priv fn helper_path(name: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    let self_path = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Failure { message: "cannot determine executable path" },
+    }
+    let parent = try {
+        std.path.parent(self_path)?
+    } catch {
+        std.NotFound {} => fail Failure { message: "cannot determine engine directory" },
+    }
+    if parent.len() == 0u64 {
+        fail Failure { message: "cannot determine engine directory" }
+    }
+    let candidate = std.path.join(parent, name)
+    if !path_exists(candidate) {
+        fail Failure { message: "required sibling helper '$name' was not found beside the engine" }
+    }
+    candidate
+}
+
+// ---------------------------------------------------------------- resolution and rendering
+
+priv fn resolve_plan(file_abs: str, root: str, cli: Cli, action_set: bool) -> Resolved needs {
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+} fails { Failure } {
+    let resolver = helper_path("biodome")?
+    let argv: Vec<str> = [resolver.clone(), "resolve", file_abs.clone()]
+    if cli.target_set {
+        argv.push("--target")
+        argv.push(cli.target.clone())
+    }
+    if cli.profile_set {
+        argv.push("--profile")
+        argv.push(cli.profile.clone())
+    }
+    if action_set {
+        argv.push("--action")
+        argv.push(cli.action.clone())
+    }
+    let out = run_capture(argv, root, RESOLVE_TIMEOUT_NS, MAX_HELPER_OUTPUT)?
+    let code = exit_status(out.status)
+    let timed_out = out.timed_out
+    let truncated = out.truncated
+    if timed_out || code != 0u8 || truncated {
+        let _ = out_bytes(out.stdout.view_of())
+        let _ = err_bytes(out.stderr.view_of())
+        if timed_out {
+            fail Failure { message: "biodome resolve timed out" }
+        }
+        if truncated {
+            fail Failure { message: "biodome resolve output exceeded capture limit" }
+        }
+        fail Failure { message: "biodome resolve failed with exit code $code" }
+    }
+    let plan_bytes = std.bytes.Bytes.from_vec(move out.stdout)
+    let parsed = parse_resolved_view(plan_bytes.view_of())?
+    Resolved { raw_plan: plan_bytes, data: parsed }
+}
+
+priv fn render_plan(renderer: str, plan_path: str, root: str, render_dir: str) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+} fails { Failure } {
+    ensure_dir(render_dir)?
+    let argv: Vec<str> = [renderer.clone(), plan_path.clone(), root.clone(), render_dir.clone()]
+    let out = run_capture(argv, root, RENDER_TIMEOUT_NS, MAX_HELPER_OUTPUT)?
+    let code = exit_status(out.status)
+    let timed_out = out.timed_out
+    let truncated = out.truncated
+    let _ = out_bytes(out.stdout.view_of())
+    let _ = err_bytes(out.stderr.view_of())
+    if timed_out {
+        fail Failure { message: "biodome-render timed out" }
+    }
+    if truncated {
+        fail Failure { message: "biodome-render output exceeded capture limit" }
+    }
+    if code != 0u8 {
+        return code
+    }
+    let compose = std.path.join(render_dir, "compose.yaml")
+    let dockerfile = std.path.join(render_dir, "Dockerfile")
+    if !path_exists(compose) {
+        fail Failure { message: "biodome-render did not produce compose.yaml" }
+    }
+    if !path_exists(dockerfile) {
+        fail Failure { message: "biodome-render did not produce Dockerfile" }
+    }
+    0u8
+}
+
+// ---------------------------------------------------------------- docker compose helpers
+
+priv fn compose_argv(project: str, compose_path: str, subcommand: Vec<str>) -> Vec<str> {
+    let argv: Vec<str> = []
+    argv.push("docker")
+    argv.push("compose")
+    argv.push("-p")
+    argv.push(project.clone())
+    argv.push("-f")
+    argv.push(compose_path.clone())
+    for item in subcommand {
+        argv.push(item.clone())
+    }
+    argv
+}
+
+priv fn compose_inherit(project: str, compose_path: str, cwd: str, subcommand: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let argv = compose_argv(project, compose_path, subcommand)
+    run_inherit(argv, cwd)
+}
+
+priv fn outputs_json(outputs: Vec<str>) -> str {
+    let writer = std.json.Writer.new()
+    writer.begin_array()
+    for item in outputs {
+        writer.str(item)
+    }
+    writer.end_array()
+    writer.finish()
+}
+
+priv fn action_exec_args(project: str, compose_path: str, res: Resolved, run_id: str) -> Vec<str> {
+    let sub: Vec<str> = ["exec", "-T"]
+    sub.push("-e")
+    sub.push("BIODOME_ACTION_INPUT=${res.data.input_json}")
+    sub.push("-e")
+    sub.push("BIODOME_ACTION_OUTPUTS=${outputs_json(res.data.outputs)}")
+    sub.push("-e")
+    sub.push("BIODOME_PROFILE=${res.data.profile}")
+    sub.push("-e")
+    sub.push("BIODOME_ACTION_NAME=${res.data.action}")
+    sub.push("-e")
+    sub.push("BIODOME_ACTION_INTENT=${res.data.intent}")
+    sub.push("-e")
+    let result_guest = if res.data.result.len() > 0u64 {
+        "/workspace/${res.data.result}"
+    } else {
+        ""
+    }
+    sub.push("BIODOME_ACTION_RESULT=${result_guest}")
+    sub.push("-e")
+    sub.push("BIODOME_RUN_ID=${run_id}")
+    sub.push("-e")
+    sub.push("BIODOME_WORKSPACE=/workspace")
+    for secret in res.data.secrets {
+        sub.push("-e")
+        sub.push(secret.clone())
+    }
+    sub.push("workspace")
+    for arg in res.data.command {
+        sub.push(arg.clone())
+    }
+    compose_argv(project, compose_path, sub)
+}
+
+priv fn execute_action(project: str, compose_path: str, cwd: str, res: Resolved, run_id: str) -> u8 needs {
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    let argv = action_exec_args(project, compose_path, res, run_id)
+    let out = try {
+        let cmd = make_command(argv, cwd, res.data.timeout_ns)
+        std.sys.run_bytes(cmd, MAX_ACTION_OUTPUT)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            if kind is std.sys.IoKind.TimedOut {
+                err_line("action '${res.data.action}' timed out after ${res.data.timeout}")
+                return TIMEOUT_EXIT_CODE
+            }
+            err_line("cannot execute action command: ${kind.message()}")
+            return 1u8
+        },
+    }
+    let timed_out = out.timed_out
+    let truncated = out.truncated
+    let code = if timed_out {
+        TIMEOUT_EXIT_CODE
+    } else {
+        exit_status(out.status)
+    }
+    let _ = out_bytes(out.stdout.view_of())
+    let _ = err_bytes(out.stderr.view_of())
+    if timed_out {
+        err_line("action '${res.data.action}' timed out after ${res.data.timeout}")
+    }
+    if truncated {
+        err_line("action output exceeded the capture limit and was truncated")
+    }
+    code
+}
+
+priv fn collect_outputs(project: str, compose_path: str, cwd: str, artifacts_dir: str, outputs: Vec<str>) -> bool needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    if outputs.len() == 0u64 {
+        return true
+    }
+    let prepared = try {
+        ensure_dir(artifacts_dir)?
+        true
+    } catch {
+        Failure { message } => {
+            err_line(message)
+            false
+        },
+    }
+    if !prepared {
+        return false
+    }
+    let all_ok = true
+    for rel in outputs {
+        let dest = std.path.join(artifacts_dir, rel)
+        let parent = try {
+            std.path.parent(dest)?
+        } catch {
+            std.NotFound {} => "",
+        }
+        let parent_ok = if parent.len() > 0u64 {
+            try {
+                ensure_dir(parent)?
+                true
+            } catch {
+                Failure { message } => {
+                    err_line(message)
+                    false
+                },
+            }
+        } else {
+            true
+        }
+        if !parent_ok {
+            all_ok = false
+        } else {
+            let argv: Vec<str> = [
+                "docker",
+                "compose",
+                "-p",
+                project.clone(),
+                "-f",
+                compose_path.clone(),
+                "cp",
+                "workspace:/workspace/${rel}",
+                dest.clone(),
+            ]
+            let copied = try {
+                let out = run_capture(argv, cwd, COPY_TIMEOUT_NS, MAX_COPY_OUTPUT)?
+                let code = exit_status(out.status)
+                let timed_out = out.timed_out
+                let ok = code == 0u8 && !timed_out
+                if !ok {
+                    let _ = err_bytes(out.stderr.view_of())
+                    if timed_out {
+                        err_line("timed out collecting output '$rel'")
+                    } else {
+                        err_line("failed to collect output '$rel' (exit code $code)")
+                    }
+                }
+                ok
+            } catch {
+                Failure { message } => {
+                    err_line(message)
+                    err_line("failed to collect output '$rel'")
+                    false
+                },
+            }
+            if !copied {
+                all_ok = false
+            }
+        }
+    }
+    all_ok
+}
+
+struct ResultValidation {
+    exit_code: u8
+    result_json: Option<str>
+    result_error: Option<str>
+}
+
+priv fn validate_action_result(
+    res: Resolved,
+    artifacts_dir: str,
+    run_id: str,
+    primary: u8,
+) -> ResultValidation needs { std.sys.Fs, std.sys.Stdio } {
+    let code = primary
+    let result_json: Option<str> = .None
+    let result_error: Option<str> = .None
+    if res.data.result.len() > 0u64 {
+        let local_path = std.path.join(artifacts_dir.clone(), res.data.result.clone())
+        try {
+            let parsed = engine.results.read_action_result(
+                local_path,
+                artifacts_dir.clone(),
+                run_id.clone(),
+            )?
+            result_json = .Some(parsed)
+        } catch {
+            engine.results.ResultFailure { message } => {
+                result_error = .Some(message.clone())
+                err_line("invalid action result '${res.data.result}': ${message}")
+                if code == 0u8 {
+                    code = 1u8
+                }
+            },
+        }
+    }
+    ResultValidation {
+        exit_code: code,
+        result_json: result_json,
+        result_error: result_error,
+    }
+}
+
+priv fn receipt_outputs(res: Resolved) -> Vec<str> {
+    let outputs = res.data.outputs.clone()
+    if res.data.result.len() > 0u64 && !outputs.contains(res.data.result.clone()) {
+        outputs.push(res.data.result.clone())
+    }
+    outputs
+}
+
+priv fn persist_action_receipt(
+    res: Resolved,
+    target_root: str,
+    artifacts_dir: str,
+    run_id: str,
+    exit_code: u8,
+    duration_ms: u64,
+    result_json: Option<str>,
+    result_error: Option<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let code = exit_code
+    let receipts_dir = std.path.join(target_root.clone(), "receipts")
+    let ready = try {
+        ensure_dir(receipts_dir.clone())?
+        true
+    } catch {
+        Failure { message } => {
+            err_line(message)
+            false
+        },
+    }
+    if !ready {
+        if code == 0u8 {
+            return 1u8
+        }
+        return code
+    }
+    let receipt_path = std.path.join(receipts_dir, "${run_id}.json")
+    let outputs = engine.results.collect_output_metadata(
+        artifacts_dir.clone(),
+        receipt_outputs(res),
+    )
+    let wrote = try {
+        engine.results.write_action_receipt(
+            receipt_path,
+            engine.results.ActionReceipt {
+                run_id: run_id.clone(),
+                action: res.data.action.clone(),
+                target: res.data.target.clone(),
+                profile: res.data.profile.clone(),
+                exit_code: code,
+                duration_ms: duration_ms,
+                artifact_dir: artifacts_dir.clone(),
+                outputs: outputs,
+                result_json: result_json.clone(),
+                result_error: result_error.clone(),
+            },
+        )?
+        true
+    } catch {
+        engine.results.ResultFailure { message } => {
+            err_line("cannot write action receipt: ${message}")
+            false
+        },
+    }
+    if !wrote && code == 0u8 {
+        1u8
+    } else {
+        code
+    }
+}
+
+priv fn docker_run(res: Resolved, root: str, action: str) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Failure } {
+    if res.data.runtime != "docker-compose" {
+        fail Failure { message: "internal: docker run requested for runtime '${res.data.runtime}'" }
+    }
+    if res.data.action.len() == 0u64 || res.data.action != action {
+        fail Failure { message: "biodome resolve returned action '${res.data.action}' for requested action '$action'" }
+    }
+    validate_command(res.data.command)?
+    validate_outputs(res.data.outputs)?
+
+    let started_ns = std.sys.Clock.now()
+    let key = target_key(root, res.data.target, res.data.profile)
+    let target_root = std.path.join(std.path.join(root, ".biodome-build"), std.path.join("targets", key))
+    let runs_dir = std.path.join(target_root, "runs")
+    let artifacts_base = std.path.join(target_root, "artifacts")
+    ensure_dir(runs_dir)?
+    ensure_dir(artifacts_base)?
+    let allocated = create_unique_run_dir(runs_dir)?
+    let (run_id, run_dir) = allocated
+    defer remove_tree_quiet(run_dir)
+    let render_dir = std.path.join(run_dir.clone(), "render")
+    let artifacts_dir = std.path.join(artifacts_base, run_id)
+    let renderer = helper_path("biodome-render")?
+    let plan_temp = write_private_plan(res.raw_plan)?
+    defer remove_tree_quiet(plan_temp.dir)
+    let render_code = render_plan(renderer, plan_temp.path, root, render_dir)?
+    remove_tree_quiet(plan_temp.dir)
+    if render_code != 0u8 {
+        return render_code
+    }
+    let compose_path = std.path.join(render_dir, "compose.yaml")
+    let base_hash = hash_hex(["biodome-engine-run-project-v1", root.clone(), res.data.target.clone(), res.data.profile.clone(), run_id.clone()], 16u64)
+    let project = "biodome-r-${base_hash}"
+
+    let primary: u8 = 0u8
+    let build_code = compose_inherit(project, compose_path, render_dir, ["build"])
+    if build_code != 0u8 {
+        primary = build_code
+    }
+    if primary == 0u8 {
+        let up_code = compose_inherit(project, compose_path, render_dir, ["up", "-d", "--no-build", "--wait"])
+        if up_code != 0u8 {
+            primary = up_code
+        }
+    }
+    if primary == 0u8 {
+        primary = execute_action(project, compose_path, render_dir, res, run_id)
+        let collected = collect_outputs(project, compose_path, render_dir, artifacts_dir, res.data.outputs)
+        if primary == 0u8 && !collected {
+            primary = 1u8
+        }
+    }
+    let down_code = compose_inherit(project, compose_path, render_dir, ["down", "--volumes", "--remove-orphans", "--rmi", "all"])
+    if down_code != 0u8 {
+        err_line("failed to clean up isolated compose project '$project'")
+        if primary == 0u8 {
+            primary = 1u8
+        }
+    }
+    let validated = validate_action_result(res, artifacts_dir.clone(), run_id.clone(), primary)
+    let duration_ms = (std.sys.Clock.now() - started_ns) / 1_000_000u64
+    persist_action_receipt(
+        res,
+        target_root,
+        artifacts_dir,
+        run_id,
+        validated.exit_code,
+        duration_ms,
+        validated.result_json,
+        validated.result_error,
+    )
+}
+
+// ---------------------------------------------------------------- firecracker dispatch
+
+priv fn firecracker_dispatch(verb: str, res: Resolved, root: str) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Failure } {
+    if verb != "build" && verb != "prepare" && verb != "run" {
+        fail Failure { message: "runtime 'firecracker' does not support '$verb' in this helper" }
+    }
+    if verb == "run" {
+        validate_command(res.data.command)?
+        validate_outputs(res.data.outputs)?
+        if res.data.result.len() > 0u64 {
+            validate_output_path(res.data.result)?
+        }
+    }
+    let sandbox = helper_path("biodome-sandbox")?
+    let plan_temp = write_private_plan(res.raw_plan)?
+    defer remove_tree_quiet(plan_temp.dir)
+    let key = target_key(root, res.data.target, res.data.profile)
+    let target_root = std.path.join(std.path.join(root, ".biodome-build"), std.path.join("targets", key))
+    let runs_dir = std.path.join(target_root, "runs")
+    ensure_dir(runs_dir)?
+    let allocated = create_unique_run_dir(runs_dir)?
+    let (run_id, output_dir) = allocated
+    let argv: Vec<str> = [sandbox.clone(), verb.clone(), plan_temp.path.clone(), root.clone(), output_dir.clone()]
+    let started_ns = std.sys.Clock.now()
+    let code = run_inherit(argv, root)
+    remove_tree_quiet(plan_temp.dir)
+    if verb != "run" {
+        return code
+    }
+    let artifacts_dir = std.path.join(output_dir.clone(), "artifacts")
+    let validated = validate_action_result(res, artifacts_dir.clone(), run_id.clone(), code)
+    let duration_ms = (std.sys.Clock.now() - started_ns) / 1_000_000u64
+    persist_action_receipt(
+        res,
+        target_root,
+        artifacts_dir,
+        run_id,
+        validated.exit_code,
+        duration_ms,
+        validated.result_json,
+        validated.result_error,
+    )
+}
+
+priv fn firecracker_lifecycle(cli: Cli, res: Resolved, root: str) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Signals,
+} fails { Failure } {
+    if cli.verb != "up" && cli.verb != "status" && cli.verb != "down" &&
+        cli.verb != "exec" && cli.verb != "forward" {
+        fail Failure { message: "runtime 'firecracker' does not support '${cli.verb}' in this helper" }
+    }
+    let sandbox = helper_path("biodome-sandbox")?
+    let key = target_key(root, res.data.target, res.data.profile)
+    let target_root = std.path.join(std.path.join(root, ".biodome-build"), std.path.join("targets", key))
+    let output_dir = std.path.join(target_root, "engine")
+    ensure_dir(target_root)?
+    ensure_dir(output_dir)?
+    let plan_temp = write_private_plan(res.raw_plan)?
+    defer remove_tree_quiet(plan_temp.dir)
+    let argv: Vec<str> = [
+        sandbox.clone(),
+        cli.verb.clone(),
+        plan_temp.path.clone(),
+        root.clone(),
+        output_dir.clone(),
+    ]
+    if cli.verb == "exec" {
+        argv.push("--")
+        for arg in cli.exec_command {
+            argv.push(arg.clone())
+        }
+    } else if cli.verb == "forward" {
+        argv.push("--")
+        argv.push(cli.forward_process.clone())
+        if cli.forward_port_set {
+            let port_text = ""
+            std.text.push_u64(mut port_text, cli.forward_port)
+            argv.push(port_text)
+        }
+    }
+    let code = if cli.verb == "forward" {
+        run_inherit_interruptible(argv, root)?
+    } else {
+        run_inherit(argv, root)
+    }
+    remove_tree_quiet(plan_temp.dir)
+    code
+}
+
+// ---------------------------------------------------------------- parallel actions
+
+priv fn validate_template_path(raw: str, label: str) -> str fails { Failure } {
+    if raw.len() == 0u64 || raw.len() > 4096u64 {
+        fail Failure { message: "${label} must be a non-empty absolute path" }
+    }
+    if has_nul(raw) || has_control(raw) {
+        fail Failure { message: "${label} must not contain control characters" }
+    }
+    if !raw.starts_with("/") {
+        fail Failure { message: "${label} must be an absolute path" }
+    }
+    let normalized = std.path.normalize(raw)
+    if normalized.len() == 0u64 || !normalized.starts_with("/") || normalized == "/" {
+        fail Failure { message: "${label} must be a safe absolute directory path" }
+    }
+    if has_nul(normalized) || has_control(normalized) {
+        fail Failure { message: "${label} must not contain control characters" }
+    }
+    normalized
+}
+
+priv fn template_from_stdout(stdout: [u8]) -> Option<str> {
+    let text = try {
+        std.bytes.to_str(stdout)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let lines = text.split("\n")
+    let i = lines.len()
+    while i > 0u64 {
+        i -= 1u64
+        let line = lines[i].trim()
+        if line.len() > 0u64 {
+            if line.starts_with("BIODOME_TEMPLATE=") {
+                let value = line[17u64..].trim()
+                if value.len() > 0u64 {
+                    return .Some(value.clone())
+                }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn json_value_equal(a: std.json.DocNode, b: std.json.DocNode) -> bool {
+    if a.is_null() && b.is_null() {
+        return true
+    }
+    if a.is_bool() && b.is_bool() {
+        let av = match a.as_bool() {
+            .Some(v) => v,
+            .None => return false,
+        }
+        let bv = match b.as_bool() {
+            .Some(v) => v,
+            .None => return false,
+        }
+        return av == bv
+    }
+    if a.is_str() && b.is_str() {
+        let av = match a.as_str() {
+            .Some(v) => v,
+            .None => return false,
+        }
+        let bv = match b.as_str() {
+            .Some(v) => v,
+            .None => return false,
+        }
+        return av == bv
+    }
+    if a.is_number() && b.is_number() {
+        let au = a.as_u64()
+        let bu = b.as_u64()
+        if au is .Some(av) {
+            if bu is .Some(bv) {
+                return av == bv
+            }
+        }
+        let ai = a.as_i64()
+        let bi = b.as_i64()
+        if ai is .Some(av) {
+            if bi is .Some(bv) {
+                return av == bv
+            }
+        }
+        let af = a.as_f64()
+        let bf = b.as_f64()
+        if af is .Some(av) {
+            if bf is .Some(bv) {
+                return av == bv
+            }
+        }
+        return false
+    }
+    if a.is_array() && b.is_array() {
+        if a.len() != b.len() {
+            return false
+        }
+        let ea = a.elems()
+        let eb = b.elems()
+        while ea.next(a) is .Some(x) {
+            let y = match eb.next(b) {
+                .Some(v) => v,
+                .None => return false,
+            }
+            if !json_value_equal(x, y) {
+                return false
+            }
+        }
+        return eb.next(b) is .None
+    }
+    if a.is_object() && b.is_object() {
+        if a.len() != b.len() {
+            return false
+        }
+        let fields = a.fields()
+        while fields.next(a) is .Some(field) {
+            let key = field.key_str()
+            let other = match b.get(key) {
+                .Some(v) => v,
+                .None => return false,
+            }
+            if !json_value_equal(field.value, other) {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn parallel_plan_compatible(first_raw: [u8], other_raw: [u8]) -> bool {
+    let first_doc = try {
+        std.json.Doc.parse_bytes(first_raw)?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    let other_doc = try {
+        std.json.Doc.parse_bytes(other_raw)?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    let a = first_doc.root()
+    let b = other_doc.root()
+    let keys: Vec<str> = ["target", "runtime", "profile", "env", "recipes", "processes"]
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let key = keys[i].clone()
+        let maybe_a = a.get(key.clone())
+        let maybe_b = b.get(key.clone())
+        match maybe_a {
+            .Some(na) => match maybe_b {
+                .Some(nb) => {
+                    if !json_value_equal(na, nb) {
+                        return false
+                    }
+                },
+                .None => return false,
+            },
+            .None => match maybe_b {
+                .None => {},
+                .Some(_) => return false,
+            },
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn env_with_template(template: str) -> std.sys.EnvMap needs { std.sys.Env } fails { Failure } {
+    let env = std.sys.Env.snapshot()
+    try {
+        std.sys.EnvMap.set(move env, "BIODOME_TEMPLATE", template.clone())?
+    } catch {
+        std.Malformed { at: _ } => fail Failure { message: "cannot construct child environment" },
+    }
+}
+
+priv fn make_batch_command(argv: Vec<str>, cwd: str, template: str) -> std.sys.RawCommand needs { std.sys.Env } fails { Failure } {
+    let raw_argv: Vec<std.bytes.Bytes> = []
+    for arg in argv {
+        let item = std.bytes.Bytes.with_capacity(arg.len())
+        item.push_str(arg)
+        raw_argv.push(item)
+    }
+    let cmd = std.sys.RawCommand.new(move raw_argv)
+    if cwd.len() > 0u64 {
+        std.sys.RawCommand.in_dir(mut cmd, cwd)
+    }
+    cmd.env = .Some(env_with_template(template)?)
+    cmd
+}
+
+priv fn ensure_parallel_template(cli: Cli, root: str) -> TemplateResult needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Env,
+} fails { Failure } {
+    if cli.template_set {
+        let path = validate_template_path(cli.template.clone(), "--template")?
+        return TemplateResult { code: 0u8, path: path }
+    }
+    match std.sys.Env.var("BIODOME_TEMPLATE") {
+        .Some(raw) => {
+            if raw.len() > 0u64 {
+                let path = validate_template_path(raw, "BIODOME_TEMPLATE")?
+                return TemplateResult { code: 0u8, path: path }
+            }
+        },
+        .None => {},
+    }
+    let biodome = helper_path("biodome")?
+    let argv: Vec<str> = [
+        biodome.clone(),
+        "prepare",
+        cli.target.clone(),
+        "--profile",
+        cli.profile.clone(),
+        "--file",
+        cli.file.clone(),
+    ]
+    let out = run_capture(argv, root, 0u64, MAX_PREPARE_OUTPUT)?
+    let code = exit_status(out.status)
+    if out.truncated {
+        fail Failure { message: "biodome prepare output exceeded capture limit" }
+    }
+    if code != 0u8 {
+        let _ = err_bytes(out.stdout.view_of())
+        let _ = err_bytes(out.stderr.view_of())
+        return TemplateResult { code: code, path: "" }
+    }
+    let parsed_template: Option<str> = template_from_stdout(out.stdout.view_of())
+    let raw_template = match parsed_template {
+        .Some(v) => v,
+        .None => fail Failure { message: "biodome prepare did not report BIODOME_TEMPLATE=/absolute/path as its final stdout line" },
+    }
+    let path = validate_template_path(raw_template, "BIODOME_TEMPLATE")?
+    let _ = err_bytes(out.stderr.view_of())
+    TemplateResult { code: 0u8, path: path }
+}
+
+priv fn action_cli(cli: Cli, action: str) -> Cli {
+    Cli {
+        verb: "parallel",
+        target: cli.target.clone(),
+        target_set: cli.target_set,
+        profile: cli.profile.clone(),
+        profile_set: cli.profile_set,
+        file: cli.file.clone(),
+        action: action.clone(),
+        action_set: true,
+        exec_command: [],
+        actions: [],
+        jobs: cli.jobs,
+        jobs_set: cli.jobs_set,
+        template: cli.template.clone(),
+        template_set: cli.template_set,
+        forward_process: "",
+        forward_port: 0u64,
+        forward_port_set: false,
+    }
+}
+
+priv fn parallel_results_json(
+    target: str,
+    profile: str,
+    jobs: u64,
+    results: Vec<ParallelResult>,
+    failed: u64,
+    first_failure: u8,
+) -> str {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.field_bool("ok", first_failure == 0u8)
+    writer.field_u64("exitCode", first_failure.to_u64())
+    writer.field_str("target", target.clone())
+    writer.field_str("profile", profile.clone())
+    writer.field_u64("jobs", jobs)
+    writer.field_u64("total", results.len())
+    writer.field_u64("failed", failed)
+    writer.key("results")
+    writer.begin_array()
+    for item in results {
+        writer.begin_object()
+        writer.field_str("action", item.action.clone())
+        writer.field_u64("status", item.status.to_u64())
+        writer.field_u64("exitCode", item.status.to_u64())
+        writer.field_bool("ok", item.status == 0u8)
+        writer.field_u64("durationMs", item.duration_ms)
+        writer.end_object()
+    }
+    writer.end_array()
+    writer.end_object()
+    writer.finish()
+}
+
+priv fn run_parallel(cli: Cli, root: str) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Env,
+} fails { Failure } {
+    if cli.actions.len() == 0u64 {
+        fail Failure { message: "parallel requires at least one ACTION" }
+    }
+    if !cli.target_set {
+        fail Failure { message: "parallel requires --target NAME" }
+    }
+    if !cli.profile_set {
+        fail Failure { message: "parallel requires --profile NAME" }
+    }
+    let i: u64 = 0u64
+    while i < cli.actions.len() {
+        let j: u64 = i + 1u64
+        while j < cli.actions.len() {
+            if cli.actions[i] == cli.actions[j] {
+                fail Failure { message: "duplicate action '${cli.actions[i]}'" }
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    let first_raw = std.bytes.Bytes.new()
+    let first_action = ""
+    i = 0u64
+    while i < cli.actions.len() {
+        let action = cli.actions[i].clone()
+        let per_action = action_cli(cli, action.clone())
+        let res = resolve_plan(cli.file.clone(), root, per_action, true)?
+        if res.data.action.len() == 0u64 || res.data.action != action {
+            fail Failure { message: "biodome resolve returned action '${res.data.action}' for requested action '$action'" }
+        }
+        if res.data.runtime != "firecracker" {
+            fail Failure { message: "parallel requires a firecracker target; target '${res.data.target}' uses runtime '${res.data.runtime}'" }
+        }
+        if res.data.target != cli.target || res.data.profile != cli.profile {
+            fail Failure { message: "biodome resolve returned target/profile inconsistent with requested target/profile" }
+        }
+        validate_command(res.data.command)?
+        validate_outputs(res.data.outputs)?
+        check_declared_secrets(res)?
+        if i == 0u64 {
+            first_action = action.clone()
+            first_raw.push_bytes(res.raw_plan.view_of())
+        } else {
+            if !parallel_plan_compatible(first_raw.view_of(), res.raw_plan.view_of()) {
+                fail Failure { message: "action '$action' does not share the same Firecracker target, profile, recipes, processes, and env as action '$first_action'" }
+            }
+        }
+        i += 1u64
+    }
+
+    let template_result = ensure_parallel_template(cli, root)?
+    if template_result.code != 0u8 {
+        return template_result.code
+    }
+    let template = template_result.path
+    let biodome = helper_path("biodome")?
+    let commands: Vec<std.sys.RawCommand> = []
+    i = 0u64
+    while i < cli.actions.len() {
+        let action = cli.actions[i].clone()
+        let argv: Vec<str> = [
+            biodome.clone(),
+            "run",
+            action,
+            "--target",
+            cli.target.clone(),
+            "--profile",
+            cli.profile.clone(),
+            "--file",
+            cli.file.clone(),
+        ]
+        commands.push(make_batch_command(argv, root, template.clone())?)
+        i += 1u64
+    }
+    let jobs = if cli.jobs_set {
+        cli.jobs
+    } else if cli.actions.len() < MAX_PARALLEL_JOBS {
+        cli.actions.len()
+    } else {
+        MAX_PARALLEL_JOBS
+    }
+    let outputs = try {
+        std.sys.run_bytes_batch(commands, jobs)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Failure { message: "cannot execute parallel action runs" },
+    }
+    if outputs.len() != cli.actions.len() {
+        fail Failure { message: "parallel action runner returned an unexpected result count" }
+    }
+    let results: Vec<ParallelResult> = []
+    let first_failure: u8 = 0u8
+    let failed: u64 = 0u64
+    i = 0u64
+    while i < cli.actions.len() {
+        let output = outputs[i]
+        let status: u8 = if output.spawn is .Some(_) {
+            127u8
+        } else {
+            exit_status(output.status)
+        }
+        if status != 0u8 {
+            failed += 1u64
+            if first_failure == 0u8 {
+                first_failure = status
+            }
+            let _ = err_bytes(output.stdout.view_of())
+            let _ = err_bytes(output.stderr.view_of())
+        }
+        results.push(ParallelResult {
+            action: cli.actions[i].clone(),
+            status: status,
+            duration_ms: output.elapsed_ms,
+        })
+        i += 1u64
+    }
+    let line = parallel_results_json(
+        cli.target.clone(),
+        cli.profile.clone(),
+        jobs,
+        results,
+        failed,
+        first_failure,
+    )
+    let out = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    out.push_str(line)
+    out.push_byte('\n')
+    if !out_bytes(out.view_of()) {
+        return 1u8
+    }
+    first_failure
+}
+
+// ---------------------------------------------------------------- lifecycle commands
+
+priv fn run_lifecycle(cli: Cli, root: str) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Signals,
+} fails { Failure } {
+    let res = resolve_plan(cli.file.clone(), root, cli, false)?
+    if res.data.runtime == "firecracker" {
+        if cli.verb == "build" || cli.verb == "prepare" {
+            return firecracker_dispatch(cli.verb, res, root)?
+        }
+        return firecracker_lifecycle(cli, res, root)?
+    }
+    if cli.verb == "forward" {
+        fail Failure { message: "forward requires a firecracker target; target '${res.data.target}' uses runtime '${res.data.runtime}'" }
+    }
+    if res.data.runtime != "docker-compose" {
+        fail Failure { message: "unsupported runtime '${res.data.runtime}'" }
+    }
+    let key = target_key(root, res.data.target, res.data.profile)
+    let render_dir = std.path.join(
+        std.path.join(std.path.join(root, ".biodome-build"), "targets"),
+        std.path.join(key, "engine"),
+    )
+    let renderer = helper_path("biodome-render")?
+    let plan_temp = write_private_plan(res.raw_plan)?
+    defer remove_tree_quiet(plan_temp.dir)
+    let render_code = render_plan(renderer, plan_temp.path, root, render_dir)?
+    remove_tree_quiet(plan_temp.dir)
+    if render_code != 0u8 {
+        return render_code
+    }
+    let compose_path = std.path.join(render_dir, "compose.yaml")
+    let project = persistent_project_name(root, res.data.target, res.data.profile)
+    if cli.verb == "exec" {
+        let sub: Vec<str> = ["exec", "-T", "workspace"]
+        for arg in cli.exec_command {
+            sub.push(arg.clone())
+        }
+        let argv = compose_argv(project, compose_path, sub)
+        return run_inherit(argv, render_dir)
+    }
+    if cli.verb == "build" || cli.verb == "prepare" {
+        return compose_inherit(project, compose_path, render_dir, ["build"])
+    }
+    if cli.verb == "up" {
+        return compose_inherit(project, compose_path, render_dir, ["up", "-d", "--build", "--wait"])
+    }
+    if cli.verb == "status" {
+        return compose_inherit(project, compose_path, render_dir, ["ps"])
+    }
+    if cli.verb == "down" {
+        return compose_inherit(project, compose_path, render_dir, ["down"])
+    }
+    fail Failure { message: "unknown command '${cli.verb}'" }
+}
+
+priv fn run_action(cli: Cli, root: str) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { Failure } {
+    let res = resolve_plan(cli.file.clone(), root, cli, true)?
+    if res.data.action.len() == 0u64 || res.data.action != cli.action {
+        fail Failure { message: "biodome resolve returned action '${res.data.action}' for requested action '${cli.action}'" }
+    }
+    check_declared_secrets(res)?
+    if res.data.runtime == "firecracker" {
+        return firecracker_dispatch("run", res, root)?
+    }
+    if res.data.runtime != "docker-compose" {
+        fail Failure { message: "unsupported runtime '${res.data.runtime}'" }
+    }
+    return docker_run(res, root, cli.action)?
+}
+
+// ---------------------------------------------------------------- command line
+
+priv fn consume_option_value(args: Vec<str>, index: u64, label: str) -> (str, u64) fails { Failure } {
+    if index + 1u64 >= args.len() {
+        fail Failure { message: "${label} requires a value" }
+    }
+    let value = args[index + 1u64].clone()
+    validate_option(value, label)?
+    (value, index + 2u64)
+}
+
+priv fn parse_cli(args: Vec<str>) -> Cli fails { Failure } {
+    if args.len() == 0u64 {
+        fail Failure { message: usage() }
+    }
+    let verb = args[0].clone()
+    if verb == "help" || verb == "--help" || verb == "-h" {
+        return Cli {
+            verb: "help",
+            target: "",
+            target_set: false,
+            profile: "",
+            profile_set: false,
+            file: DEFAULT_FILE,
+            action: "",
+            action_set: false,
+            exec_command: [],
+            actions: [],
+            jobs: 0u64,
+            jobs_set: false,
+            template: "",
+            template_set: false,
+            forward_process: "",
+            forward_port: 0u64,
+            forward_port_set: false,
+        }
+    }
+    let valid_verb = verb == "build" || verb == "up" || verb == "status" ||
+        verb == "down" || verb == "prepare" || verb == "run" ||
+        verb == "exec" || verb == "parallel" || verb == "forward"
+    if !valid_verb {
+        fail Failure { message: "unknown command '$verb'\n${usage()}" }
+    }
+    let cli = Cli {
+        verb: verb,
+        target: "",
+        target_set: false,
+        profile: "",
+        profile_set: false,
+        file: DEFAULT_FILE,
+        action: "",
+        action_set: false,
+        exec_command: [],
+        actions: [],
+        jobs: 0u64,
+        jobs_set: false,
+        template: "",
+        template_set: false,
+        forward_process: "",
+        forward_port: 0u64,
+        forward_port_set: false,
+    }
+    let i: u64 = 1u64
+    if cli.verb == "parallel" {
+        let file_set = false
+        while i < args.len() {
+            let arg = args[i].clone()
+            if arg == "--target" {
+                if cli.target_set {
+                    fail Failure { message: "duplicate --target option" }
+                }
+                let pair = consume_option_value(args, i, "--target")?
+                cli.target = pair.0
+                cli.target_set = true
+                i = pair.1
+            } else if arg.starts_with("--target=") {
+                if cli.target_set {
+                    fail Failure { message: "duplicate --target option" }
+                }
+                let value = arg[9u64..].trim()
+                if value.len() == 0u64 {
+                    fail Failure { message: "--target requires a value" }
+                }
+                validate_option(value, "--target")?
+                cli.target = value.clone()
+                cli.target_set = true
+                i += 1u64
+            } else if arg == "--profile" {
+                if cli.profile_set {
+                    fail Failure { message: "duplicate --profile option" }
+                }
+                let pair = consume_option_value(args, i, "--profile")?
+                cli.profile = pair.0
+                cli.profile_set = true
+                i = pair.1
+            } else if arg.starts_with("--profile=") {
+                if cli.profile_set {
+                    fail Failure { message: "duplicate --profile option" }
+                }
+                let value = arg[10u64..].trim()
+                if value.len() == 0u64 {
+                    fail Failure { message: "--profile requires a value" }
+                }
+                validate_option(value, "--profile")?
+                cli.profile = value.clone()
+                cli.profile_set = true
+                i += 1u64
+            } else if arg == "--file" {
+                if file_set {
+                    fail Failure { message: "duplicate --file option" }
+                }
+                let pair = consume_option_value(args, i, "--file")?
+                cli.file = pair.0
+                file_set = true
+                i = pair.1
+            } else if arg.starts_with("--file=") {
+                if file_set {
+                    fail Failure { message: "duplicate --file option" }
+                }
+                let value = arg[7u64..].trim()
+                if value.len() == 0u64 {
+                    fail Failure { message: "--file requires a value" }
+                }
+                validate_option(value, "--file")?
+                cli.file = value.clone()
+                file_set = true
+                i += 1u64
+            } else if arg == "--jobs" {
+                if cli.jobs_set {
+                    fail Failure { message: "duplicate --jobs option" }
+                }
+                let pair = consume_option_value(args, i, "--jobs")?
+                let parsed = try {
+                    std.num.parse_u64(pair.0.trim())?
+                } catch {
+                    std.Malformed { .. } => fail Failure { message: "--jobs must be an integer from 1 to 8" },
+                    std.Overflow { .. } => fail Failure { message: "--jobs must be an integer from 1 to 8" },
+                }
+                if parsed < 1u64 || parsed > MAX_PARALLEL_JOBS {
+                    fail Failure { message: "--jobs must be between 1 and 8" }
+                }
+                cli.jobs = parsed
+                cli.jobs_set = true
+                i = pair.1
+            } else if arg.starts_with("--jobs=") {
+                if cli.jobs_set {
+                    fail Failure { message: "duplicate --jobs option" }
+                }
+                let value = arg[7u64..].trim()
+                validate_option(value, "--jobs")?
+                let parsed = try {
+                    std.num.parse_u64(value)?
+                } catch {
+                    std.Malformed { .. } => fail Failure { message: "--jobs must be an integer from 1 to 8" },
+                    std.Overflow { .. } => fail Failure { message: "--jobs must be an integer from 1 to 8" },
+                }
+                if parsed < 1u64 || parsed > MAX_PARALLEL_JOBS {
+                    fail Failure { message: "--jobs must be between 1 and 8" }
+                }
+                cli.jobs = parsed
+                cli.jobs_set = true
+                i += 1u64
+            } else if arg == "--template" {
+                if cli.template_set {
+                    fail Failure { message: "duplicate --template option" }
+                }
+                let pair = consume_option_value(args, i, "--template")?
+                cli.template = pair.0
+                cli.template_set = true
+                i = pair.1
+            } else if arg.starts_with("--template=") {
+                if cli.template_set {
+                    fail Failure { message: "duplicate --template option" }
+                }
+                let value = arg[11u64..].trim()
+                if value.len() == 0u64 {
+                    fail Failure { message: "--template requires a value" }
+                }
+                validate_option(value, "--template")?
+                cli.template = value.clone()
+                cli.template_set = true
+                i += 1u64
+            } else if arg.starts_with("-") {
+                fail Failure { message: "unknown option '$arg'" }
+            } else {
+                validate_option(arg, "action")?
+                cli.actions.push(arg)
+                i += 1u64
+            }
+        }
+        if cli.actions.len() == 0u64 {
+            fail Failure { message: "parallel requires at least one ACTION" }
+        }
+        if !cli.target_set {
+            fail Failure { message: "parallel requires --target NAME" }
+        }
+        if !cli.profile_set {
+            fail Failure { message: "parallel requires --profile NAME" }
+        }
+        let seen: u64 = 0u64
+        while seen < cli.actions.len() {
+            let next: u64 = seen + 1u64
+            while next < cli.actions.len() {
+                if cli.actions[seen] == cli.actions[next] {
+                    fail Failure { message: "duplicate action '${cli.actions[seen]}'" }
+                }
+                next += 1u64
+            }
+            seen += 1u64
+        }
+        return cli
+    }
+    if cli.verb == "forward" {
+        let file_set = false
+        while i < args.len() {
+            let arg = args[i].clone()
+            if arg == "--target" {
+                if cli.target_set {
+                    fail Failure { message: "duplicate --target option" }
+                }
+                let pair = consume_option_value(args, i, "--target")?
+                cli.target = pair.0
+                cli.target_set = true
+                i = pair.1
+            } else if arg.starts_with("--target=") {
+                if cli.target_set {
+                    fail Failure { message: "duplicate --target option" }
+                }
+                let value = arg[9u64..].trim()
+                if value.len() == 0u64 {
+                    fail Failure { message: "--target requires a value" }
+                }
+                validate_option(value, "--target")?
+                cli.target = value.clone()
+                cli.target_set = true
+                i += 1u64
+            } else if arg == "--profile" {
+                if cli.profile_set {
+                    fail Failure { message: "duplicate --profile option" }
+                }
+                let pair = consume_option_value(args, i, "--profile")?
+                cli.profile = pair.0
+                cli.profile_set = true
+                i = pair.1
+            } else if arg.starts_with("--profile=") {
+                if cli.profile_set {
+                    fail Failure { message: "duplicate --profile option" }
+                }
+                let value = arg[10u64..].trim()
+                if value.len() == 0u64 {
+                    fail Failure { message: "--profile requires a value" }
+                }
+                validate_option(value, "--profile")?
+                cli.profile = value.clone()
+                cli.profile_set = true
+                i += 1u64
+            } else if arg == "--file" {
+                if file_set {
+                    fail Failure { message: "duplicate --file option" }
+                }
+                let pair = consume_option_value(args, i, "--file")?
+                cli.file = pair.0
+                file_set = true
+                i = pair.1
+            } else if arg.starts_with("--file=") {
+                if file_set {
+                    fail Failure { message: "duplicate --file option" }
+                }
+                let value = arg[7u64..].trim()
+                if value.len() == 0u64 {
+                    fail Failure { message: "--file requires a value" }
+                }
+                validate_option(value, "--file")?
+                cli.file = value.clone()
+                file_set = true
+                i += 1u64
+            } else if arg == "--port" {
+                if cli.forward_port_set {
+                    fail Failure { message: "duplicate --port option" }
+                }
+                let pair = consume_option_value(args, i, "--port")?
+                cli.forward_port = parse_range_u64(pair.0, "--port", 1u64, 65535u64)?
+                cli.forward_port_set = true
+                i = pair.1
+            } else if arg.starts_with("--port=") {
+                if cli.forward_port_set {
+                    fail Failure { message: "duplicate --port option" }
+                }
+                let value = arg[7u64..].trim()
+                validate_option(value, "--port")?
+                cli.forward_port = parse_range_u64(value, "--port", 1u64, 65535u64)?
+                cli.forward_port_set = true
+                i += 1u64
+            } else if arg.starts_with("-") {
+                fail Failure { message: "unknown option '$arg'" }
+            } else if cli.forward_process.len() == 0u64 {
+                validate_option(arg, "process")?
+                cli.forward_process = arg
+                i += 1u64
+            } else {
+                fail Failure { message: "unexpected argument '$arg'" }
+            }
+        }
+        if cli.forward_process.len() == 0u64 {
+            fail Failure { message: "forward requires PROCESS" }
+        }
+        if !cli.target_set {
+            fail Failure { message: "forward requires --target NAME" }
+        }
+        return cli
+    }
+    if cli.verb == "exec" {
+        while i < args.len() {
+            let arg = args[i].clone()
+            if arg == "--" {
+                i += 1u64
+                while i < args.len() {
+                    let command_arg = args[i].clone()
+                    if has_nul(command_arg) {
+                        fail Failure { message: "command arguments must not contain NUL" }
+                    }
+                    cli.exec_command.push(command_arg)
+                    i += 1u64
+                }
+                break
+            }
+            if arg == "--target" {
+                if cli.target_set {
+                    fail Failure { message: "duplicate --target option" }
+                }
+                let pair = consume_option_value(args, i, "--target")?
+                cli.target = pair.0
+                cli.target_set = true
+                i = pair.1
+            } else if arg == "--profile" {
+                if cli.profile_set {
+                    fail Failure { message: "duplicate --profile option" }
+                }
+                let pair = consume_option_value(args, i, "--profile")?
+                cli.profile = pair.0
+                cli.profile_set = true
+                i = pair.1
+            } else if arg == "--file" {
+                let pair = consume_option_value(args, i, "--file")?
+                cli.file = pair.0
+                i = pair.1
+            } else if arg.starts_with("-") {
+                fail Failure { message: "unknown option '$arg' before '--'" }
+            } else {
+                fail Failure { message: "unexpected argument '$arg' before '--'" }
+            }
+        }
+        if cli.exec_command.len() == 0u64 {
+            fail Failure { message: "exec requires -- COMMAND..." }
+        }
+        if cli.exec_command[0].len() == 0u64 {
+            fail Failure { message: "exec command must not be empty" }
+        }
+        return cli
+    }
+    if cli.verb == "run" {
+        while i < args.len() {
+            let arg = args[i].clone()
+            if arg == "--target" {
+                if cli.target_set {
+                    fail Failure { message: "duplicate --target option" }
+                }
+                let pair = consume_option_value(args, i, "--target")?
+                cli.target = pair.0
+                cli.target_set = true
+                i = pair.1
+            } else if arg == "--profile" {
+                if cli.profile_set {
+                    fail Failure { message: "duplicate --profile option" }
+                }
+                let pair = consume_option_value(args, i, "--profile")?
+                cli.profile = pair.0
+                cli.profile_set = true
+                i = pair.1
+            } else if arg == "--file" {
+                let pair = consume_option_value(args, i, "--file")?
+                cli.file = pair.0
+                i = pair.1
+            } else if arg.starts_with("-") {
+                fail Failure { message: "unknown option '$arg'" }
+            } else if !cli.action_set {
+                validate_option(arg, "action")?
+                cli.action = arg
+                cli.action_set = true
+                i += 1u64
+            } else {
+                fail Failure { message: "unexpected argument '$arg'" }
+            }
+        }
+        if !cli.action_set {
+            fail Failure { message: "run requires ACTION" }
+        }
+        return cli
+    }
+    // build, up, status, down, prepare
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--profile" {
+            if cli.profile_set {
+                fail Failure { message: "duplicate --profile option" }
+            }
+            let pair = consume_option_value(args, i, "--profile")?
+            cli.profile = pair.0
+            cli.profile_set = true
+            i = pair.1
+        } else if arg == "--file" {
+            let pair = consume_option_value(args, i, "--file")?
+            cli.file = pair.0
+            i = pair.1
+        } else if arg == "--target" {
+            if cli.target_set {
+                fail Failure { message: "duplicate --target option" }
+            }
+            let pair = consume_option_value(args, i, "--target")?
+            cli.target = pair.0
+            cli.target_set = true
+            i = pair.1
+        } else if arg.starts_with("-") {
+            fail Failure { message: "unknown option '$arg'" }
+        } else if !cli.target_set {
+            validate_option(arg, "target")?
+            cli.target = arg
+            cli.target_set = true
+            i += 1u64
+        } else {
+            fail Failure { message: "unexpected argument '$arg'" }
+        }
+    }
+    cli
+}
+
+priv fn resolve_config_path(raw_file: str) -> (str, str) needs { std.sys.Fs } fails { Failure } {
+    let abs_file = try {
+        std.path.resolve(raw_file)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Failure { message: "configuration file not found: '$raw_file'" },
+    }
+    if !path_exists(abs_file) {
+        fail Failure { message: "configuration file not found: '$raw_file'" }
+    }
+    let dir = try {
+        std.path.parent(abs_file)?
+    } catch {
+        std.NotFound {} => fail Failure { message: "configuration file has no parent directory" },
+    }
+    let root = dir.clone()
+    let cur = dir.clone()
+    while true {
+        let name = try {
+            std.path.file_name(cur)?
+        } catch {
+            std.NotFound {} => "",
+        }
+        if name == ".biodome" {
+            let up = try {
+                std.path.parent(cur)?
+            } catch {
+                std.NotFound {} => "/",
+            }
+            if up.len() == 0u64 { root = "/" } else { root = up }
+            break
+        }
+        let next = try {
+            std.path.parent(cur)?
+        } catch {
+            std.NotFound {} => "",
+        }
+        if next.len() == 0u64 || next == cur || next == "/" {
+            break
+        }
+        cur = next
+    }
+    (abs_file, root)
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Signals,
+} {
+    let args = std.os.args()
+    let result: u8 = try {
+        let cli = parse_cli(args)?
+        if cli.verb == "help" {
+            let _ = out_bytes(std.bytes.of_str(usage()).view_of())
+            0u8
+        } else {
+            let resolved = resolve_config_path(cli.file.clone())?
+            let (file_abs, root) = resolved
+            let cli_with_file = Cli {
+                verb: cli.verb,
+                target: cli.target,
+                target_set: cli.target_set,
+                profile: cli.profile,
+                profile_set: cli.profile_set,
+                file: file_abs,
+                action: cli.action,
+                action_set: cli.action_set,
+                exec_command: cli.exec_command,
+                actions: cli.actions,
+                jobs: cli.jobs,
+                jobs_set: cli.jobs_set,
+                template: cli.template,
+                template_set: cli.template_set,
+                forward_process: cli.forward_process,
+                forward_port: cli.forward_port,
+                forward_port_set: cli.forward_port_set,
+            }
+            if cli_with_file.verb == "run" {
+                run_action(cli_with_file, root)?
+            } else if cli_with_file.verb == "parallel" {
+                run_parallel(cli_with_file, root)?
+            } else {
+                run_lifecycle(cli_with_file, root)?
+            }
+        }
+    } catch {
+        Failure { message } => {
+            err_line(message)
+            1u8
+        },
+    }
+    result
+}

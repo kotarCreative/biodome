@@ -1,51 +1,31 @@
 {
-  "name": "@kotarcreative/biodome",
+  "name": "biodome-workspace",
   "version": "0.1.0",
+  "private": true,
   "description": "Self-contained development environments powered by composable primitives",
-  "type": "module",
-  "main": "dist/index.js",
-  "types": "dist/index.d.ts",
-  "exports": {
-    ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
-    },
-    "./app": {
-      "types": "./dist/apps/index.d.ts",
-      "import": "./dist/apps/index.js"
-    },
-    "./recipes/computer-use": {
-      "types": "./dist/recipes/computer-use.d.ts",
-      "import": "./dist/recipes/computer-use.js"
-    }
-  },
-  "bin": {
-    "biodome": "dist/cli/index.js"
-  },
-  "files": [
-    "dist",
-    "runtime/microvm",
-    "README.md",
-    "LICENSE"
+  "workspaces": [
+    "packages/*"
   ],
   "scripts": {
-    "build": "npm run clean && tsc -p tsconfig.build.json",
-    "clean": "node --input-type=module --eval \"import { rmSync } from 'node:fs'; rmSync('dist', { recursive: true, force: true });\"",
+    "build": "npm run build -w @kotarcreative/biodome-core && npm run build -w @kotarcreative/biodome",
+    "build:native": "make -C blood docker-core",
+    "test:native": "make -C blood test-core",
+    "clean": "npm run clean --workspaces --if-present",
     "prepack": "npm run build",
-    "dev": "npm run build && node dist/cli/index.js",
-    "format": "oxfmt --write src docs",
-    "format:check": "oxfmt --check src docs",
-    "lint": "oxlint --disable-nested-config -c .oxlintrc.json src",
+    "dev": "npm run build && node packages/cli/dist/cli/index.js",
+    "format": "oxfmt --write packages/core/src packages/cli/src docs",
+    "format:check": "oxfmt --check packages/core/src packages/cli/src docs",
+    "lint": "oxlint --disable-nested-config -c .oxlintrc.json packages/core/src packages/cli/src",
     "check": "npm run format:check && npm run lint && npm run typecheck && npm run test:run",
-    "test": "vitest",
-    "test:run": "vitest run",
-    "test:integration": "vitest run --config vitest.integration.config.ts",
-    "microvm:build": "go -C runtime/microvm build -o bin/microvm ./cmd/microvm",
-    "microvm:rootfs": "bash runtime/microvm/bench/build-rootfs.sh",
-    "microvm:test": "go -C runtime/microvm test -race ./...",
-    "microvm:smoke": "python3 runtime/microvm/bench/check-isolation.py",
-    "microvm:test:integration": "BIODOME_MICROVM_INTEGRATION=1 vitest run --config vitest.integration.config.ts src/tests/integration/microvm-isolated.test.ts src/tests/integration/microvm-application.test.ts",
-    "typecheck": "tsc --noEmit"
+    "test": "npm run test -w @kotarcreative/biodome-core --",
+    "test:run": "npm run test:run -w @kotarcreative/biodome-core --",
+    "test:integration": "npm run test:integration -w @kotarcreative/biodome-core --",
+    "microvm:build": "make -C blood docker-core",
+    "microvm:rootfs": "bash blood/scripts/microvm-assets.sh && env -u ALPINE_TGZ make -C blood docker-guest",
+    "microvm:test": "make -C blood test-core",
+    "microvm:smoke": "python3 blood/tests/compat_live.py --live",
+    "microvm:test:integration": "BIODOME_MICROVM_INTEGRATION=1 npm run test:integration -w @kotarcreative/biodome-core -- src/tests/integration/microvm-isolated.test.ts src/tests/integration/microvm-application.test.ts src/tests/integration/prepared-environment.test.ts",
+    "typecheck": "npm run typecheck -w @kotarcreative/biodome-core && npm run typecheck -w @kotarcreative/biodome"
   },
   "keywords": [
     "biodome",
@@ -58,7 +38,9 @@
     "url": "git+https://github.com/kotarCreative/biodome.git"
   },
   "homepage": "https://github.com/kotarCreative/biodome#readme",
-  "bugs": "https://github.com/kotarCreative/biodome/issues",
+  "bugs": {
+    "url": "https://github.com/kotarCreative/biodome/issues"
+  },
   "license": "MIT",
   "engines": {
     "node": ">=22"
@@ -70,31 +52,6 @@
     "tsx": "^4.0.0",
     "typescript": "^5.5.4",
     "vitest": "^2.0.0"
-  },
-  "dependencies": {
-    "@aws-sdk/client-cloudwatch-logs": "^3.1092.0",
-    "@aws-sdk/client-ecr": "^3.1092.0",
-    "@aws-sdk/client-ecs": "^3.1092.0",
-    "@aws-sdk/client-s3": "^3.1091.0",
-    "@azure/storage-blob": "^12.33.0",
-    "@effect/opentelemetry": "4.0.0-beta.103",
-    "@effect/platform-node": "4.0.0-beta.103",
-    "@effect/platform-node-shared": "4.0.0-beta.103",
-    "@google-cloud/storage": "^7.21.0",
-    "@modelcontextprotocol/sdk": "^1.30.0",
-    "@opentelemetry/api": "^1.9.1",
-    "@opentelemetry/api-logs": "^0.220.0",
-    "@opentelemetry/exporter-logs-otlp-http": "^0.220.0",
-    "@opentelemetry/resources": "^2.9.0",
-    "@opentelemetry/sdk-logs": "^0.220.0",
-    "@opentelemetry/sdk-metrics": "^2.9.0",
-    "@opentelemetry/sdk-trace-base": "^2.9.0",
-    "@opentelemetry/sdk-trace-node": "^2.9.0",
-    "@opentelemetry/sdk-trace-web": "^2.9.0",
-    "@opentelemetry/semantic-conventions": "^1.43.0",
-    "commander": "^12.0.0",
-    "effect": "4.0.0-beta.103",
-    "yaml": "^2.5.0"
   },
   "overrides": {
     "fast-uri": "^3.1.6",

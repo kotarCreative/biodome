@@ -1,0 +1,847 @@
+// Native Blood 0.0.19 implementation of the read-only Biodome planning CLI.
+//
+// Supported TOML subset (all strings may be basic double-quoted strings; single-quoted
+// literal strings are also accepted):
+//   schema = 1
+//   [project]                  name = "..."
+//   [defaults]                 target = "...", profile = "..." (optional)
+//   [targets.<name>]           runtime = "docker-compose" | "firecracker"
+//   [profiles.<name>.env]      KEY = "value"
+//   [actions.<name>]           command = ["...", ...]
+//                              profile = "..." (optional)
+//                              outputs = ["...", ...] (optional)
+//                              requires = ["...", ...] (optional process names)
+//                              timeout = "10m" (optional)
+//                              cleanup = "always" (optional)
+//                              baseUrl = "http://localhost:5173" (optional)
+//   [recipes.<name>]           source = "biodome/node@22" (optional section)
+//   [processes.<name>]         command = ["...", ...], port = 3000,
+//                              health = "http://localhost:3000/" (optional)
+//
+// Tables and keys are single-line except arrays may span lines. Inline # comments are
+// supported outside strings. Strings are single-line basic ("...") or literal ('...')
+// strings with basic escapes (\\ \" \n \r \t \/). Inline tables, arrays of tables, quoted
+// keys, dotted keys, multiline strings, and \u/\U escapes are outside this narrow subset.
+// Duplicate table headers, duplicate keys, duplicate sections, unknown keys/tables,
+// malformed values, and unknown target/profile/action/process references fail with a
+// nonzero exit status.
+
+
+namespace biodome
+
+struct RemoteResponse {
+    exit_code: u64
+    stdout: Vec<u8>
+    stderr: Vec<u8>
+}
+
+priv fn write_stdout(bytes: [u8]) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(bytes)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+}
+
+priv fn write_stderr(bytes: [u8]) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_err_bytes(bytes)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+}
+
+priv fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { biodome.core.Failure } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            fail biodome.core.Failure { message: "cannot read file '$path'" }
+        },
+        std.Malformed { at: _ } => {
+            fail biodome.core.Failure { message: "file is not valid UTF-8: '$path'" }
+        },
+    }
+}
+
+
+priv fn usage() -> str {
+    "usage:\n  biodome validate FILE\n  biodome plan FILE ACTION [--target NAME]\n  biodome resolve FILE [--target NAME] [--profile NAME] [--action NAME]\n  biodome build|up|status|down|run|prepare|exec [ARGS...]\n  biodome parallel ACTION... --target NAME --profile NAME [--file FILE] [--jobs N] [--template PATH]\n  biodome forward PROCESS --target NAME --profile NAME [--port HOST_PORT] [--file FILE]\n  biodome cache ls|prune [args...]\n  biodome vm <command> [ARGS...]\n  biodome vm ready [ARGS...]\n  biodome vm probe NAME --port PORT\n  biodome vm push [ARGS...]\n  biodome vm pull [ARGS...]\n  biodome vm session\n  biodome vm --ssh ALIAS <command> [ARGS...]\n  biodome vm --ssh ALIAS session\n"
+}
+
+priv fn vm_helper_name(command: str) -> Option<str> {
+    if command == "create" || command == "snapshot" || command == "fork" ||
+        command == "rm" || command == "ls" {
+        return .Some("biodome-host")
+    }
+    if command == "ping" || command == "probe" || command == "exec" || command == "ready" ||
+        command == "push" || command == "pull" {
+        return .Some("biodome-client")
+    }
+    .None
+}
+
+priv fn sibling_helper_path(helper_name: str, label: str) -> str needs { std.sys.Fs, std.sys.Process } fails { biodome.core.Failure } {
+    let exe_path = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            fail biodome.core.Failure { message: "cannot determine executable path" }
+        },
+    }
+    let exe_dir = try {
+        std.path.parent(exe_path)?
+    } catch {
+        std.NotFound {} => {
+            fail biodome.core.Failure { message: "cannot determine executable directory" }
+        },
+    }
+    let helper_path = std.path.join(exe_dir, helper_name)
+    let helper_exists = try {
+        std.sys.Fs.exists(helper_path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !helper_exists {
+        fail biodome.core.Failure { message: "${label} helper not found: $helper_path" }
+    }
+    helper_path
+}
+
+priv fn vm_helper_path(helper_name: str) -> str needs { std.sys.Fs, std.sys.Process } fails { biodome.core.Failure } {
+    sibling_helper_path(helper_name, "vm")?
+}
+
+priv fn run_vm(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process } fails { biodome.core.Failure } {
+    if args.len() < 2 {
+        fail biodome.core.Failure { message: "vm requires a command" }
+    }
+    let command = args[1]
+    let helper_name = match vm_helper_name(command) {
+        .Some(name) => name,
+        .None => fail biodome.core.Failure { message: "unknown vm command '$command'" },
+    }
+    let helper_path = vm_helper_path(helper_name)?
+    let argv: Vec<std.bytes.Bytes> = []
+    let helper_argv0 = std.bytes.Bytes.new()
+    helper_argv0.push_str(helper_path)
+    argv.push(helper_argv0)
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = std.bytes.Bytes.new()
+        arg.push_str(args[i])
+        argv.push(arg)
+        i += 1
+    }
+    let cmd = std.sys.RawCommand.new(move argv)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let result = try {
+        std.sys.run_raw_inherit(cmd, opts)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            fail biodome.core.Failure { message: "cannot execute vm helper: $helper_path" }
+        },
+    }
+    match result {
+        .Code(code) => code,
+        .Signal(number) => {
+            let status: u64 = 128 + number.to_u64()
+            if status > 255 {
+                1
+            } else {
+                status.to_u8()
+            }
+        },
+        .Unknown => 1,
+    }
+}
+
+priv fn run_cache(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { biodome.core.Failure } {
+    let helper_path = sibling_helper_path("biodome-images", "cache")?
+    let argv: Vec<std.bytes.Bytes> = []
+    let helper_argv0 = std.bytes.Bytes.new()
+    helper_argv0.push_str(helper_path)
+    argv.push(helper_argv0)
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = std.bytes.Bytes.new()
+        arg.push_str(args[i])
+        argv.push(arg)
+        i += 1
+    }
+    let cmd = std.sys.RawCommand.new(move argv)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let result = try {
+        std.sys.run_raw_inherit(cmd, opts)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            fail biodome.core.Failure { message: "cannot execute cache helper: $helper_path" }
+        },
+    }
+    match result {
+        .Code(code) => code,
+        .Signal(number) => {
+            let status: u64 = 128 + number.to_u64()
+            if status > 255 {
+                1
+            } else {
+                status.to_u8()
+            }
+        },
+        .Unknown => 1,
+    }
+}
+
+priv fn write_session_response(exit_code: u64, stdout_bytes: [u8], stderr_bytes: [u8]) -> bool needs { std.sys.Stdio } {
+    let stdout_b64 = std.enc.base64_str(stdout_bytes, std.enc.Base64.Standard)
+    let stderr_b64 = std.enc.base64_str(stderr_bytes, std.enc.Base64.Standard)
+    let out = std.bytes.Bytes.with_capacity(128 + stdout_b64.len() + stderr_b64.len())
+    out.push_str("{\"exit\":")
+    out.push_u64(exit_code)
+    out.push_str(",\"stdout\":\"")
+    out.push_str(stdout_b64)
+    out.push_str("\",\"stderr\":\"")
+    out.push_str(stderr_b64)
+    out.push_str("\"}\n")
+    try {
+        std.sys.Stdio.write_out(out.view_of())?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+}
+
+priv fn session_error(message: str) -> bool needs { std.sys.Stdio } {
+    let empty = std.bytes.Bytes.new()
+    let msg = std.bytes.of_str(message)
+    write_session_response(2, empty.view_of(), msg.view_of())
+}
+
+priv fn parse_session_argv(line: [u8]) -> Vec<str> fails { biodome.core.Failure } {
+    let doc = try {
+        std.json.Doc.parse_bytes(line)?
+    } catch {
+        std.json.Bad { .. } => fail biodome.core.Failure { message: "malformed request JSON" },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail biodome.core.Failure { message: "request must be a JSON object" }
+    }
+    let argv_node = match root.get("argv") {
+        .Some(node) => node,
+        .None => fail biodome.core.Failure { message: "request is missing argv" },
+    }
+    if !argv_node.is_array() {
+        fail biodome.core.Failure { message: "request argv must be an array of strings" }
+    }
+    let argv: Vec<str> = []
+    let elems = argv_node.elems()
+    while elems.next(argv_node) is .Some(elem) {
+        if !elem.is_str() {
+            fail biodome.core.Failure { message: "request argv must be an array of strings" }
+        }
+        let value = match elem.as_str() {
+            .Some(v) => v,
+            .None => fail biodome.core.Failure { message: "request argv must be an array of strings" },
+        }
+        argv.push(value)
+    }
+    if argv.len() == 0 {
+        fail biodome.core.Failure { message: "request argv must not be empty" }
+    }
+    argv
+}
+
+priv fn session_process_line(line: [u8]) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let parsed: Option<Vec<str>> = try {
+        .Some(parse_session_argv(line)?)
+    } catch {
+        biodome.core.Failure { message } => {
+            return session_error(message)
+        },
+    }
+    let argv = match parsed {
+        .Some(v) => v,
+        .None => [],
+    }
+    let command = argv[0]
+    let helper_name = match vm_helper_name(command) {
+        .Some(name) => name,
+        .None => return session_error("unknown or disallowed vm command '$command'"),
+    }
+    let resolved: Option<str> = try {
+        .Some(vm_helper_path(helper_name)?)
+    } catch {
+        biodome.core.Failure { message } => {
+            return session_error(message)
+        },
+    }
+    let helper_path = match resolved {
+        .Some(v) => v,
+        .None => "",
+    }
+    let cmd = std.sys.command(helper_path)
+    let i: u64 = 0
+    while i < argv.len() {
+        std.sys.arg(mut cmd, argv[i])
+        i += 1
+    }
+    let output = try {
+        std.sys.run_bytes(cmd, 67_108_864u64)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            return session_error("cannot execute vm helper: $helper_path")
+        },
+    }
+    let code: u64 = match output.status {
+        .Code(c) => c.to_u64(),
+        .Signal(number) => {
+            let status: u64 = 128 + number.to_u64()
+            if status > 255 {
+                1
+            } else {
+                status
+            }
+        },
+        .Unknown => 1,
+    }
+    write_session_response(code, output.stdout.view_of(), output.stderr.view_of())
+}
+
+priv fn run_vm_session(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { biodome.core.Failure } {
+    if args.len() != 2 {
+        fail biodome.core.Failure { message: "vm session takes no arguments" }
+    }
+    let reader = std.io.StdinLineReader.new(std.io.Options {
+        max_line_bytes: 16_777_216u64,
+        buffer_bytes: 65_536u64,
+    })
+    while true {
+        let next: Option<Vec<u8>> = try {
+            reader.next_line_bytes()?
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => {
+                return 1
+            },
+            std.io.TooLong { max: _ } => {
+                if !session_error("request line too long") {
+                    return 1
+                }
+                continue
+            },
+        }
+        let line = match next {
+            .Some(v) => v,
+            .None => return 0,
+        }
+        if !session_process_line(line.view_of()) {
+            return 1
+        }
+    }
+    0
+}
+
+priv fn valid_ssh_alias(alias: str) -> bool {
+    if alias.len() == 0 || alias.len() > 253 {
+        return false
+    }
+    let i: u64 = 0
+    while i < alias.len() {
+        let b = alias.byte(i)
+        let ascii_alpha = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+        let ascii_digit = b >= '0' && b <= '9'
+        let ok = if i == 0 {
+            ascii_alpha || ascii_digit
+        } else {
+            ascii_alpha || ascii_digit || b == '.' || b == '_' || b == '-'
+        }
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn exit_status_u64(exit: std.sys.Exit) -> u64 {
+    match exit {
+        .Code(code) => code.to_u64(),
+        .Signal(number) => {
+            let status: u64 = 128 + number.to_u64()
+            if status > 255 {
+                1
+            } else {
+                status
+            }
+        },
+        .Unknown => 1,
+    }
+}
+
+priv fn parse_remote_response(raw: std.bytes.Bytes) -> RemoteResponse fails { biodome.core.Failure } {
+    if raw.len() == 0 {
+        fail biodome.core.Failure { message: "SSH session returned an empty response" }
+    }
+    let bytes = raw.view_of()
+    if bytes[bytes.len() - 1] != '\n' {
+        fail biodome.core.Failure { message: "SSH session response is not newline-terminated" }
+    }
+    let body_end = bytes.len() - 1
+    let end = if body_end > 0 && bytes[body_end - 1] == '\r' {
+        body_end - 1
+    } else {
+        body_end
+    }
+    let i: u64 = 0
+    while i < end {
+        let b = bytes[i]
+        if b == '\n' || b == '\r' {
+            fail biodome.core.Failure { message: "SSH session response must be a single line" }
+        }
+        i += 1
+    }
+    let doc = try {
+        std.json.Doc.parse_bytes(bytes[0..end])?
+    } catch {
+        std.json.Bad { .. } => fail biodome.core.Failure { message: "SSH session response is not valid UTF-8 JSON" },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail biodome.core.Failure { message: "SSH session response must be a JSON object" }
+    }
+    let seen_exit = false
+    let seen_stdout = false
+    let seen_stderr = false
+    let exit_code: u64 = 0
+    let stdout_bytes: Vec<u8> = []
+    let stderr_bytes: Vec<u8> = []
+    let fields = root.fields()
+    while fields.next(root) is .Some(field) {
+        if field.key_eq("exit") {
+            if seen_exit {
+                fail biodome.core.Failure { message: "SSH session response has duplicate field 'exit'" }
+            }
+            seen_exit = true
+            let value = match field.value.as_i64() {
+                .Some(v) => v,
+                .None => fail biodome.core.Failure { message: "SSH session response field 'exit' must be an integer" },
+            }
+            if value < 0 || value > 255 {
+                fail biodome.core.Failure { message: "SSH session response field 'exit' is out of range" }
+            }
+            exit_code = value.to_u64()
+        } else if field.key_eq("stdout") {
+            if seen_stdout {
+                fail biodome.core.Failure { message: "SSH session response has duplicate field 'stdout'" }
+            }
+            seen_stdout = true
+            let encoded = match field.value.as_str() {
+                .Some(v) => v,
+                .None => fail biodome.core.Failure { message: "SSH session response field 'stdout' must be a base64 string" },
+            }
+            let enc_bytes = std.bytes.of_str(encoded)
+            let decoded = try {
+                std.enc.base64_decode_vec_with(enc_bytes.view_of(), std.enc.Base64.Standard, std.enc.Base64Mode.Strict)?
+            } catch {
+                std.Malformed { .. } => fail biodome.core.Failure { message: "SSH session response field 'stdout' is not valid base64" },
+            }
+            stdout_bytes = decoded
+        } else if field.key_eq("stderr") {
+            if seen_stderr {
+                fail biodome.core.Failure { message: "SSH session response has duplicate field 'stderr'" }
+            }
+            seen_stderr = true
+            let encoded = match field.value.as_str() {
+                .Some(v) => v,
+                .None => fail biodome.core.Failure { message: "SSH session response field 'stderr' must be a base64 string" },
+            }
+            let enc_bytes = std.bytes.of_str(encoded)
+            let decoded = try {
+                std.enc.base64_decode_vec_with(enc_bytes.view_of(), std.enc.Base64.Standard, std.enc.Base64Mode.Strict)?
+            } catch {
+                std.Malformed { .. } => fail biodome.core.Failure { message: "SSH session response field 'stderr' is not valid base64" },
+            }
+            stderr_bytes = decoded
+        } else {
+            fail biodome.core.Failure { message: "SSH session response contains an unexpected field" }
+        }
+    }
+    if !seen_exit || !seen_stdout || !seen_stderr {
+        fail biodome.core.Failure { message: "SSH session response is missing required fields" }
+    }
+    RemoteResponse { exit_code: exit_code, stdout: stdout_bytes, stderr: stderr_bytes }
+}
+
+priv fn run_vm_ssh_one_shot(alias: str, args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { biodome.core.Failure } {
+    let req_argv: Vec<str> = []
+    let i: u64 = 3
+    while i < args.len() {
+        req_argv.push(args[i].clone())
+        i += 1
+    }
+    let request = std.bytes.Bytes.with_capacity(128)
+    request.push_str("{\"argv\":")
+    biodome.core.planner.push_json_string_array(mut request, req_argv)
+    request.push_str("}\n")
+
+    let cmd = std.sys.command("ssh")
+    std.sys.arg(mut cmd, "-T")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, alias)
+    std.sys.arg(mut cmd, "biodome")
+    std.sys.arg(mut cmd, "vm")
+    std.sys.arg(mut cmd, "session")
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Pipe,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Inherit,
+            own_group: false,
+            reset_sigpipe: false,
+            detached: false,
+        })?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            fail biodome.core.Failure { message: "cannot run ssh for alias '$alias'" }
+        },
+    }
+    let write_ok = true
+    try {
+        child.write_all(request.view_of())?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => write_ok = false,
+    }
+    child.close_stdin()
+    let out_buf = std.bytes.Bytes.new()
+    let read_ok = true
+    try {
+        while true {
+            let n = child.read_stdout_some(mut out_buf)?
+            if n == 0 {
+                break
+            }
+        }
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => read_ok = false,
+    }
+    let exit = try {
+        move child.wait()?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            fail biodome.core.Failure { message: "cannot wait for ssh session for alias '$alias'" }
+        },
+    }
+    let ssh_status = exit_status_u64(exit)
+    if !read_ok {
+        fail biodome.core.Failure { message: "cannot read response from ssh session for alias '$alias'" }
+    }
+    if out_buf.len() == 0 {
+        if !write_ok && ssh_status == 0 {
+            fail biodome.core.Failure { message: "cannot write request to ssh session for alias '$alias'" }
+        }
+        if ssh_status != 0 {
+            return ssh_status.to_u8()
+        }
+        fail biodome.core.Failure { message: "ssh session ended before responding for alias '$alias'" }
+    }
+    if !write_ok {
+        fail biodome.core.Failure { message: "cannot write request to ssh session for alias '$alias'" }
+    }
+    let response = parse_remote_response(out_buf)?
+    if !write_stdout(response.stdout.view_of()) {
+        fail biodome.core.Failure { message: "cannot write standard output" }
+    }
+    if !write_stderr(response.stderr.view_of()) {
+        return 1
+    }
+    response.exit_code.to_u8()
+}
+
+priv fn run_vm_ssh_session(alias: str) -> u8 needs { std.sys.Process } fails { biodome.core.Failure } {
+    let cmd = std.sys.command("ssh")
+    std.sys.arg(mut cmd, "-T")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, alias)
+    std.sys.arg(mut cmd, "biodome")
+    std.sys.arg(mut cmd, "vm")
+    std.sys.arg(mut cmd, "session")
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Inherit,
+            stdout: std.sys.Stream.Inherit,
+            stderr: std.sys.Stream.Inherit,
+            own_group: false,
+            reset_sigpipe: false,
+            detached: false,
+        })?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            fail biodome.core.Failure { message: "cannot run ssh for alias '$alias'" }
+        },
+    }
+    let exit = try {
+        move child.wait()?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            fail biodome.core.Failure { message: "cannot wait for ssh session for alias '$alias'" }
+        },
+    }
+    exit_status_u64(exit).to_u8()
+}
+
+priv fn run_vm_ssh(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { biodome.core.Failure } {
+    if args.len() < 3 {
+        fail biodome.core.Failure { message: "vm --ssh requires ALIAS and a command" }
+    }
+    let alias = args[2]
+    if !valid_ssh_alias(alias) {
+        fail biodome.core.Failure { message: "invalid SSH alias '$alias': expected [A-Za-z0-9][A-Za-z0-9._-]{0,252}" }
+    }
+    if args.len() < 4 {
+        fail biodome.core.Failure { message: "vm --ssh requires a command" }
+    }
+    let command = args[3]
+    if command == "session" {
+        if args.len() != 4 {
+            fail biodome.core.Failure { message: "vm --ssh session takes no arguments" }
+        }
+        return run_vm_ssh_session(alias)?
+    }
+    if vm_helper_name(command) is .None {
+        fail biodome.core.Failure { message: "unknown vm command '$command'" }
+    }
+    run_vm_ssh_one_shot(alias, args)?
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals } fails { biodome.core.Failure } {
+    if args.len() == 0 {
+        fail biodome.core.Failure { message: usage() }
+    }
+    if args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+        if !write_stdout(usage()) {
+            return 1
+        }
+        return 0
+    }
+    if biodome.core.engine.is_command(args[0]) {
+        return biodome.core.engine.run_engine(args)?
+    }
+    if args[0] == "vm" {
+        if args.len() >= 2 && args[1] == "--ssh" {
+            return run_vm_ssh(args)?
+        }
+        if args.len() >= 2 && args[1] == "session" {
+            return run_vm_session(args)?
+        }
+        return run_vm(args)?
+    }
+    if args[0] == "cache" {
+        return run_cache(args)?
+    }
+    if args[0] == "validate" {
+        if args.len() != 2 {
+            fail biodome.core.Failure { message: "validate requires exactly one FILE argument" }
+        }
+        let text = read_text_file(args[1])?
+        let cfg = biodome.core.config.parse_config(text)?
+        let out = biodome.core.planner.validate_json_bytes(cfg)
+        if !write_stdout(out.view_of()) {
+            fail biodome.core.Failure { message: "cannot write standard output" }
+        }
+        return 0
+    }
+    if args[0] == "plan" {
+        let file = ""
+        let action = ""
+        let target_override = ""
+        let target_seen = false
+        let positional: u64 = 0
+        let i: u64 = 1
+        while i < args.len() {
+            let arg = args[i]
+            if arg == "--target" {
+                if target_seen {
+                    fail biodome.core.Failure { message: "duplicate --target option" }
+                }
+                if i + 1 >= args.len() {
+                    fail biodome.core.Failure { message: "--target requires a value" }
+                }
+                target_override = args[i + 1].clone()
+                target_seen = true
+                i += 2
+            } else if arg.starts_with("--target=") {
+                if target_seen {
+                    fail biodome.core.Failure { message: "duplicate --target option" }
+                }
+                let value = arg[9..].trim()
+                if value.len() == 0 {
+                    fail biodome.core.Failure { message: "--target requires a value" }
+                }
+                target_override = value.clone()
+                target_seen = true
+                i += 1
+            } else if arg.starts_with("-") {
+                fail biodome.core.Failure { message: "unknown option '$arg'" }
+            } else {
+                if positional == 0 {
+                    file = arg.clone()
+                } else if positional == 1 {
+                    action = arg.clone()
+                } else {
+                    fail biodome.core.Failure { message: "unexpected argument '$arg'" }
+                }
+                positional += 1
+                i += 1
+            }
+        }
+        if positional < 2 {
+            fail biodome.core.Failure { message: "plan requires FILE and ACTION" }
+        }
+        let text = read_text_file(file)?
+        let cfg = biodome.core.config.parse_config(text)?
+        let out = biodome.core.planner.plan_json(cfg, target_override, target_seen, action, "", false)?
+        if !write_stdout(out.view_of()) {
+            fail biodome.core.Failure { message: "cannot write standard output" }
+        }
+        return 0
+    }
+    if args[0] == "resolve" {
+        let file = ""
+        let target_override = ""
+        let target_seen = false
+        let profile_override = ""
+        let profile_seen = false
+        let action_name = ""
+        let action_seen = false
+        let positional: u64 = 0
+        let i: u64 = 1
+        while i < args.len() {
+            let arg = args[i]
+            if arg == "--target" {
+                if target_seen {
+                    fail biodome.core.Failure { message: "duplicate --target option" }
+                }
+                if i + 1 >= args.len() {
+                    fail biodome.core.Failure { message: "--target requires a value" }
+                }
+                let value = args[i + 1]
+                if value.len() == 0 {
+                    fail biodome.core.Failure { message: "--target requires a value" }
+                }
+                target_override = value.clone()
+                target_seen = true
+                i += 2
+            } else if arg.starts_with("--target=") {
+                if target_seen {
+                    fail biodome.core.Failure { message: "duplicate --target option" }
+                }
+                let value = arg[9..].trim()
+                if value.len() == 0 {
+                    fail biodome.core.Failure { message: "--target requires a value" }
+                }
+                target_override = value.clone()
+                target_seen = true
+                i += 1
+            } else if arg == "--profile" {
+                if profile_seen {
+                    fail biodome.core.Failure { message: "duplicate --profile option" }
+                }
+                if i + 1 >= args.len() {
+                    fail biodome.core.Failure { message: "--profile requires a value" }
+                }
+                let value = args[i + 1]
+                if value.len() == 0 {
+                    fail biodome.core.Failure { message: "--profile requires a value" }
+                }
+                profile_override = value.clone()
+                profile_seen = true
+                i += 2
+            } else if arg.starts_with("--profile=") {
+                if profile_seen {
+                    fail biodome.core.Failure { message: "duplicate --profile option" }
+                }
+                let value = arg[10..].trim()
+                if value.len() == 0 {
+                    fail biodome.core.Failure { message: "--profile requires a value" }
+                }
+                profile_override = value.clone()
+                profile_seen = true
+                i += 1
+            } else if arg == "--action" {
+                if action_seen {
+                    fail biodome.core.Failure { message: "duplicate --action option" }
+                }
+                if i + 1 >= args.len() {
+                    fail biodome.core.Failure { message: "--action requires a value" }
+                }
+                let value = args[i + 1]
+                if value.len() == 0 {
+                    fail biodome.core.Failure { message: "--action requires a value" }
+                }
+                action_name = value.clone()
+                action_seen = true
+                i += 2
+            } else if arg.starts_with("--action=") {
+                if action_seen {
+                    fail biodome.core.Failure { message: "duplicate --action option" }
+                }
+                let value = arg[9..].trim()
+                if value.len() == 0 {
+                    fail biodome.core.Failure { message: "--action requires a value" }
+                }
+                action_name = value.clone()
+                action_seen = true
+                i += 1
+            } else if arg.starts_with("-") {
+                fail biodome.core.Failure { message: "unknown option '$arg'" }
+            } else {
+                if positional == 0 {
+                    file = arg.clone()
+                } else {
+                    fail biodome.core.Failure { message: "unexpected argument '$arg'" }
+                }
+                positional += 1
+                i += 1
+            }
+        }
+        if positional < 1 {
+            fail biodome.core.Failure { message: "resolve requires FILE" }
+        }
+        let text = read_text_file(file)?
+        let cfg = biodome.core.config.parse_config(text)?
+        let out = biodome.core.planner.resolve_json(cfg, target_override, target_seen, profile_override, profile_seen, action_name, action_seen)?
+        if !write_stdout(out.view_of()) {
+            fail biodome.core.Failure { message: "cannot write standard output" }
+        }
+        return 0
+    }
+    fail biodome.core.Failure { message: "unknown command '${args[0]}'\n${usage()}" }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals } {
+    let args = std.os.args()
+    try {
+        run(args)?
+    } catch {
+        biodome.core.Failure { message } => {
+            std.sys.Stdio.eprintln("error: $message")
+            1
+        },
+    }
+}

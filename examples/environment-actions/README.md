@@ -4,11 +4,11 @@ No agent or external service credentials are required. From the repository root,
 build Biodome with `npm run build`, then enter this directory:
 
 ```bash
-node ../../dist/cli/index.js plan local e2e --json
-node ../../dist/cli/index.js run local e2e --json
-node ../../dist/cli/index.js run local performance --input '{"iterations":50}' --json
-node ../../dist/cli/index.js shell local
-node ../../dist/cli/index.js down local
+node ../../packages/cli/dist/cli/index.js plan local e2e --json
+node ../../packages/cli/dist/cli/index.js run local e2e --json
+node ../../packages/cli/dist/cli/index.js run local performance --input '{"iterations":50}' --json
+node ../../packages/cli/dist/cli/index.js shell local
+node ../../packages/cli/dist/cli/index.js down local
 ```
 
 The first run builds and starts the environment. These actions intentionally keep

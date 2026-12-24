@@ -1,0 +1,219 @@
+namespace biodome.core.engine
+
+pub fn is_command(command: str) -> bool {
+    command == "build" || command == "up" || command == "status" ||
+        command == "down" || command == "run" || command == "prepare" ||
+        command == "exec" || command == "parallel" || command == "forward"
+}
+
+pub fn helper_path() -> str needs { std.sys.Fs, std.sys.Process } fails { biodome.core.Failure } {
+    let exe_path = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            fail biodome.core.Failure { message: "cannot determine executable path" }
+        },
+    }
+    let exe_dir = try {
+        std.path.parent(exe_path)?
+    } catch {
+        std.NotFound {} => {
+            fail biodome.core.Failure { message: "cannot determine executable directory" }
+        },
+    }
+    let helper_path = std.path.join(exe_dir, "biodome-engine")
+    let helper_exists = try {
+        std.sys.Fs.exists(helper_path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    if !helper_exists {
+        fail biodome.core.Failure { message: "engine helper not found: $helper_path" }
+    }
+    helper_path
+}
+
+priv fn close_watcher_quiet(move watcher: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let ignored = try {
+        std.sys.Signals.close(move watcher)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+}
+
+priv fn exit_code(exit: std.sys.Exit) -> u8 {
+    match exit {
+        .Code(code) => code,
+        .Signal(number) => {
+            let status: u64 = 128 + number.to_u64()
+            if status > 255 {
+                1
+            } else {
+                status.to_u8()
+            }
+        },
+        .Unknown => 1,
+    }
+}
+
+priv fn signal_exit_code(number: i32) -> u8 {
+    let status: u64 = 128 + number.to_u64()
+    if status > 255 {
+        1
+    } else {
+        status.to_u8()
+    }
+}
+
+priv fn run_forward_engine(helper_path: str, args: Vec<str>) -> u8 needs {
+    std.sys.Process,
+    std.sys.Signals,
+} fails { biodome.core.Failure } {
+    let signals: Vec<std.sys.Signal> = [
+        std.sys.Signal.Int,
+        std.sys.Signal.Term,
+        std.sys.Signal.Hup,
+        std.sys.Signal.Quit,
+    ]
+    let watcher: std.sys.SignalWatcher = try {
+        std.sys.Signals.open(signals)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail biodome.core.Failure { message: "cannot watch termination signals" },
+    }
+    defer close_watcher_quiet(move watcher)
+    let cmd = std.sys.command(helper_path.clone())
+    for arg in args {
+        std.sys.arg(mut cmd, arg.clone())
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, options)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail biodome.core.Failure { message: "cannot execute engine helper: $helper_path" },
+    }
+    let child_pid = child.pid()
+    let first_signal: Option<i32> = .None
+    let grace_ticks: u64 = 0u64
+    let killed = false
+    let exit_value: Option<std.sys.Exit> = .None
+    while exit_value is .None {
+        let signal_opt: Option<std.sys.Signal> = try {
+            std.sys.Signals.wait(watcher, .Some(50_000_000u64))?
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => .None,
+        }
+        if signal_opt is .Some(sig) {
+            let number = sig.number()
+            if first_signal is .None {
+                first_signal = .Some(number)
+            }
+            let _ = try {
+                std.sys.Process.kill(child_pid.to_u64(), number)?
+                true
+            } catch {
+                std.os.Errno { code: _ } => false,
+            }
+        }
+        if first_signal is .Some(_) && !killed {
+            grace_ticks += 1u64
+            if grace_ticks >= 100u64 {
+                let _ = try {
+                    std.sys.Process.kill(child_pid.to_u64(), 9)?
+                    true
+                } catch {
+                    std.os.Errno { code: _ } => false,
+                }
+                killed = true
+            }
+        }
+        let maybe_exit: Option<std.sys.Exit> = .None
+        let wait_error: Option<str> = .None
+        try {
+            maybe_exit = child.try_wait()?
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => {
+                wait_error = .Some("wait failed")
+            },
+        }
+        if wait_error is .Some(message) {
+            move child.abort()
+            fail biodome.core.Failure { message: "failed waiting for engine helper: ${message}" }
+        }
+        if maybe_exit is .Some(ex) {
+            exit_value = .Some(ex)
+        }
+    }
+    let closed = try {
+        move child.close()?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail biodome.core.Failure { message: "failed closing engine helper" },
+    }
+    let _ = closed
+    match first_signal {
+        .Some(number) => signal_exit_code(number),
+        .None => {
+            let final_exit = match exit_value {
+                .Some(ex) => ex,
+                .None => std.sys.Exit.Unknown,
+            }
+            exit_code(final_exit)
+        },
+    }
+}
+
+pub fn run_engine(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Signals } fails { biodome.core.Failure } {
+    if args.len() == 0 {
+        fail biodome.core.Failure { message: "engine requires a command" }
+    }
+    let helper_path = helper_path()?
+    if args.len() > 0 && args[0] == "forward" {
+        return run_forward_engine(helper_path, args)?
+    }
+    let argv: Vec<std.bytes.Bytes> = []
+    let helper_argv0 = std.bytes.Bytes.new()
+    helper_argv0.push_str(helper_path)
+    argv.push(helper_argv0)
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = std.bytes.Bytes.new()
+        arg.push_str(args[i])
+        argv.push(arg)
+        i += 1
+    }
+    let cmd = std.sys.RawCommand.new(move argv)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let result = try {
+        std.sys.run_raw_inherit(cmd, opts)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            fail biodome.core.Failure { message: "cannot execute engine helper: $helper_path" }
+        },
+    }
+    match result {
+        .Code(code) => code,
+        .Signal(number) => {
+            let status: u64 = 128 + number.to_u64()
+            if status > 255 {
+                1
+            } else {
+                status.to_u8()
+            }
+        },
+        .Unknown => 1,
+    }
+}

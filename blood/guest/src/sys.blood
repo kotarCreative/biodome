@@ -1,0 +1,469 @@
+// Thin libc ABI bindings for the Linux Firecracker guest.
+//
+// Only POSIX/glibc calls the agent needs cross this boundary. Paths cross as
+// NUL-checked C strings; flat @repr(C) structs cross by pointer, matching the
+// C declarations they replace.
+namespace guest.sys
+
+pub const WNOHANG: i32 = 1
+pub const SIGKILL: i32 = 9
+pub const EINTR: i32 = 4
+pub const EAGAIN: i32 = 11
+pub const EWOULDBLOCK: i32 = 11
+pub const POLLIN: i16 = 1
+pub const POLLERR: i16 = 8
+pub const POLLHUP: i16 = 16
+pub const POLLNVAL: i16 = 32
+pub const SIGPIPE: i32 = 13
+pub const SIG_DFL: u64 = 0
+pub const SIG_IGN: u64 = 1
+pub const MSG_NOSIGNAL: i32 = 16384
+pub const SHUT_WR: i32 = 1
+
+@repr(C) pub struct SockAddrVM {
+    pub family: u16
+    pub reserved1: u16
+    pub port: u32
+    pub cid: u32
+    pub flags: u8
+    pub zero: [u8; 3]
+}
+
+@repr(C) pub struct SockAddrIn {
+    pub family: u16
+    pub port: u16
+    pub addr: u32
+    pub zero: [u8; 8]
+}
+
+@repr(C) pub struct Timespec {
+    pub sec: i64
+    pub nsec: i64
+}
+
+@repr(C) pub struct WaitStatus {
+    pub value: i32
+}
+
+@repr(C) pub struct PollFd {
+    pub fd: i32
+    pub events: i16
+    pub revents: i16
+}
+
+@repr(C) pub struct PipePair {
+    pub read: i32
+    pub write: i32
+}
+
+@repr(C) pub struct Int32 {
+    pub value: i32
+}
+
+@repr(C) pub struct Uint32 {
+    pub value: u32
+}
+
+@repr(C) pub struct RawIfReq {
+    pub data: [u8; 40]
+}
+
+@repr(C) pub struct StatBuf {
+    pub dev: u64
+    pub ino: u64
+    pub nlink: u64
+    pub mode: u32
+    pub uid: u32
+    pub gid: u32
+    pub pad0: u32
+    pub rdev: u64
+    pub size: i64
+    pub blksize: i64
+    pub blocks: i64
+    pub atime_sec: i64
+    pub atime_nsec: i64
+    pub mtime_sec: i64
+    pub mtime_nsec: i64
+    pub ctime_sec: i64
+    pub ctime_nsec: i64
+    pub reserved: [i64; 3]
+}
+
+pub extern service Libc {
+    fn fork() -> i32 = "fork"
+    fn waitpid(pid: i32, mut status: WaitStatus, options: i32) -> i32 = "waitpid"
+    fn waitpid_errno(pid: i32, mut status: WaitStatus, options: i32) -> i32 fails { std.os.Errno } = "waitpid"
+    fn pidfd_open(pid: i32, flags: u32) -> i32 fails { std.os.Errno } = "pidfd_open"
+    fn kill(pid: i32, sig: i32) -> i32 = "kill"
+    fn setpgid(pid: i32, pgid: i32) -> i32 = "setpgid"
+    fn chdir(@ptr path: [u8]) -> i32 = "chdir"
+    fn dup2(oldfd: i32, newfd: i32) -> i32 = "dup2"
+    fn close(fd: i32) -> i32 = "close"
+    fn open(@ptr path: [u8], flags: i32, mode: u32) -> i32 = "open"
+    fn read(fd: i32, mut buf: [u8]) -> i64 = "read"
+    fn read_errno(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, buf: [u8]) -> i64 = "write"
+    fn pipe2(mut fds: PipePair, flags: i32) -> i32 = "pipe2"
+    fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32 = "fcntl"
+    fn socket(domain: i32, ty: i32, proto: i32) -> i32 = "socket"
+    fn bind(fd: i32, addr: SockAddrVM, len: u32) -> i32 = "bind"
+    fn bind_in(fd: i32, addr: SockAddrIn, len: u32) -> i32 = "bind"
+    fn listen(fd: i32, backlog: i32) -> i32 = "listen"
+    fn accept(fd: i32, addr: u64, len: u64) -> i32 = "accept"
+    fn connect(fd: i32, addr: SockAddrVM, len: u32) -> i32 = "connect"
+    fn connect_in(fd: i32, addr: SockAddrIn, len: u32) -> i32 = "connect"
+    fn setsockopt(fd: i32, level: i32, name: i32, opt: Int32, len: u32) -> i32 = "setsockopt"
+    fn getsockopt(fd: i32, level: i32, name: i32, mut opt: Int32, mut len: Uint32) -> i32 = "getsockopt"
+    fn poll(@ptr mut fds: [PollFd], nfds: u64, timeout_ms: i32) -> i32 = "poll"
+    fn clock_gettime(clk: i32, mut ts: Timespec) -> i32 = "clock_gettime"
+    fn setenv(@ptr name: [u8], @ptr value: [u8], overwrite: i32) -> i32 = "setenv"
+    fn setgid(gid: u32) -> i32 = "setgid"
+    fn setuid(uid: u32) -> i32 = "setuid"
+    fn setgroups(n: u64, @ptr gids: [u32]) -> i32 = "setgroups"
+    fn lchown(@ptr path: [u8], uid: i32, gid: i32) -> i32 = "lchown"
+    fn chmod(@ptr path: [u8], mode: u32) -> i32 = "chmod"
+    fn symlink(@ptr target: [u8], @ptr link: [u8]) -> i32 = "symlink"
+    fn link(@ptr old: [u8], @ptr new: [u8]) -> i32 = "link"
+    fn readlink(@ptr path: [u8], mut buf: [u8]) -> i64 = "readlink"
+    fn mkdir(@ptr path: [u8], mode: u32) -> i32 = "mkdir"
+    fn unlink(@ptr path: [u8]) -> i32 = "unlink"
+    fn rmdir(@ptr path: [u8]) -> i32 = "rmdir"
+    fn rename(@ptr old: [u8], @ptr new: [u8]) -> i32 = "rename"
+    fn ioctl_if(fd: i32, req: u64, mut ifr: RawIfReq) -> i32 = "ioctl"
+    fn send(fd: i32, buf: [u8], flags: i32) -> i64 = "send"
+    fn send_errno(fd: i32, buf: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send"
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown"
+    fn signal(sig: i32, handler: u64) -> u64 = "signal"
+    fn recv(fd: i32, mut buf: [u8], flags: i32) -> i64 = "recv"
+    fn getsockname(fd: i32, mut addr: SockAddrIn, mut len: Uint32) -> i32 = "getsockname"
+    fn lstat(@ptr path: [u8], mut st: StatBuf) -> i32 = "lstat"
+    fn access(@ptr path: [u8], mode: i32) -> i32 = "access"
+    fn recvfrom(fd: i32, mut buf: [u8], flags: i32, mut addr: SockAddrIn, mut addrlen: Uint32) -> i64 = "recvfrom"
+    fn usleep(usec: u32) -> i32 = "usleep"
+    fn sendto(fd: i32, buf: [u8], flags: i32, addr: SockAddrIn, len: u32) -> i64 = "sendto"
+}
+
+pub fn cpath(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    b.push_bytes(s)
+    b.push_byte(0u8)
+    b
+}
+
+pub fn chdir(path: str) -> i32 needs { Libc } {
+    let p = cpath(path)
+    Libc.chdir(p.view_of())
+}
+
+pub fn open(path: str, flags: i32, mode: u32) -> i32 needs { Libc } {
+    let p = cpath(path)
+    Libc.open(p.view_of(), flags, mode)
+}
+
+pub fn setenv(name: str, value: str) -> i32 needs { Libc } {
+    let n = cpath(name)
+    let v = cpath(value)
+    Libc.setenv(n.view_of(), v.view_of(), 1)
+}
+
+pub fn lchown(path: str, uid: i32, gid: i32) -> i32 needs { Libc } {
+    let p = cpath(path)
+    Libc.lchown(p.view_of(), uid, gid)
+}
+
+pub fn chmod(path: str, mode: u32) -> i32 needs { Libc } {
+    let p = cpath(path)
+    Libc.chmod(p.view_of(), mode)
+}
+
+pub fn symlink(target: str, link: str) -> i32 needs { Libc } {
+    let t = cpath(target)
+    let l = cpath(link)
+    Libc.symlink(t.view_of(), l.view_of())
+}
+
+pub fn link(old: str, new: str) -> i32 needs { Libc } {
+    let o = cpath(old)
+    let n = cpath(new)
+    Libc.link(o.view_of(), n.view_of())
+}
+
+pub fn readlink(path: str, mut buf: [u8]) -> i64 needs { Libc } {
+    let p = cpath(path)
+    Libc.readlink(p.view_of(), mut buf)
+}
+
+pub fn mkdir(path: str, mode: u32) -> i32 needs { Libc } {
+    let p = cpath(path)
+    Libc.mkdir(p.view_of(), mode)
+}
+
+pub fn unlink(path: str) -> i32 needs { Libc } {
+    let p = cpath(path)
+    Libc.unlink(p.view_of())
+}
+
+pub fn rmdir(path: str) -> i32 needs { Libc } {
+    let p = cpath(path)
+    Libc.rmdir(p.view_of())
+}
+
+pub fn rename(old: str, new: str) -> i32 needs { Libc } {
+    let o = cpath(old)
+    let n = cpath(new)
+    Libc.rename(o.view_of(), n.view_of())
+}
+
+pub fn lstat_buf(path: str, mut st: StatBuf) -> i32 needs { Libc } {
+    let p = cpath(path)
+    Libc.lstat(p.view_of(), mut st)
+}
+
+priv fn zero_statbuf() -> StatBuf {
+    StatBuf {
+        dev: 0u64,
+        ino: 0u64,
+        nlink: 0u64,
+        mode: 0u32,
+        uid: 0u32,
+        gid: 0u32,
+        pad0: 0u32,
+        rdev: 0u64,
+        size: 0i64,
+        blksize: 0i64,
+        blocks: 0i64,
+        atime_sec: 0i64,
+        atime_nsec: 0i64,
+        mtime_sec: 0i64,
+        mtime_nsec: 0i64,
+        ctime_sec: 0i64,
+        ctime_nsec: 0i64,
+        reserved: [0i64; 3],
+    }
+}
+
+// lstat (never following symlinks): (uid, gid, raw st_mode).
+pub fn lstat_info(path: str) -> Option<(u32, u32, u32)> needs { Libc } {
+    let st = zero_statbuf()
+    let p = cpath(path)
+    if Libc.lstat(p.view_of(), mut st) == 0 {
+        .Some((st.uid, st.gid, st.mode))
+    } else {
+        .None
+    }
+}
+
+pub fn access(path: str, mode: i32) -> i32 needs { Libc } {
+    let p = cpath(path)
+    Libc.access(p.view_of(), mode)
+}
+
+pub fn now_ns() -> i64 needs { Libc } {
+    let ts = Timespec { sec: 0, nsec: 0 }
+    let _ = Libc.clock_gettime(1, mut ts)
+    ts.sec * 1000000000i64 + ts.nsec
+}
+
+pub fn write_all(fd: i32, data: [u8]) -> bool needs { Libc } {
+    let off: u64 = 0
+    let len = data.len()
+    while off < len {
+        let n = Libc.write(fd, data[off..len])
+        if n <= 0 {
+            return false
+        }
+        off += n.to_u64()
+    }
+    true
+}
+
+pub fn close_fd(fd: i32) needs { Libc } {
+    if fd >= 0 {
+        let _ = Libc.close(fd)
+    }
+}
+
+pub fn ignore_sigpipe() needs { Libc } {
+    let _ = Libc.signal(SIGPIPE, SIG_IGN)
+}
+
+pub fn default_sigpipe() needs { Libc } {
+    let _ = Libc.signal(SIGPIPE, SIG_DFL)
+}
+
+pub fn shutdown_write(fd: i32) needs { Libc } {
+    let _ = Libc.shutdown(fd, SHUT_WR)
+}
+
+// send(2) with MSG_NOSIGNAL, retrying EINTR; false on partial/failed write.
+pub fn send_all_nosignal(fd: i32, data: [u8]) -> bool needs { Libc } {
+    let off: u64 = 0
+    let len = data.len()
+    while off < len {
+        let res: i64 = try {
+            Libc.send_errno(fd, data[off..len], MSG_NOSIGNAL)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == EINTR {
+                    -3i64
+                } else if code == EAGAIN || code == EWOULDBLOCK {
+                    -1i64
+                } else {
+                    -2i64
+                }
+            },
+        }
+        if res == -3i64 {
+            // Interrupted before sending; retry.
+        } else if res <= 0 {
+            return false
+        } else {
+            off += res.to_u64()
+        }
+    }
+    true
+}
+
+// Bring loopback up with SIOCGIFFLAGS/SIOCSIFFLAGS so local services work
+// even when the imported image has no ip/ifconfig binary.
+pub fn bring_up_loopback() needs { Libc } {
+    let fd = Libc.socket(2, 2 | 524288, 0)
+    if fd < 0 {
+        return
+    }
+    let ifr = RawIfReq { data: [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ] }
+    ifr.data[0] = 'l'
+    ifr.data[1] = 'o'
+    if Libc.ioctl_if(fd, 0x8913u64, mut ifr) == 0 {
+        let flags = ifr.data[16].to_u16() | (ifr.data[17].to_u16() << 8)
+        let next = flags | 1u16 | 64u16
+        ifr.data[16] = (next & 255u16).to_u8()
+        ifr.data[17] = ((next >> 8) & 255u16).to_u8()
+        let _ = Libc.ioctl_if(fd, 0x8914u64, mut ifr)
+    }
+    let _ = Libc.close(fd)
+}
+
+pub fn htons(x: u16) -> u16 {
+    ((x & 255u16) << 8) | ((x >> 8) & 255u16)
+}
+
+pub fn sockaddr_in_loopback(port: u16) -> SockAddrIn {
+    SockAddrIn {
+        family: 2u16,
+        port: htons(port),
+        addr: 0x0100007fu32,
+        zero: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+    }
+}
+
+pub fn sockaddr_vm_any(port: u32) -> SockAddrVM {
+    SockAddrVM {
+        family: 40u16,
+        reserved1: 0u16,
+        port: port,
+        cid: 0xffffffffu32,
+        flags: 0u8,
+        zero: [0u8, 0u8, 0u8],
+    }
+}
+
+pub fn sockaddr_vm_port(cid: u32, port: u32) -> SockAddrVM {
+    SockAddrVM {
+        family: 40u16,
+        reserved1: 0u16,
+        port: port,
+        cid: cid,
+        flags: 0u8,
+        zero: [0u8, 0u8, 0u8],
+    }
+}
+
+// Blocking, bounded read from a descriptor into a Bytes buffer.
+// Returns 0 for EOF, -1 when the descriptor would block/errored, >0 bytes.
+pub fn read_once(fd: i32, mut out: std.bytes.Bytes) -> i64 needs { Libc } {
+    let chunk = std.bytes.Bytes.zeroed(16384)
+    let view = chunk.slice_mut(0u64, 16384u64)
+    let n = Libc.read(fd, mut view)
+    if n > 0 {
+        out.push_bytes(chunk.view_of()[0..n.to_u64()])
+    }
+    n
+}
+
+pub fn set_nonblocking(fd: i32) needs { Libc } {
+    let _ = Libc.fcntl(fd, 4, 2048)
+}
+
+pub fn poll_fds(mut fds: [PollFd], timeout_ms: i32) -> i32 needs { Libc } {
+    Libc.poll(mut fds, fds.len(), timeout_ms)
+}
+
+// Linux pidfd_open wrapper; any failure (ENOSYS on old kernels, sandbox
+// restrictions, etc.) reports -1 so exec falls back to bounded polling.
+pub fn pidfd_open_child(pid: i32) -> i32 needs { Libc } {
+    try {
+        Libc.pidfd_open(pid, 0u32)?
+    } catch {
+        std.os.Errno { code: _ } => -1,
+    }
+}
+
+// waitpid with errno preserved as a negative return (0 = WNOHANG still running,
+// >0 = reaped pid, <0 = -errno so callers can retry EINTR without spinning).
+pub fn waitpid_try(pid: i32, mut status: WaitStatus, options: i32) -> i32 needs { Libc } {
+    try {
+        Libc.waitpid_errno(pid, mut status, options)?
+    } catch {
+        std.os.Errno { code } => -code,
+    }
+}
+
+pub fn waitpid_blocking(pid: i32, mut status: WaitStatus) -> i32 needs { Libc } {
+    let r = waitpid_try(pid, mut status, 0)
+    while r == -EINTR {
+        r = waitpid_try(pid, mut status, 0)
+    }
+    r
+}
+
+// Drain one chunk from a nonblocking descriptor.
+// 1 = bytes appended, 0 = EOF, -1 = would block (EAGAIN), -2 = hard error.
+// EINTR is retried internally so callers never lose buffered pipe data on a
+// signal.
+pub fn read_chunk_errno(fd: i32, mut out: std.bytes.Bytes) -> i32 needs { Libc } {
+    while true {
+        let chunk = std.bytes.Bytes.zeroed(16384)
+        let view = chunk.slice_mut(0u64, 16384u64)
+        let res: i64 = try {
+            Libc.read_errno(fd, mut view)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == EINTR {
+                    -3i64
+                } else if code == EAGAIN || code == EWOULDBLOCK {
+                    -1i64
+                } else {
+                    -2i64
+                }
+            },
+        }
+        if res == -3i64 {
+            // Interrupted before reading; retry the same descriptor.
+        } else if res == 0 {
+            return 0
+        } else if res < 0 {
+            return res.to_i32()
+        } else {
+            out.push_bytes(chunk.view_of()[0..res.to_u64()])
+            return 1
+        }
+    }
+    0
+}

@@ -1,0 +1,5 @@
+namespace guest.err
+
+pub struct Failure {
+    pub message: str
+}

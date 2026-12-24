@@ -1,0 +1,345 @@
+namespace biodome.core.planner
+
+priv fn push_json_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == 8 {
+            out.push_str("\\b")
+        } else if b == 12 {
+            out.push_str("\\f")
+        } else if b < 32 {
+            out.push_str("\\u00")
+            push_hex_byte(mut out, (b >> 4) & 15)
+            push_hex_byte(mut out, b & 15)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte('"')
+}
+
+priv fn push_hex_byte(mut out: std.bytes.Bytes, d: u8) {
+    if d < 10 {
+        out.push_byte('0' + d)
+    } else {
+        out.push_byte('a' + d - 10)
+    }
+}
+
+pub fn push_json_string_array(mut out: std.bytes.Bytes, xs: Vec<str>) {
+    out.push_byte('[')
+    let first = true
+    for x in xs {
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        push_json_string(mut out, x)
+    }
+    out.push_byte(']')
+}
+
+priv fn push_json_env_merged(
+    mut out: std.bytes.Bytes,
+    env: Vec<biodome.core.config.EnvVar>,
+    services: Vec<biodome.core.config.Service>,
+) {
+    let service_env = biodome.core.config.service_env_vars(services)
+    out.push_byte('{')
+    let first = true
+    for kv in env {
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        push_json_string(mut out, kv.key)
+        out.push_byte(':')
+        push_json_string(mut out, kv.value)
+    }
+    for kv in service_env {
+        let shadowed = false
+        for existing in env {
+            if existing.key == kv.key {
+                shadowed = true
+            }
+        }
+        if !shadowed {
+            if !first {
+                out.push_byte(',')
+            }
+            first = false
+            push_json_string(mut out, kv.key)
+            out.push_byte(':')
+            push_json_string(mut out, kv.value)
+        }
+    }
+    out.push_byte('}')
+}
+
+pub fn select_target(
+    cfg: biodome.core.config.Config,
+    target_override: str,
+    target_seen: bool,
+) -> u64 fails { biodome.core.Failure } {
+    let target_name = if target_seen {
+        target_override.clone()
+    } else {
+        cfg.defaults_target.clone()
+    }
+    match biodome.core.config.find_target_index(cfg.targets, target_name) {
+        .Some(idx) => idx,
+        .None => fail biodome.core.Failure { message: "unknown target '$target_name'" },
+    }
+}
+
+pub fn select_action(
+    cfg: biodome.core.config.Config,
+    action_name: str,
+) -> u64 fails { biodome.core.Failure } {
+    match biodome.core.config.find_action_index(cfg.actions, action_name) {
+        .Some(idx) => idx,
+        .None => fail biodome.core.Failure { message: "unknown action '$action_name'" },
+    }
+}
+
+pub fn select_profile(
+    cfg: biodome.core.config.Config,
+    action_idx: Option<u64>,
+    profile_override: str,
+    profile_override_seen: bool,
+) -> (str, Option<u64>) fails { biodome.core.Failure } {
+    let profile_name = if profile_override_seen {
+        profile_override.clone()
+    } else if action_idx is .Some(idx) {
+        if cfg.actions[idx].profile_seen {
+            cfg.actions[idx].profile.clone()
+        } else if cfg.defaults_profile_seen {
+            cfg.defaults_profile.clone()
+        } else {
+            ""
+        }
+    } else if cfg.defaults_profile_seen {
+        cfg.defaults_profile.clone()
+    } else {
+        ""
+    }
+    if profile_name.len() == 0 {
+        return ("", .None)
+    }
+    match biodome.core.config.find_profile_index(cfg.profiles, profile_name) {
+        .Some(idx) => (profile_name, .Some(idx)),
+        .None => fail biodome.core.Failure { message: "unknown profile '$profile_name'" },
+    }
+}
+
+pub fn plan_json_bytes(
+    cfg: biodome.core.config.Config,
+    target_idx: u64,
+    action_idx: u64,
+    profile_name: str,
+    profile_idx: Option<u64>,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"project\":")
+    push_json_string(mut out, cfg.project_name)
+    out.push_str(",\"target\":")
+    push_json_string(mut out, cfg.targets[target_idx].name)
+    out.push_str(",\"runtime\":")
+    push_json_string(mut out, cfg.targets[target_idx].runtime)
+    out.push_str(",\"profile\":")
+    push_json_string(mut out, profile_name)
+    out.push_str(",\"action\":")
+    push_json_string(mut out, cfg.actions[action_idx].name)
+    out.push_str(",\"command\":")
+    push_json_string_array(mut out, cfg.actions[action_idx].command)
+    out.push_str(",\"env\":")
+    if profile_idx is .Some(idx) {
+        push_json_env_merged(mut out, cfg.profiles[idx].env, cfg.services)
+    } else {
+        push_json_env_merged(mut out, [], cfg.services)
+    }
+    out.push_str(",\"outputs\":")
+    push_json_string_array(mut out, cfg.actions[action_idx].outputs)
+    out.push_str("}\n")
+    out
+}
+
+pub fn plan_json(
+    cfg: biodome.core.config.Config,
+    target_override: str,
+    target_seen: bool,
+    action_name: str,
+    profile_override: str,
+    profile_override_seen: bool,
+) -> std.bytes.Bytes fails { biodome.core.Failure } {
+    let target_idx = select_target(cfg, target_override, target_seen)?
+    let action_idx = select_action(cfg, action_name)?
+    let selection = select_profile(cfg, .Some(action_idx), profile_override, profile_override_seen)?
+    let profile_name = selection.0
+    let profile_idx = selection.1
+    plan_json_bytes(cfg, target_idx, action_idx, profile_name, profile_idx)
+}
+
+pub fn resolve_json_bytes(
+    cfg: biodome.core.config.Config,
+    target_idx: u64,
+    profile_name: str,
+    profile_idx: Option<u64>,
+    action_idx: Option<u64>,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(768)
+    out.push_str("{\"project\":")
+    push_json_string(mut out, cfg.project_name)
+    out.push_str(",\"target\":")
+    push_json_string(mut out, cfg.targets[target_idx].name)
+    out.push_str(",\"runtime\":")
+    push_json_string(mut out, cfg.targets[target_idx].runtime)
+    out.push_str(",\"profile\":")
+    push_json_string(mut out, profile_name)
+    out.push_str(",\"env\":")
+    if profile_idx is .Some(idx) {
+        push_json_env_merged(mut out, cfg.profiles[idx].env, cfg.services)
+    } else {
+        push_json_env_merged(mut out, [], cfg.services)
+    }
+    out.push_str(",\"recipes\":{")
+    let first_recipe = true
+    for r in cfg.recipes {
+        if !first_recipe {
+            out.push_byte(',')
+        }
+        first_recipe = false
+        push_json_string(mut out, r.name)
+        out.push_str(":{\"source\":")
+        push_json_string(mut out, r.source)
+        out.push_byte('}')
+    }
+    out.push_str("},\"processes\":{")
+    let first_process = true
+    for p in cfg.processes {
+        if !first_process {
+            out.push_byte(',')
+        }
+        first_process = false
+        push_json_string(mut out, p.name)
+        out.push_str(":{\"command\":")
+        push_json_string_array(mut out, p.command)
+        out.push_str(",\"port\":")
+        out.push_u64(p.port)
+        out.push_str(",\"health\":")
+        push_json_string(mut out, p.health)
+        out.push_byte('}')
+    }
+    out.push_str("},\"action\":")
+    if action_idx is .Some(idx) {
+        push_json_string(mut out, cfg.actions[idx].name)
+    } else {
+        push_json_string(mut out, "")
+    }
+    if action_idx is .Some(idx) {
+        if cfg.actions[idx].intent_seen {
+            out.push_str(",\"intent\":")
+            push_json_string(mut out, cfg.actions[idx].intent)
+        }
+    }
+    out.push_str(",\"command\":")
+    if action_idx is .Some(idx) {
+        push_json_string_array(mut out, cfg.actions[idx].command)
+    } else {
+        out.push_str("[]")
+    }
+    out.push_str(",\"outputs\":")
+    if action_idx is .Some(idx) {
+        push_json_string_array(mut out, cfg.actions[idx].outputs)
+    } else {
+        out.push_str("[]")
+    }
+    if action_idx is .Some(idx) {
+        if cfg.actions[idx].result_seen {
+            out.push_str(",\"result\":")
+            push_json_string(mut out, cfg.actions[idx].result)
+        }
+    }
+    out.push_str(",\"requires\":")
+    if action_idx is .Some(idx) {
+        push_json_string_array(mut out, cfg.actions[idx].requires_processes)
+    } else {
+        out.push_str("[]")
+    }
+    if action_idx is .Some(idx) {
+        if cfg.actions[idx].secrets.len() > 0 {
+            out.push_str(",\"secrets\":")
+            push_json_string_array(mut out, cfg.actions[idx].secrets)
+        }
+    }
+    out.push_str(",\"timeout\":")
+    if action_idx is .Some(idx) {
+        push_json_string(mut out, cfg.actions[idx].timeout)
+    } else {
+        push_json_string(mut out, "10m")
+    }
+    out.push_str(",\"cleanup\":")
+    if action_idx is .Some(idx) {
+        push_json_string(mut out, cfg.actions[idx].cleanup)
+    } else {
+        push_json_string(mut out, "always")
+    }
+    out.push_str(",\"input\":")
+    if action_idx is .Some(idx) {
+        if cfg.actions[idx].input_seen {
+            out.push_str(cfg.actions[idx].input_json)
+        } else if cfg.actions[idx].base_url.len() > 0 {
+            out.push_str("{\"baseUrl\":")
+            push_json_string(mut out, cfg.actions[idx].base_url)
+            out.push_byte('}')
+        } else {
+            out.push_str("{}")
+        }
+    } else {
+        out.push_str("{}")
+    }
+    out.push_str("}\n")
+    out
+}
+
+pub fn resolve_json(
+    cfg: biodome.core.config.Config,
+    target_override: str,
+    target_seen: bool,
+    profile_override: str,
+    profile_override_seen: bool,
+    action_name: str,
+    action_seen: bool,
+) -> std.bytes.Bytes fails { biodome.core.Failure } {
+    let target_idx = select_target(cfg, target_override, target_seen)?
+    let action_idx: Option<u64> = if action_seen {
+        .Some(select_action(cfg, action_name)?)
+    } else {
+        .None
+    }
+    let selection = select_profile(cfg, action_idx, profile_override, profile_override_seen)?
+    let profile_name = selection.0
+    let profile_idx = selection.1
+    resolve_json_bytes(cfg, target_idx, profile_name, profile_idx, action_idx)
+}
+
+pub fn validate_json_bytes(cfg: biodome.core.config.Config) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"valid\":true,\"project\":")
+    push_json_string(mut out, cfg.project_name)
+    out.push_str("}\n")
+    out
+}

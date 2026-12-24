@@ -58,24 +58,32 @@ that direction is off.
 - **Egress** entries are `host`, `host:port`, `*.domain[:port]`, an IP, or a
   CIDR. `["*"]` allows every public destination. The guest gets HTTP CONNECT and
   SOCKS5 shims on loopback plus a DNS shim; all traffic crosses virtio-vsock to
-  a per-sandbox `netd` process on the host, which resolves names, enforces the
-  allowlist, and writes an audit log. Cloud metadata, loopback, and private
-  ranges are denied unless an explicit IP or CIDR allows them, and the resolved
-  address is re-checked to prevent DNS rebinding.
+  per-sandbox host helpers (`biodome-egress`, orchestrated by
+  `biodome-network`), which resolve names, enforce the allowlist, and write an
+  audit log. Cloud metadata, loopback, and private ranges are denied unless an
+  explicit IP or CIDR allows them, and the resolved address is re-checked to
+  prevent DNS rebinding.
 - **Ingress** forwards a host TCP port to a guest port over vsock. It binds
   `127.0.0.1` by default, allocates an ephemeral host port unless `hostPort` is
   pinned, and can wait for the guest port to accept before `up` returns.
-- `netd` owns both sets of listeners and is started with the sandbox; the
-  short-lived CLI never holds them. `microvm ports` and `microvm policy` expose
-  the resolved state, and `egress.jsonl` records allow/deny decisions.
+- `biodome-network` orchestrates detached helper processes: one
+  `biodome-forward` per ingress rule and `biodome-egress` for egress. The
+  short-lived `microvm` CLI never holds the listeners. `microvm ports` and
+  `microvm policy` expose the resolved state, `egress.jsonl` records allow/deny
+  decisions, and compatibility `netd.json`/`netd-process.json` records remain
+  in the sandbox directory.
 
 There is still no NIC, no tap, and no root: the guest only has loopback, and
 both directions are proxied through vsock. UDP beyond DNS is not supported.
 
-## Performance
+## Performance (historical Go-era baseline)
 
-Measured on the development host (16 cores, AMD SVM, Firecracker 1.17, guest
-kernel 6.1.102, 1 GiB sandbox):
+These figures were measured on the development host (16 cores, AMD SVM,
+Firecracker 1.17, guest kernel 6.1.102, 1 GiB sandbox) with the earlier Go
+runtime. They are retained as a historical baseline, not as Blood
+measurements; re-measure on your host. See the
+[Blood local lifecycle comparison](../../blood/BUILD.md#comparing-local-lifecycle-latency)
+for newer native lifecycle numbers.
 
 | Operation                                           | Time        |
 | --------------------------------------------------- | ----------- |
@@ -101,19 +109,25 @@ export default function local(ctx) {
 Requirements:
 
 - Linux with `/dev/kvm`, Firecracker, and a compatible guest kernel. The native
-  runtime, guest agent, tests, and scripts live in `runtime/microvm/` in this repo.
-- Run `npm run microvm:build` and `npm run microvm:rootfs` from the Biodome root.
-  The driver resolves the bundled binary automatically; `BIODOME_MICROVM_BIN`
-  optionally selects another binary. See [native setup](../../runtime/microvm/README.md).
+  runtime and guest agent are implemented in Blood under
+  [`blood/`](../../blood/README.md); external assets and historical benchmarks
+  remain under `packages/core/runtime/microvm/` in this repo.
+- From the repository root, run `make -C blood toolchain docker-image` once,
+  then `npm run microvm:build` (Blood `docker-core`) and `npm run microvm:rootfs`
+  (assets + Blood `docker-guest`). The driver resolves `blood/bin/microvm`
+  automatically in a source checkout; installed npm packages require an
+  absolute `BIODOME_MICROVM_BIN`. Locally available Docker images only—image
+  import never pulls. See [native setup](../../packages/core/runtime/microvm/README.md)
+  and the [microvm CLI notes](../../blood/microvm/README.md).
 - `MICROVM_HOME` for images and sandboxes (defaults to
-  `~/.local/state/microvm`). Use a disk-backed path: each image snapshot is the
-  size of guest RAM.
+  `~/.local/state/microvm`). Use a clean, private (`0700`), short, disk-backed
+  path separate from any legacy Go runtime state: each image snapshot is the
+  size of guest RAM. Rebuild images/templates after rebuilding the Blood
+  runtime or guest assets.
 
 ## Open items
 
-- Egress proxy and allowlist enforcement.
 - A long-lived runtime API so callers do not pay CLI startup per action.
-- Image rebuilds when the guest agent changes (the agent is baked into the
-  image rootfs).
-- Port forwarding for services that must be reachable from the host.
 - `logs.stream` / `restart` equivalents.
+- TLS termination, UDP beyond DNS, stable host ports across restarts, and
+  durable per-sandbox disk.

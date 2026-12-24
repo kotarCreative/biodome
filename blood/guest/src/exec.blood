@@ -1,0 +1,433 @@
+namespace guest.exec
+
+priv fn env_set(mut env: Vec<(str, str)>, key: str, value: str) {
+    let i: u64 = 0
+    while i < env.len() {
+        let existing = env[i].0.clone()
+        if existing == key {
+            env[i].1 = value.clone()
+            return
+        }
+        i += 1
+    }
+    env.push((key.clone(), value.clone()))
+}
+
+priv fn new_pipe() -> Option<guest.sys.PipePair> needs { guest.sys.Libc } {
+    let p = guest.sys.PipePair { read: -1, write: -1 }
+    if guest.sys.Libc.pipe2(mut p, 524288) == 0 {
+        .Some(p)
+    } else {
+        .None
+    }
+}
+
+priv fn drain_stream(fd: i32, mut buf: std.bytes.Bytes, revents: i16) -> bool needs { guest.sys.Libc } {
+    while true {
+        let r = guest.sys.read_chunk_errno(fd, mut buf)
+        if r == 1 {
+            // Keep reading while bytes are immediately available.
+        } else if r == 0 || r == -2 {
+            return false
+        } else {
+            if (revents & (guest.sys.POLLHUP | guest.sys.POLLERR | guest.sys.POLLNVAL)) != 0i16 {
+                return false
+            }
+            return true
+        }
+    }
+    true
+}
+
+fn path_exists_executable(path: str) -> bool needs { guest.sys.Libc } {
+    guest.sys.access(path, 1) == 0
+}
+
+priv fn resolve_program(program: str) -> Option<str> needs { std.sys.Env, guest.sys.Libc } {
+    if program.contains("/") {
+        return .Some(program.clone())
+    }
+    let path_env = std.sys.Env.var("PATH") ?? "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    let dirs = path_env.split(":")
+    for dir in dirs {
+        let d = if dir.len() == 0 { "." } else { dir }
+        let candidate = if d.byte(d.len() - 1) == '/' {
+            "${d}${program}"
+        } else {
+            "${d}/${program}"
+        }
+        if path_exists_executable(candidate) {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+priv fn child_fail(report_fd: i32, msg: str) needs { guest.sys.Libc, std.sys.ProcSys } {
+    let _ = guest.sys.write_all(report_fd, msg)
+    let _ = guest.sys.Libc.close(report_fd)
+    std.sys.ProcSys._exit(127)
+}
+
+pub fn run_exec(req: guest.json.Request, egress: bool) -> guest.proto.Response needs { std.sys.Env, std.sys.Fs, std.sys.ProcSys, guest.sys.Libc } {
+    let start = guest.sys.now_ns()
+    if req.cmd.len() == 0 {
+        return guest.proto.Response {
+            id: req.id,
+            stdout: std.bytes.Bytes.new(),
+            stderr: std.bytes.Bytes.new(),
+            exit: -1,
+            err: "empty cmd",
+            dur_ms: 0,
+            tar: std.bytes.Bytes.new(),
+        }
+    }
+
+    let timeout_ms: i64 = if req.timeout_ms > 0 { req.timeout_ms } else { 60000i64 }
+    let timeout_ns = timeout_ms * 1000000i64
+
+    let program = req.cmd[0].clone()
+    let exec_path = match resolve_program(program) {
+        .Some(p) => p,
+        .None => {
+            let dur = (guest.sys.now_ns() - start) / 1000000i64
+            return guest.proto.error_at(req.id, "exec: \"${program}\": executable file not found in $$PATH", dur)
+        },
+    }
+
+    let envs: Vec<(str, str)> = []
+    env_set(mut envs, "PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    env_set(mut envs, "HOME", "/root")
+    let current = std.sys.Env.vars()
+    for pair in current {
+        env_set(mut envs, pair.0, pair.1)
+    }
+    if egress {
+        env_set(mut envs, "HTTP_PROXY", "http://127.0.0.1:3128")
+        env_set(mut envs, "HTTPS_PROXY", "http://127.0.0.1:3128")
+        env_set(mut envs, "ALL_PROXY", "socks5h://127.0.0.1:1080")
+        env_set(mut envs, "NO_PROXY", "localhost,127.0.0.1")
+        env_set(mut envs, "http_proxy", "http://127.0.0.1:3128")
+        env_set(mut envs, "https_proxy", "http://127.0.0.1:3128")
+        env_set(mut envs, "all_proxy", "socks5h://127.0.0.1:1080")
+        env_set(mut envs, "no_proxy", "localhost,127.0.0.1")
+    }
+
+    let run_as_drop = req.user.len() > 0 && req.user != "root" && req.user != "0"
+    let mut_uid: u32 = 0
+    let mut_gid: u32 = 0
+    let effective_cwd = req.cwd.clone()
+    if run_as_drop {
+        let info = try { guest.users.resolve(req.user)? } catch { guest.err.Failure { message: msg } => {
+            let dur = (guest.sys.now_ns() - start) / 1000000i64
+            return guest.proto.error_at(req.id, msg, dur)
+        } }
+        mut_uid = info.uid
+        mut_gid = info.gid
+        if info.home.len() > 0 {
+            env_set(mut envs, "HOME", info.home)
+        }
+        if effective_cwd.len() == 0 {
+            effective_cwd = info.home.clone()
+        }
+    }
+    for pair in req.env {
+        env_set(mut envs, pair.0, pair.1)
+    }
+
+    let argv: Vec<str> = []
+    for a in req.cmd {
+        argv.push(a.clone())
+    }
+    let envp: Vec<str> = []
+    for pair in envs {
+        envp.push("${pair.0}=${pair.1}")
+    }
+
+    let out_pipe = match new_pipe() {
+        .Some(p) => p,
+        .None => {
+            let dur = (guest.sys.now_ns() - start) / 1000000i64
+            return guest.proto.error_at(req.id, "pipe2 failed", dur)
+        },
+    }
+    let err_pipe = match new_pipe() {
+        .Some(p) => p,
+        .None => {
+            let _ = guest.sys.Libc.close(out_pipe.read)
+            let _ = guest.sys.Libc.close(out_pipe.write)
+            let dur = (guest.sys.now_ns() - start) / 1000000i64
+            return guest.proto.error_at(req.id, "pipe2 failed", dur)
+        },
+    }
+    let rep_pipe = match new_pipe() {
+        .Some(p) => p,
+        .None => {
+            let _ = guest.sys.Libc.close(out_pipe.read)
+            let _ = guest.sys.Libc.close(out_pipe.write)
+            let _ = guest.sys.Libc.close(err_pipe.read)
+            let _ = guest.sys.Libc.close(err_pipe.write)
+            let dur = (guest.sys.now_ns() - start) / 1000000i64
+            return guest.proto.error_at(req.id, "pipe2 failed", dur)
+        },
+    }
+
+    let pid = guest.sys.Libc.fork()
+    if pid < 0 {
+        let _ = guest.sys.Libc.close(out_pipe.read)
+        let _ = guest.sys.Libc.close(out_pipe.write)
+        let _ = guest.sys.Libc.close(err_pipe.read)
+        let _ = guest.sys.Libc.close(err_pipe.write)
+        let _ = guest.sys.Libc.close(rep_pipe.read)
+        let _ = guest.sys.Libc.close(rep_pipe.write)
+        let dur = (guest.sys.now_ns() - start) / 1000000i64
+        return guest.proto.error_at(req.id, "fork failed", dur)
+    }
+
+    if pid == 0 {
+        let _ = guest.sys.Libc.setpgid(0, 0)
+        let devnull = guest.sys.open("/dev/null", 0, 0u32)
+        if devnull >= 0 {
+            let _ = guest.sys.Libc.dup2(devnull, 0)
+            if devnull > 2 {
+                let _ = guest.sys.Libc.close(devnull)
+            }
+        } else {
+            child_fail(rep_pipe.write, "fork/exec: cannot open /dev/null")
+        }
+        let _ = guest.sys.Libc.dup2(out_pipe.write, 1)
+        let _ = guest.sys.Libc.dup2(err_pipe.write, 2)
+        let _ = guest.sys.Libc.close(out_pipe.read)
+        let _ = guest.sys.Libc.close(err_pipe.read)
+        let _ = guest.sys.Libc.close(rep_pipe.read)
+        if out_pipe.write > 2 {
+            let _ = guest.sys.Libc.close(out_pipe.write)
+        }
+        if err_pipe.write > 2 {
+            let _ = guest.sys.Libc.close(err_pipe.write)
+        }
+        if effective_cwd.len() > 0 {
+            if guest.sys.chdir(effective_cwd) != 0 {
+                child_fail(rep_pipe.write, "chdir ${effective_cwd}: failed")
+            }
+        }
+        if run_as_drop {
+            let gids: Vec<u32> = [mut_gid]
+            let _ = guest.sys.Libc.setgroups(1, gids.view_of())
+            if guest.sys.Libc.setgid(mut_gid) != 0 || guest.sys.Libc.setuid(mut_uid) != 0 {
+                child_fail(rep_pipe.write, "setuid/setgid failed")
+            }
+        }
+        guest.sys.default_sigpipe()
+        let _ = try { std.sys.ProcSys.execve(exec_path, argv, envp)? } catch { std.os.Errno { .. } => {
+            child_fail(rep_pipe.write, "fork/exec ${exec_path}: exec failed")
+            0i32
+        } }
+        child_fail(rep_pipe.write, "fork/exec ${exec_path}: exec failed")
+    }
+
+    // Parent
+    let pidfd = guest.sys.pidfd_open_child(pid)
+    let _ = guest.sys.Libc.close(out_pipe.write)
+    let _ = guest.sys.Libc.close(err_pipe.write)
+    let _ = guest.sys.Libc.close(rep_pipe.write)
+    guest.sys.set_nonblocking(out_pipe.read)
+    guest.sys.set_nonblocking(err_pipe.read)
+    guest.sys.set_nonblocking(rep_pipe.read)
+
+    let stdout_buf = std.bytes.Bytes.new()
+    let stderr_buf = std.bytes.Bytes.new()
+    let out_fd = out_pipe.read
+    let err_fd = err_pipe.read
+    let out_open = true
+    let err_open = true
+    let child_done = false
+    let timed_out = false
+    let status = guest.sys.WaitStatus { value: 0 }
+    let deadline_ns = start + timeout_ns
+    let drain_deadline_ns: i64 = 0
+    let done = false
+    let wait_reaped = true
+
+    while !done {
+        let now = guest.sys.now_ns()
+
+        // Reap any already-exited child without blocking.
+        if !child_done {
+            let r = guest.sys.waitpid_try(pid, mut status, guest.sys.WNOHANG)
+            if r == pid {
+                child_done = true
+                if drain_deadline_ns == 0 {
+                    drain_deadline_ns = now + 1000000000i64
+                }
+                if pidfd >= 0 {
+                    let _ = guest.sys.Libc.close(pidfd)
+                    pidfd = -1
+                }
+            } else if r < 0 && r != -guest.sys.EINTR {
+                child_done = true
+                wait_reaped = false
+                if drain_deadline_ns == 0 {
+                    drain_deadline_ns = now + 1000000000i64
+                }
+                if pidfd >= 0 {
+                    let _ = guest.sys.Libc.close(pidfd)
+                    pidfd = -1
+                }
+            }
+        }
+
+        // Signal only while the unreaped pid still owns its process group.
+        // Once waitpid succeeds below we never signal this pid again.
+        if !child_done && !timed_out && now >= deadline_ns {
+            timed_out = true
+            let _ = guest.sys.Libc.kill(-pid, guest.sys.SIGKILL)
+            let _ = guest.sys.Libc.kill(pid, guest.sys.SIGKILL)
+            if drain_deadline_ns == 0 {
+                drain_deadline_ns = now + 1000000000i64
+            }
+        }
+
+        if child_done && !out_open && !err_open {
+            done = true
+        } else if child_done && drain_deadline_ns > 0 && now >= drain_deadline_ns {
+            if out_open {
+                let _ = guest.sys.Libc.close(out_fd)
+                out_open = false
+            }
+            if err_open {
+                let _ = guest.sys.Libc.close(err_fd)
+                err_open = false
+            }
+            done = true
+        } else if timed_out && !child_done && drain_deadline_ns > 0 && now >= drain_deadline_ns {
+            // Descendants may still hold pipes open after the group was killed;
+            // release our readers but keep waiting (bounded) to reap the child.
+            if out_open {
+                let _ = guest.sys.Libc.close(out_fd)
+                out_open = false
+            }
+            if err_open {
+                let _ = guest.sys.Libc.close(err_fd)
+                err_open = false
+            }
+        }
+
+        if !done {
+            let target_ns: i64 = if child_done || timed_out {
+                drain_deadline_ns
+            } else {
+                deadline_ns
+            }
+            let poll_now = guest.sys.now_ns()
+            let wait_ms: i32 = if target_ns > poll_now {
+                let rem_ns = target_ns - poll_now
+                let rounded = (rem_ns + 999999i64) / 1000000i64
+                if rounded > 2147483647i64 {
+                    2147483647
+                } else if rounded < 1i64 {
+                    1
+                } else {
+                    rounded.to_i32()
+                }
+            } else {
+                20
+            }
+            // Without a pidfd, wake periodically to reap with bounded sleeps.
+            // With a pidfd, poll blocks until exit, I/O, or the deadline.
+            let effective_wait: i32 = if pidfd < 0 && !child_done && wait_ms > 20i32 {
+                20i32
+            } else {
+                wait_ms
+            }
+            let pfds: Vec<guest.sys.PollFd> = [
+                guest.sys.PollFd { fd: pidfd, events: guest.sys.POLLIN, revents: 0i16 },
+                guest.sys.PollFd { fd: if out_open { out_fd } else { -1 }, events: guest.sys.POLLIN, revents: 0i16 },
+                guest.sys.PollFd { fd: if err_open { err_fd } else { -1 }, events: guest.sys.POLLIN, revents: 0i16 },
+            ]
+            let p = guest.sys.poll_fds(mut pfds, effective_wait)
+            if p > 0 {
+                if !child_done && pidfd >= 0 && (pfds[0].revents & (guest.sys.POLLIN | guest.sys.POLLERR | guest.sys.POLLHUP | guest.sys.POLLNVAL)) != 0i16 {
+                    let r = guest.sys.waitpid_blocking(pid, mut status)
+                    child_done = true
+                    if r != pid {
+                        wait_reaped = false
+                    }
+                    if drain_deadline_ns == 0 {
+                        drain_deadline_ns = guest.sys.now_ns() + 1000000000i64
+                    }
+                    let _ = guest.sys.Libc.close(pidfd)
+                    pidfd = -1
+                }
+                if out_open && pfds[1].revents != 0i16 {
+                    out_open = drain_stream(out_fd, mut stdout_buf, pfds[1].revents)
+                    if !out_open {
+                        let _ = guest.sys.Libc.close(out_fd)
+                    }
+                }
+                if err_open && pfds[2].revents != 0i16 {
+                    err_open = drain_stream(err_fd, mut stderr_buf, pfds[2].revents)
+                    if !err_open {
+                        let _ = guest.sys.Libc.close(err_fd)
+                    }
+                }
+            }
+        }
+    }
+
+    if out_open {
+        let _ = guest.sys.Libc.close(out_fd)
+        out_open = false
+    }
+    if err_open {
+        let _ = guest.sys.Libc.close(err_fd)
+        err_open = false
+    }
+    if pidfd >= 0 {
+        let _ = guest.sys.Libc.close(pidfd)
+        pidfd = -1
+    }
+
+    // Read child exec error report (closed by CLOEXEC on successful exec).
+    let report = std.bytes.Bytes.new()
+    let report_done = false
+    while !report_done {
+        let rr = guest.sys.read_chunk_errno(rep_pipe.read, mut report)
+        if rr != 1 {
+            report_done = true
+        }
+    }
+    let _ = guest.sys.Libc.close(rep_pipe.read)
+    let report_text = try { report.to_str()? } catch { std.Malformed { .. } => "" }
+
+    let mut_exit: i32 = -1
+    let mut_err = ""
+    if timed_out {
+        mut_exit = 124
+        mut_err = "timeout"
+    } else if report_text.len() > 0 {
+        mut_exit = -1
+        mut_err = report_text
+    } else if !wait_reaped {
+        mut_exit = -1
+        mut_err = "waitpid failed"
+    } else {
+        let sig = status.value & 0x7f
+        if sig == 0 {
+            mut_exit = (status.value >> 8) & 0xff
+        } else {
+            mut_exit = -1
+        }
+    }
+
+    let dur_ms = (guest.sys.now_ns() - start) / 1000000i64
+    guest.proto.Response {
+        id: req.id,
+        stdout: stdout_buf,
+        stderr: stderr_buf,
+        exit: mut_exit,
+        err: mut_err,
+        dur_ms: dur_ms,
+        tar: std.bytes.Bytes.new(),
+    }
+}

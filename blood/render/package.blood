@@ -1,0 +1,7 @@
+Package {
+    name: "biodome-render"
+    entry: "render.main"
+    ffi: Ffi {
+        symbols: ["getcwd"]
+    }
+}

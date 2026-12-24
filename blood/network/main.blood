@@ -1,0 +1,2535 @@
+// Native Blood 0.0.19 per-sandbox network orchestration for Firecracker VMs.
+//
+// Commands:
+//   biodome-network validate POLICY_PATH
+//   biodome-network start NAME POLICY_PATH
+//   biodome-network ports NAME --json
+//   biodome-network egress NAME
+//   biodome-network stop NAME
+//
+// Ingress listeners are owned by detached sibling biodome-forward processes
+// (one per rule) started with a scrubbed environment. Egress is delegated to
+// the sibling biodome-egress helper after every ingress forwarder is ready.
+// State lives in $MICROVM_HOME/sandboxes/NAME/network.json plus the compatible
+// netd.json / netd-process.json records.
+
+namespace network.cli
+
+const MAX_POLICY_BYTES: u64 = 1_048_576u64
+const MAX_STATE_BYTES: u64 = 1_048_576u64
+const MAX_RULES: u64 = 256u64
+const MAX_EGRESS_RULES: u64 = 4096u64
+const READY_TIMEOUT_NS: u64 = 10_000_000_000u64
+const VALIDATE_TIMEOUT_NS: u64 = 10_000_000_000u64
+const EGRESS_START_TIMEOUT_NS: u64 = 30_000_000_000u64
+const STOP_TERM_WAIT_NS: u64 = 2_000_000_000u64
+const STOP_KILL_WAIT_NS: u64 = 2_000_000_000u64
+const PORT_FREE_WAIT_NS: u64 = 3_000_000_000u64
+const WAIT_PORT_TIMEOUT_NS: u64 = 30_000_000_000u64
+const POLL_SLEEP_MS: u64 = 20u64
+const SIGTERM: i32 = 15i32
+const SIGKILL: i32 = 9i32
+const SAFE_PATH: str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+struct Failure {
+    message: str
+}
+
+struct IngressRule {
+    guest_port: u64
+    host_port: u64
+    bind: str
+    wait: bool
+}
+
+struct PolicyConfig {
+    egress: Vec<str>
+    ingress: Vec<IngressRule>
+}
+
+struct ResolvedIngress {
+    guest_port: u64
+    host_port: u64
+    bind: str
+}
+
+struct DaemonRecord {
+    kind: str
+    pid: u64
+    start_ticks: u64
+    program: str
+    socket: str
+    guest_port: u64
+    host_port: u64
+    bind: str
+    policy: str
+}
+
+struct NetworkState {
+    format_version: u64
+    name: str
+    vsock: str
+    policy_path: str
+    egress: Vec<str>
+    ingress: Vec<ResolvedIngress>
+    daemons: Vec<DaemonRecord>
+}
+
+struct Target {
+    pid: u64
+    start_ticks: u64
+    kind: str
+}
+
+struct ProcInfo {
+    state: u8
+    start_ticks: u64
+}
+
+struct CmdResult {
+    code: u8
+    stdout: Vec<u8>
+    stderr: Vec<u8>
+    spawn_error: bool
+}
+
+// ---------------------------------------------------------------- small helpers
+
+fn join_path(a: str, b: str) -> str {
+    if a.len() == 0u64 {
+        return b.clone()
+    }
+    if b.len() == 0u64 {
+        return a.clone()
+    }
+    if a.byte(a.len() - 1u64) == '/' {
+        "${a}${b}"
+    } else {
+        "${a}/${b}"
+    }
+}
+
+fn parent_of(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let i = end
+    while i > 0u64 && path.byte(i - 1u64) != '/' {
+        i -= 1u64
+    }
+    if i == 0u64 {
+        return ".".clone()
+    }
+    if i == 1u64 {
+        return "/".clone()
+    }
+    path[0..(i - 1u64)].clone()
+}
+
+fn contains_str(xs: Vec<str>, needle: str) -> bool {
+    for x in xs {
+        if x == needle {
+            return true
+        }
+    }
+    false
+}
+
+fn ensure_no_nul(s: str, label: str) fails { Failure } {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 0u8 {
+            fail Failure { message: "${label} must not contain a NUL byte" }
+        }
+        i += 1u64
+    }
+}
+
+fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+fn valid_sandbox_name(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > 64u64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        let alnum = is_ascii_alpha(b) || is_ascii_digit(b)
+        if i == 0u64 {
+            if !alnum {
+                return false
+            }
+        } else if !(alnum || b == '_' || b == '-' || b == '.') {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn validate_sandbox_name(name: str) fails { Failure } {
+    if !valid_sandbox_name(name) {
+        fail Failure { message: "invalid sandbox name '${name}': use 1-64 characters [A-Za-z0-9._-] starting with an ASCII letter or digit" }
+    }
+}
+
+fn env_value(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            if v.len() == 0u64 {
+                .None
+            } else {
+                .Some(v)
+            }
+        },
+        .None => .None,
+    }
+}
+
+fn abs_path(raw: str, label: str) -> str needs { std.sys.FsSys } fails { Failure } {
+    if raw.len() == 0u64 {
+        fail Failure { message: "${label} must not be empty" }
+    }
+    if raw.len() > 4096u64 {
+        fail Failure { message: "${label} is too long" }
+    }
+    ensure_no_nul(raw, label)?
+    let base = if raw.starts_with("/") {
+        raw.clone()
+    } else {
+        let cwd = try {
+            std.sys.cwd()?
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => fail Failure { message: "cannot determine current directory for ${label}" },
+        }
+        "${cwd}/${raw}"
+    }
+    let out = ""
+    for part in base.split("/") {
+        if part == ".." {
+            fail Failure { message: "${label} must not contain '..' path components" }
+        } else if part.len() > 0u64 && part != "." {
+            out.push("/")
+            out.push(part)
+        }
+    }
+    if out.len() == 0u64 {
+        "/".clone()
+    } else {
+        out
+    }
+}
+
+fn current_euid_or_fail() -> u32 fails { Failure } {
+    match std.os.current_euid() {
+        .Some(v) => v,
+        .None => fail Failure { message: "cannot determine effective user id" },
+    }
+}
+
+fn kind_of(st: std.sys.CStat) -> u16 {
+    std.sys.stat_mode(st) & 0o170000u16
+}
+
+fn mode_of(st: std.sys.CStat) -> u16 {
+    std.sys.stat_mode(st) & 0o7777u16
+}
+
+fn uid_of(st: std.sys.CStat) -> u32 {
+    std.sys.stat_uid(st)
+}
+
+fn path_lstat(path: str, label: str) -> Option<std.sys.CStat> needs { std.os.Libc } fails { Failure } {
+    try {
+        let st = std.os.lstat(path)?
+        .Some(st)
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT || code == std.os.ENOTDIR {
+                .None
+            } else {
+                fail Failure { message: "cannot inspect ${label}: errno ${code}" }
+            }
+        },
+    }
+}
+
+fn read_text_file_limited(path: str, max_bytes: u64, label: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Failure { message: "cannot read ${label} ${p}: ${kind.message()}" },
+        std.Malformed { .. } => fail Failure { message: "${label} is not valid UTF-8: ${path}" },
+    }
+    if text.len() > max_bytes {
+        fail Failure { message: "${label} exceeds ${max_bytes} bytes: ${path}" }
+    }
+    text
+}
+
+fn chmod_private_file(path: str, label: str) needs { std.sys.Fs } fails { Failure } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Failure { message: "cannot open ${label}: ${path}" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.set_file_mode(fd, 0o600u32)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Failure { message: "cannot chmod ${label}: ${path}" },
+    }
+}
+
+fn write_private_text(path: str, text: str, label: str) needs { std.sys.Fs } fails { Failure } {
+    let raw = std.bytes.of_str(text)
+    try {
+        std.sys.Fs.write_atomic(path, raw.view_of())?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Failure { message: "cannot write ${label}: ${path}" },
+    }
+    chmod_private_file(path, label)?
+}
+
+fn remove_path_quiet(path: str) needs { std.sys.Fs } {
+    let ignored: Option<()> = try {
+        .Some(std.sys.Fs.remove(path)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let _ = ignored
+}
+
+fn remove_path(path: str, label: str) needs { std.sys.Fs } fails { Failure } {
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            fail Failure { message: "cannot remove ${label} ${path}: ${kind.message()}" }
+        },
+    }
+}
+
+fn write_stdout_text(text: str) needs { std.sys.Stdio } fails { Failure } {
+    let raw = std.bytes.of_str(text)
+    try {
+        std.sys.Stdio.write_out(raw.view_of())?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Failure { message: "cannot write standard output" },
+    }
+}
+
+fn write_stdout_bytes(data: [u8]) needs { std.sys.Stdio } {
+    if data.len() == 0u64 {
+        return
+    }
+    try {
+        std.sys.Stdio.write_out(data)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => (),
+    }
+}
+
+fn write_stderr_bytes(data: [u8]) needs { std.sys.Stdio } {
+    if data.len() == 0u64 {
+        return
+    }
+    try {
+        std.sys.Stdio.write_err_bytes(data)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => (),
+    }
+}
+
+fn parse_u64_digits(text: str) -> Option<u64> {
+    if text.len() == 0u64 || text.len() > 20u64 {
+        return .None
+    }
+    let value: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if !is_ascii_digit(b) {
+            return .None
+        }
+        let d = (b - '0').to_u64()
+        if value > (std.u64.MAX - d) / 10u64 {
+            return .None
+        }
+        value = value * 10u64 + d
+        i += 1u64
+    }
+    .Some(value)
+}
+
+fn u64_text(v: u64) -> str {
+    let out = ""
+    out.push_u64(v)
+    out
+}
+
+// ---------------------------------------------------------------- JSON helpers
+
+fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            let hi = (b >> 4u8) & 15u8
+            let lo = b & 15u8
+            out.push_byte(if hi < 10u8 { '0' + hi } else { 'a' + (hi - 10u8) })
+            out.push_byte(if lo < 10u8 { '0' + lo } else { 'a' + (lo - 10u8) })
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_byte('"')
+}
+
+fn push_kv_str(mut out: std.bytes.Bytes, first: bool, key: str, value: str) {
+    if !first {
+        out.push_byte(',')
+    }
+    push_json_str(mut out, key)
+    out.push_byte(':')
+    push_json_str(mut out, value)
+}
+
+fn push_kv_u64(mut out: std.bytes.Bytes, first: bool, key: str, value: u64) {
+    if !first {
+        out.push_byte(',')
+    }
+    push_json_str(mut out, key)
+    out.push_byte(':')
+    out.push_u64(value)
+}
+
+fn push_kv_bool(mut out: std.bytes.Bytes, first: bool, key: str, value: bool) {
+    if !first {
+        out.push_byte(',')
+    }
+    push_json_str(mut out, key)
+    out.push_byte(':')
+    out.push_str(if value { "true" } else { "false" })
+}
+
+fn json_string_array(items: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64 + items.len() * 16u64)
+    out.push_byte('[')
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        push_json_str(mut out, items[i])
+        i += 1u64
+    }
+    out.push_byte(']')
+    let text_opt: Option<str> = try {
+        .Some(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let text = match text_opt {
+        .Some(v) => v,
+        .None => "[]".clone(),
+    }
+    text
+}
+
+fn resolved_json(ingress: Vec<ResolvedIngress>) -> str {
+    let out = std.bytes.Bytes.with_capacity(32u64 + ingress.len() * 64u64)
+    out.push_byte('[')
+    let i: u64 = 0u64
+    while i < ingress.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        let item = ingress[i]
+        out.push_byte('{')
+        push_kv_u64(mut out, true, "guest_port", item.guest_port)
+        push_kv_u64(mut out, false, "host_port", item.host_port)
+        push_kv_str(mut out, false, "bind", item.bind)
+        out.push_byte('}')
+        i += 1u64
+    }
+    out.push_byte(']')
+    let text_opt: Option<str> = try {
+        .Some(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let text = match text_opt {
+        .Some(v) => v,
+        .None => "[]".clone(),
+    }
+    text
+}
+
+fn node_string(node: std.json.DocNode, label: str) -> str fails { Failure } {
+    if !node.is_str() {
+        fail Failure { message: "${label} must be a string" }
+    }
+    match node.as_str() {
+        .Some(v) => {
+            ensure_no_nul(v, label)?
+            v
+        },
+        .None => fail Failure { message: "${label} must be a string" },
+    }
+}
+
+fn node_u64(node: std.json.DocNode, label: str) -> u64 fails { Failure } {
+    if !node.is_number() {
+        fail Failure { message: "${label} must be a non-negative integer" }
+    }
+    match node.as_u64() {
+        .Some(v) => v,
+        .None => fail Failure { message: "${label} must be a non-negative integer" },
+    }
+}
+
+fn node_bool(node: std.json.DocNode, label: str) -> bool fails { Failure } {
+    if !node.is_bool() {
+        fail Failure { message: "${label} must be a boolean" }
+    }
+    match node.as_bool() {
+        .Some(v) => v,
+        .None => fail Failure { message: "${label} must be a boolean" },
+    }
+}
+
+fn root_required(root: std.json.DocNode, key: str, label: str) -> std.json.DocNode fails { Failure } {
+    match root.get(key) {
+        .Some(node) => node,
+        .None => fail Failure { message: "${label} is missing required field '${key}'" },
+    }
+}
+
+// ---------------------------------------------------------------- address validation
+
+fn parse_ipv4(text: str) -> Option<u32> {
+    if text.len() == 0u64 || text.len() > 15u64 {
+        return .None
+    }
+    let value: u32 = 0u32
+    let part: u32 = 0u32
+    let digits: u64 = 0u64
+    let parts: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= text.len() {
+        if i == text.len() || text.byte(i) == '.' {
+            if digits == 0u64 || parts >= 4u64 {
+                return .None
+            }
+            value = (value << 8u32) | part
+            parts += 1u64
+            part = 0u32
+            digits = 0u64
+        } else {
+            let b = text.byte(i)
+            if !is_ascii_digit(b) {
+                return .None
+            }
+            part = part * 10u32 + (b - '0').to_u32()
+            digits += 1u64
+            if digits > 3u64 || part > 255u32 {
+                return .None
+            }
+        }
+        i += 1u64
+    }
+    if parts != 4u64 {
+        return .None
+    }
+    .Some(value)
+}
+
+fn validate_bind(bind: str, label: str) fails { Failure } {
+    if bind.len() == 0u64 {
+        fail Failure { message: "${label} must not be empty" }
+    }
+    let i: u64 = 0u64
+    while i < bind.len() {
+        let b = bind.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            fail Failure { message: "${label} contains unsupported whitespace or control characters" }
+        }
+        i += 1u64
+    }
+    if bind == "localhost" {
+        return
+    }
+    match parse_ipv4(bind) {
+        .Some(_) => {},
+        .None => fail Failure { message: "${label} '${bind}' is not a supported loopback/IPv4 bind address" },
+    }
+}
+
+fn is_valid_domain(text: str) -> bool {
+    if text.len() == 0u64 || text.len() > 253u64 {
+        return false
+    }
+    let last_dot = false
+    let prev_dot = false
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        let ok = is_ascii_alpha(b) || is_ascii_digit(b) || b == '-' || b == '.'
+        if !ok {
+            return false
+        }
+        if b == '.' {
+            if i == 0u64 || prev_dot || i + 1u64 == text.len() {
+                return false
+            }
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+        i += 1u64
+    }
+    let _ = last_dot
+    true
+}
+
+fn parse_port_suffix(text: str, label: str) -> u64 fails { Failure } {
+    match parse_u64_digits(text) {
+        .Some(v) => {
+            if v < 1u64 || v > 65535u64 {
+                fail Failure { message: "${label} port must be in 1..65535" }
+            }
+            v
+        },
+        .None => fail Failure { message: "${label} has an invalid port" },
+    }
+}
+
+fn validate_egress_entry(raw: str, index: u64) fails { Failure } {
+    let label = "egress[${index}]"
+    if raw.len() == 0u64 || raw.len() > 4096u64 {
+        fail Failure { message: "${label} must be a non-empty rule of at most 4096 characters" }
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            fail Failure { message: "${label} contains whitespace or control characters" }
+        }
+        i += 1u64
+    }
+    let host = raw.clone()
+    let has_port = false
+    let port_text = ""
+    if raw.starts_with("[") {
+        let close = raw.find("]") ?? raw.len()
+        if close == raw.len() {
+            fail Failure { message: "${label} has an unterminated IPv6 literal" }
+        }
+        host = raw[1u64..close].clone()
+        if close + 1u64 < raw.len() {
+            if raw.byte(close + 1u64) != ':' {
+                fail Failure { message: "${label} has trailing data after IPv6 literal" }
+            }
+            has_port = true
+            port_text = raw[(close + 2u64)..].clone()
+        }
+    } else {
+        let colon_count: u64 = 0u64
+        let last_colon: u64 = 0u64
+        let j: u64 = 0u64
+        while j < raw.len() {
+            if raw.byte(j) == ':' {
+                colon_count += 1u64
+                last_colon = j
+            }
+            j += 1u64
+        }
+        if colon_count == 1u64 {
+            host = raw[0..last_colon].clone()
+            has_port = true
+            port_text = raw[(last_colon + 1u64)..].clone()
+        }
+    }
+    if has_port {
+        let _ = parse_port_suffix(port_text, label)?
+    }
+    if host.len() == 0u64 {
+        fail Failure { message: "${label} has an empty host" }
+    }
+    if host == "*" {
+        return
+    }
+    if host.starts_with("*.") {
+        let suffix = host[2u64..].clone()
+        if !is_valid_domain(suffix) || !suffix.contains(".") {
+            fail Failure { message: "${label} has an invalid wildcard host '${host}'" }
+        }
+        return
+    }
+    if host.contains("/") {
+        let slash = host.find("/") ?? host.len()
+        let net_text = host[0..slash].clone()
+        let prefix_text = host[(slash + 1u64)..].clone()
+        let prefix = match parse_u64_digits(prefix_text) {
+            .Some(v) => v,
+            .None => fail Failure { message: "${label} has an invalid CIDR prefix" },
+        }
+        match parse_ipv4(net_text) {
+            .Some(_) => {
+                if prefix > 32u64 {
+                    fail Failure { message: "${label} has an invalid IPv4 CIDR prefix" }
+                }
+                return
+            },
+            .None => {
+                // Allow an IPv6 literal/CIDR only when it looks syntactically plausible;
+                // the egress helper performs full address validation.
+                if !net_text.contains(":") || prefix > 128u64 {
+                    fail Failure { message: "${label} has an invalid CIDR address" }
+                }
+                let k: u64 = 0u64
+                while k < net_text.len() {
+                    let b = net_text.byte(k)
+                    let ok = is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == ':' || b == '.'
+                    if !ok {
+                        fail Failure { message: "${label} has an invalid CIDR address" }
+                    }
+                    k += 1u64
+                }
+                return
+            },
+        }
+    }
+    match parse_ipv4(host) {
+        .Some(_) => return,
+        .None => {},
+    }
+    if host.contains(":") {
+        // Unbracketed IPv6 literal: accept hex/colon syntax here and let the
+        // egress helper validate the address fully.
+        let k: u64 = 0u64
+        while k < host.len() {
+            let b = host.byte(k)
+            let ok = is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == ':' || b == '.'
+            if !ok {
+                fail Failure { message: "${label} has an invalid address '${host}'" }
+            }
+            k += 1u64
+        }
+        return
+    }
+    if !is_valid_domain(host) {
+        fail Failure { message: "${label} has an invalid host '${host}'" }
+    }
+}
+
+// ---------------------------------------------------------------- policy parsing
+
+fn parse_policy_text(text: str) -> PolicyConfig fails { Failure } {
+    let doc = try {
+        std.json.Doc.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail Failure { message: "network policy is not valid JSON" },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail Failure { message: "network policy must be a top-level JSON object" }
+    }
+    let seen_top: Vec<str> = []
+    let top_fields = root.fields()
+    while top_fields.next(root) is .Some(field) {
+        let key = field.key_str()
+        if key != "egress" && key != "ingress" {
+            fail Failure { message: "network policy has unsupported top-level field '${key}'" }
+        }
+        if contains_str(seen_top, key) {
+            fail Failure { message: "network policy has duplicate field '${key}'" }
+        }
+        seen_top.push(key.clone())
+    }
+
+    let egress: Vec<str> = []
+    match root.get("egress") {
+        .Some(node) => {
+            if !node.is_array() {
+                fail Failure { message: "network policy field 'egress' must be an array of strings" }
+            }
+            let elems = node.elems()
+            let idx: u64 = 0u64
+            while elems.next(node) is .Some(elem) {
+                if egress.len() >= MAX_EGRESS_RULES {
+                    fail Failure { message: "network policy egress has too many rules" }
+                }
+                let raw = node_string(elem, "egress[${idx}]")?
+                validate_egress_entry(raw, idx)?
+                egress.push(raw)
+                idx += 1u64
+            }
+        },
+        .None => {},
+    }
+
+    let ingress: Vec<IngressRule> = []
+    match root.get("ingress") {
+        .Some(node) => {
+            if !node.is_array() {
+                fail Failure { message: "network policy field 'ingress' must be an array" }
+            }
+            let elems = node.elems()
+            let idx: u64 = 0u64
+            while elems.next(node) is .Some(elem) {
+                if ingress.len() >= MAX_RULES {
+                    fail Failure { message: "network policy ingress has too many rules" }
+                }
+                let label = "ingress[${idx}]"
+                if !elem.is_object() {
+                    fail Failure { message: "${label} must be an object" }
+                }
+                let port_seen = false
+                let port: u64 = 0u64
+                let host_seen = false
+                let host_port: u64 = 0u64
+                let bind_seen = false
+                let bind_raw = ""
+                let wait_seen = false
+                let wait = false
+                let fields = elem.fields()
+                while fields.next(elem) is .Some(field) {
+                    let key = field.key_str()
+                    if key == "port" {
+                        if port_seen {
+                            fail Failure { message: "${label} has duplicate field 'port'" }
+                        }
+                        port = node_u64(field.value, "${label}.port")?
+                        port_seen = true
+                    } else if key == "hostPort" || key == "host_port" {
+                        if host_seen {
+                            fail Failure { message: "${label} has duplicate hostPort/host_port field" }
+                        }
+                        host_port = node_u64(field.value, "${label}.hostPort")?
+                        host_seen = true
+                    } else if key == "bind" {
+                        if bind_seen {
+                            fail Failure { message: "${label} has duplicate field 'bind'" }
+                        }
+                        bind_raw = node_string(field.value, "${label}.bind")?
+                        bind_seen = true
+                    } else if key == "wait" {
+                        if wait_seen {
+                            fail Failure { message: "${label} has duplicate field 'wait'" }
+                        }
+                        wait = node_bool(field.value, "${label}.wait")?
+                        wait_seen = true
+                    } else {
+                        fail Failure { message: "${label} has unsupported field '${key}'" }
+                    }
+                }
+                if !port_seen {
+                    fail Failure { message: "${label} requires 'port'" }
+                }
+                if port < 1u64 || port > 65535u64 {
+                    fail Failure { message: "${label}.port must be in 1..65535" }
+                }
+                if port >= 5000u64 && port <= 5002u64 {
+                    fail Failure { message: "${label}.port ${port} is reserved for the guest network services" }
+                }
+                if host_seen && (host_port < 1024u64 || host_port > 65535u64) {
+                    fail Failure { message: "${label}.hostPort must be in 1024..65535" }
+                }
+                let bind = if bind_seen { bind_raw } else { "127.0.0.1".clone() }
+                if bind_seen {
+                    validate_bind(bind, "${label}.bind")?
+                }
+                for prior in ingress {
+                    if prior.guest_port == port {
+                        fail Failure { message: "${label} duplicates guest port ${port}" }
+                    }
+                    if host_seen && host_port != 0u64 && prior.host_port == host_port && prior.bind == bind {
+                        fail Failure { message: "${label} duplicates pinned bind ${bind}:${host_port}" }
+                    }
+                }
+                ingress.push(IngressRule {
+                    guest_port: port,
+                    host_port: host_port,
+                    bind: bind,
+                    wait: wait,
+                })
+                idx += 1u64
+            }
+        },
+        .None => {},
+    }
+    PolicyConfig { egress: egress, ingress: ingress }
+}
+
+fn load_policy(path: str) -> PolicyConfig needs { std.sys.Fs } fails { Failure } {
+    let text = read_text_file_limited(path, MAX_POLICY_BYTES, "network policy")?
+    parse_policy_text(text)?
+}
+
+// ---------------------------------------------------------------- process inspection
+
+fn proc_info(pid: u64) -> Option<ProcInfo> needs { std.sys.Fs } {
+    if pid <= 1u64 || pid > std.sys.PID_MAX {
+        return .None
+    }
+    let text = try {
+        std.sys.Fs.read_text("/proc/${pid}/stat")?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return .None,
+        std.Malformed { at: _ } => return .None,
+    }
+    let i = text.len()
+    let close: i64 = -1i64
+    while i > 0u64 {
+        let at = i - 1u64
+        if text.byte(at) == ')' {
+            close = at.to_i64()
+            i = 0u64
+        } else {
+            i = at
+        }
+    }
+    if close < 0i64 {
+        return .None
+    }
+    let close_u = close.to_u64()
+    if close_u + 1u64 >= text.len() {
+        return .None
+    }
+    let rest = text[(close_u + 1u64)..].trim()
+    let tokens = rest.split(" ")
+    if tokens.len() < 20u64 {
+        return .None
+    }
+    let state_text = tokens[0]
+    if state_text.len() == 0u64 {
+        return .None
+    }
+    let start = match parse_u64_digits(tokens[19]) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some(ProcInfo { state: state_text.byte(0), start_ticks: start })
+}
+
+fn state_is_live(state: u8) -> bool {
+    state != 'Z' && state != 'X' && state != 'x'
+}
+
+fn proc_alive(pid: u64) -> bool needs { std.sys.Fs } {
+    match proc_info(pid) {
+        .Some(info) => state_is_live(info.state),
+        .None => false,
+    }
+}
+
+fn proc_start_ticks(pid: u64) -> Option<u64> needs { std.sys.Fs } {
+    match proc_info(pid) {
+        .Some(info) => {
+            if state_is_live(info.state) {
+                .Some(info.start_ticks)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+fn bytes_slice_eq_str(data: [u8], start: u64, end: u64, s: str) -> bool {
+    if end < start || end - start != s.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        if data[start + i] != s.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn bytes_slice_ends_with_str(data: [u8], start: u64, end: u64, suffix: str) -> bool {
+    if end < start || end - start < suffix.len() {
+        return false
+    }
+    let off = end - suffix.len()
+    bytes_slice_eq_str(data, off, end, suffix)
+}
+
+fn cmdline_has_arg(data: [u8], arg: str) -> bool {
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= data.len() {
+        if i == data.len() || data[i] == 0u8 {
+            if bytes_slice_eq_str(data, start, i, arg) {
+                return true
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn cmdline_has_program_name(data: [u8], kind: str) -> bool {
+    let base = if kind == "forward" { "biodome-forward" } else { "biodome-egress" }
+    let slash = "/${base}"
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= data.len() {
+        if i == data.len() || data[i] == 0u8 {
+            if bytes_slice_eq_str(data, start, i, base) ||
+                bytes_slice_ends_with_str(data, start, i, slash) {
+                return true
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn read_proc_cmdline(pid: u64) -> Vec<u8> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read("/proc/${pid}/cmdline")?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => [],
+    }
+}
+
+fn proc_is_daemon(pid: u64, socket: str, kind: str) -> bool needs { std.sys.Fs } {
+    let data = read_proc_cmdline(pid)
+    if data.len() == 0u64 {
+        return false
+    }
+    let view = data.view_of()
+    if !(cmdline_has_arg(view, socket) && cmdline_has_program_name(view, kind)) {
+        return false
+    }
+    if kind == "forward" && !cmdline_has_arg(view, "--managed") {
+        return false
+    }
+    true
+}
+
+fn scan_targets(socket: str, kind: str) -> Vec<Target> needs { std.sys.Fs, std.sys.FsSys, std.sys.Process } {
+    let out: Vec<Target> = []
+    let entries = try {
+        std.sys.Fs.list("/proc")?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return out,
+    }
+    let self_pid = std.sys.Process.pid().to_u64()
+    for entry in entries {
+        let pid = match parse_u64_digits(entry.name) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if pid <= 1u64 || pid == self_pid || pid > std.sys.PID_MAX {
+            continue
+        }
+        if !proc_is_daemon(pid, socket, kind) {
+            continue
+        }
+        match proc_info(pid) {
+            .Some(info) => {
+                if state_is_live(info.state) {
+                    out.push(Target { pid: pid, start_ticks: info.start_ticks, kind: kind.clone() })
+                }
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+fn target_alive(t: Target) -> bool needs { std.sys.Fs } {
+    match proc_info(t.pid) {
+        .Some(info) => state_is_live(info.state) && info.start_ticks == t.start_ticks,
+        .None => false,
+    }
+}
+
+fn send_signal(pid: u64, sig: i32) needs { std.sys.Process } {
+    if pid <= 1u64 {
+        return
+    }
+    let ignored: Option<()> = try {
+        .Some(std.sys.Process.kill(pid, sig)?)
+    } catch {
+        std.os.Errno { code: _ } => .None,
+    }
+    let _ = ignored
+}
+
+fn stop_targets(targets: Vec<Target>) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let first: Vec<Target> = []
+    for t in targets {
+        if target_alive(t) {
+            first.push(Target { pid: t.pid, start_ticks: t.start_ticks, kind: t.kind.clone() })
+        }
+    }
+    if first.len() == 0u64 {
+        return
+    }
+    for t in first {
+        send_signal(t.pid, SIGTERM)
+    }
+    let deadline = std.sys.Clock.now() + STOP_TERM_WAIT_NS
+    while true {
+        let any_alive = false
+        for t in first {
+            if target_alive(t) {
+                any_alive = true
+            }
+        }
+        if !any_alive || std.sys.Clock.now() >= deadline {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(POLL_SLEEP_MS.to_i64()))
+    }
+    let second: Vec<Target> = []
+    for t in first {
+        if target_alive(t) {
+            send_signal(t.pid, SIGKILL)
+            second.push(Target { pid: t.pid, start_ticks: t.start_ticks, kind: t.kind.clone() })
+        }
+    }
+    let kill_deadline = std.sys.Clock.now() + STOP_KILL_WAIT_NS
+    while true {
+        let any_alive = false
+        for t in second {
+            if target_alive(t) {
+                any_alive = true
+            }
+        }
+        if !any_alive || std.sys.Clock.now() >= kill_deadline {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(POLL_SLEEP_MS.to_i64()))
+    }
+}
+
+fn bind_address_for(bind: str) -> u32 {
+    if bind.len() == 0u64 || bind == "localhost" || bind == "127.0.0.1" {
+        return 0x7f00_0001u32
+    }
+    match parse_ipv4(bind) {
+        .Some(v) => v,
+        .None => 0x7f00_0001u32,
+    }
+}
+
+fn port_bindable(bind: str, port: u64) -> bool needs { std.os.Libc } {
+    if port == 0u64 || port > 65535u64 {
+        return true
+    }
+    let addr = bind_address_for(bind)
+    let result = try {
+        let fd = std.os.tcp_listen(addr, port.to_u16(), 1i32)?
+        std.os.close_quiet(move fd)
+        true
+    } catch {
+        std.os.Errno { code: _ } => false,
+    }
+    result
+}
+
+fn wait_ports_free(ingress: Vec<ResolvedIngress>) needs { std.os.Libc, std.sys.Clock } fails { Failure } {
+    if ingress.len() == 0u64 {
+        return
+    }
+    let deadline = std.sys.Clock.now() + PORT_FREE_WAIT_NS
+    while true {
+        let all_free = true
+        for item in ingress {
+            if item.host_port != 0u64 && !port_bindable(item.bind, item.host_port) {
+                all_free = false
+            }
+        }
+        if all_free {
+            return
+        }
+        if std.sys.Clock.now() >= deadline {
+            fail Failure { message: "ingress listener ports did not close after stopping network daemons" }
+        }
+        std.sys.Clock.sleep(std.time.millis(POLL_SLEEP_MS.to_i64()))
+    }
+}
+
+fn remove_egress_sockets(vsock: str) needs { std.sys.Fs, std.os.Libc } {
+    for suffix in ["_5001", "_5002"] {
+        let path = "${vsock}${suffix}"
+        let maybe: Option<std.sys.CStat> = try {
+            .Some(std.os.lstat(path)?)
+        } catch {
+            std.os.Errno { code: _ } => .None,
+        }
+        match maybe {
+            .Some(st) => {
+                if kind_of(st) == 0o140000u16 {
+                    remove_path_quiet(path)
+                }
+            },
+            .None => {},
+        }
+    }
+}
+
+// ---------------------------------------------------------------- state files
+
+fn state_json(state: NetworkState) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64 + state.egress.len() * 32u64 + state.ingress.len() * 96u64 + state.daemons.len() * 160u64)
+    out.push_byte('{')
+    push_kv_u64(mut out, true, "format_version", state.format_version)
+    push_kv_str(mut out, false, "name", state.name)
+    push_kv_str(mut out, false, "vsock", state.vsock)
+    push_kv_str(mut out, false, "policy_path", state.policy_path)
+    out.push_str(",\"egress\":")
+    out.push_str(json_string_array(state.egress))
+    out.push_str(",\"ingress\":")
+    out.push_str(resolved_json(state.ingress))
+    out.push_str(",\"daemons\":[")
+    let i: u64 = 0u64
+    while i < state.daemons.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        let d = state.daemons[i]
+        out.push_byte('{')
+        push_kv_str(mut out, true, "kind", d.kind)
+        push_kv_u64(mut out, false, "pid", d.pid)
+        push_kv_u64(mut out, false, "start_ticks", d.start_ticks)
+        push_kv_str(mut out, false, "program", d.program)
+        push_kv_str(mut out, false, "socket", d.socket)
+        push_kv_u64(mut out, false, "guest_port", d.guest_port)
+        push_kv_u64(mut out, false, "host_port", d.host_port)
+        push_kv_str(mut out, false, "bind", d.bind)
+        push_kv_str(mut out, false, "policy", d.policy)
+        out.push_byte('}')
+        i += 1u64
+    }
+    out.push_str("]}\n")
+    let text_opt: Option<str> = try {
+        .Some(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let text = match text_opt {
+        .Some(v) => v,
+        .None => "{}".clone(),
+    }
+    text
+}
+
+fn netd_json(state: NetworkState) -> str {
+    let pid: u64 = if state.daemons.len() > 0u64 { state.daemons[0].pid } else { 0u64 }
+    let out = std.bytes.Bytes.with_capacity(256u64 + state.ingress.len() * 64u64)
+    out.push_byte('{')
+    push_kv_u64(mut out, true, "pid", pid)
+    out.push_str(",\"ingress\":")
+    out.push_str(resolved_json(state.ingress))
+    out.push_str("}\n")
+    let text_opt: Option<str> = try {
+        .Some(out.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let text = match text_opt {
+        .Some(v) => v,
+        .None => "{}".clone(),
+    }
+    text
+}
+
+fn parse_resolved_array(node: std.json.DocNode, label: str) -> Vec<ResolvedIngress> fails { Failure } {
+    if !node.is_array() {
+        fail Failure { message: "${label} must be an array" }
+    }
+    let out: Vec<ResolvedIngress> = []
+    let elems = node.elems()
+    let idx: u64 = 0u64
+    while elems.next(node) is .Some(elem) {
+        if !elem.is_object() {
+            fail Failure { message: "${label}[${idx}] must be an object" }
+        }
+        let guest = node_u64(root_required(elem, "guest_port", "${label}[${idx}]"), "${label}[${idx}].guest_port")?
+        let host = node_u64(root_required(elem, "host_port", "${label}[${idx}]"), "${label}[${idx}].host_port")?
+        let bind = node_string(root_required(elem, "bind", "${label}[${idx}]"), "${label}[${idx}].bind")?
+        if guest < 1u64 || guest > 65535u64 || host < 1u64 || host > 65535u64 {
+            fail Failure { message: "${label}[${idx}] has an invalid port" }
+        }
+        out.push(ResolvedIngress { guest_port: guest, host_port: host, bind: bind })
+        idx += 1u64
+    }
+    out
+}
+
+fn parse_daemon_array(node: std.json.DocNode, label: str) -> Vec<DaemonRecord> fails { Failure } {
+    if !node.is_array() {
+        fail Failure { message: "${label} must be an array" }
+    }
+    let out: Vec<DaemonRecord> = []
+    let elems = node.elems()
+    let idx: u64 = 0u64
+    while elems.next(node) is .Some(elem) {
+        if !elem.is_object() {
+            fail Failure { message: "${label}[${idx}] must be an object" }
+        }
+        let kind = node_string(root_required(elem, "kind", "${label}[${idx}]"), "${label}[${idx}].kind")?
+        let pid = node_u64(root_required(elem, "pid", "${label}[${idx}]"), "${label}[${idx}].pid")?
+        let start_ticks = node_u64(root_required(elem, "start_ticks", "${label}[${idx}]"), "${label}[${idx}].start_ticks")?
+        let program = node_string(root_required(elem, "program", "${label}[${idx}]"), "${label}[${idx}].program")?
+        let socket = node_string(root_required(elem, "socket", "${label}[${idx}]"), "${label}[${idx}].socket")?
+        let guest_port = match elem.get("guest_port") {
+            .Some(v) => node_u64(v, "${label}[${idx}].guest_port")?,
+            .None => 0u64,
+        }
+        let host_port = match elem.get("host_port") {
+            .Some(v) => node_u64(v, "${label}[${idx}].host_port")?,
+            .None => 0u64,
+        }
+        let bind = match elem.get("bind") {
+            .Some(v) => node_string(v, "${label}[${idx}].bind")?,
+            .None => "".clone(),
+        }
+        let policy = match elem.get("policy") {
+            .Some(v) => node_string(v, "${label}[${idx}].policy")?,
+            .None => "".clone(),
+        }
+        out.push(DaemonRecord {
+            kind: kind,
+            pid: pid,
+            start_ticks: start_ticks,
+            program: program,
+            socket: socket,
+            guest_port: guest_port,
+            host_port: host_port,
+            bind: bind,
+            policy: policy,
+        })
+        idx += 1u64
+    }
+    out
+}
+
+fn parse_state_text(text: str) -> NetworkState fails { Failure } {
+    let doc = try {
+        std.json.Doc.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail Failure { message: "network state is not valid JSON" },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail Failure { message: "network state must be a JSON object" }
+    }
+    let format_version = node_u64(root_required(root, "format_version", "network state"), "network state.format_version")?
+    if format_version != 1u64 {
+        fail Failure { message: "network state has unsupported format_version ${format_version}" }
+    }
+    let name = node_string(root_required(root, "name", "network state"), "network state.name")?
+    let vsock = node_string(root_required(root, "vsock", "network state"), "network state.vsock")?
+    let policy_path = match root.get("policy_path") {
+        .Some(v) => node_string(v, "network state.policy_path")?,
+        .None => "".clone(),
+    }
+    let egress: Vec<str> = []
+    match root.get("egress") {
+        .Some(node) => {
+            if !node.is_array() {
+                fail Failure { message: "network state.egress must be an array" }
+            }
+            let elems = node.elems()
+            while elems.next(node) is .Some(elem) {
+                egress.push(node_string(elem, "network state.egress[]")?)
+            }
+        },
+        .None => {},
+    }
+    let ingress = match root.get("ingress") {
+        .Some(node) => parse_resolved_array(node, "network state.ingress")?,
+        .None => [],
+    }
+    let daemons = match root.get("daemons") {
+        .Some(node) => parse_daemon_array(node, "network state.daemons")?,
+        .None => [],
+    }
+    NetworkState {
+        format_version: format_version,
+        name: name,
+        vsock: vsock,
+        policy_path: policy_path,
+        egress: egress,
+        ingress: ingress,
+        daemons: daemons,
+    }
+}
+
+fn load_state(sandbox_dir: str) -> Option<NetworkState> needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    let path = join_path(sandbox_dir, "network.json")
+    match path_lstat(path, "network state")? {
+        .None => .None,
+        .Some(st) => {
+            if kind_of(st) != 0o100000u16 {
+                fail Failure { message: "network state is not a regular file: ${path}" }
+            }
+            let text = read_text_file_limited(path, MAX_STATE_BYTES, "network state")?
+            .Some(parse_state_text(text)?)
+        },
+    }
+}
+
+fn load_netd_ingress(sandbox_dir: str) -> Vec<ResolvedIngress> needs { std.os.Libc, std.sys.Fs } {
+    let path = join_path(sandbox_dir, "netd.json")
+    let maybe: Option<std.sys.CStat> = try {
+        .Some(std.os.lstat(path)?)
+    } catch {
+        std.os.Errno { code: _ } => .None,
+    }
+    match maybe {
+        .Some(st) => {
+            if kind_of(st) != 0o100000u16 {
+                return []
+            }
+            let text_opt: Option<str> = try {
+                .Some(std.sys.Fs.read_text(path)?)
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => .None,
+                std.Malformed { at: _ } => .None,
+            }
+            match text_opt {
+                .Some(text) => {
+                    let doc_opt: Option<std.json.Doc> = try {
+                        .Some(std.json.Doc.parse(text)?)
+                    } catch {
+                        std.json.Bad { .. } => .None,
+                    }
+                    match doc_opt {
+                        .Some(doc) => {
+                            let root = doc.root()
+                            match root.get("ingress") {
+                                .Some(node) => {
+                                    let parsed: Option<Vec<ResolvedIngress>> = try {
+                                        .Some(parse_resolved_array(node, "netd.json.ingress")?)
+                                    } catch {
+                                        Failure { message: _ } => .None,
+                                    }
+                                    parsed ?? []
+                                },
+                                .None => [],
+                            }
+                        },
+                        .None => [],
+                    }
+                },
+                .None => [],
+            }
+        },
+        .None => [],
+    }
+}
+
+fn write_state(sandbox_dir: str, state: NetworkState, final: bool) needs { std.sys.Fs } fails { Failure } {
+    let path = join_path(sandbox_dir, "network.json")
+    write_private_text(path, state_json(state), "network state")?
+    if final {
+        let netd_path = join_path(sandbox_dir, "netd.json")
+        write_private_text(netd_path, netd_json(state), "netd state")?
+        let first_pid: u64 = if state.daemons.len() > 0u64 { state.daemons[0].pid } else { 0u64 }
+        let process = "{\"pid\":${first_pid}}\n"
+        let proc_path = join_path(sandbox_dir, "netd-process.json")
+        write_private_text(proc_path, process, "netd process state")?
+    }
+}
+
+fn clear_state_files(sandbox_dir: str) needs { std.sys.Fs } {
+    remove_path_quiet(join_path(sandbox_dir, "network.json"))
+    remove_path_quiet(join_path(sandbox_dir, "netd.json"))
+    remove_path_quiet(join_path(sandbox_dir, "netd-process.json"))
+}
+
+// ---------------------------------------------------------------- runtime layout
+
+fn home_path() -> str needs { std.sys.Env, std.sys.FsSys } fails { Failure } {
+    let raw = match env_value("MICROVM_HOME") {
+        .Some(v) => v,
+        .None => {
+            match env_value("HOME") {
+                .Some(h) => "${h}/.local/state/microvm",
+                .None => fail Failure { message: "MICROVM_HOME is not set and HOME is empty" },
+            }
+        },
+    }
+    let home = abs_path(raw, "MICROVM_HOME")?
+    if home == "/" {
+        fail Failure { message: "MICROVM_HOME must not be /" }
+    }
+    home
+}
+
+fn resolve_sandbox_dir(home: str, name: str) -> str needs { std.os.Libc } fails { Failure } {
+    let primary = join_path(join_path(home, "sandboxes"), name)
+    match path_lstat(primary, "sandbox directory")? {
+        .Some(st) => {
+            if kind_of(st) != 0o040000u16 {
+                fail Failure { message: "sandbox path is not a directory: ${primary}" }
+            }
+            if uid_of(st) != current_euid_or_fail()? {
+                fail Failure { message: "sandbox directory is not owned by the current user: ${primary}" }
+            }
+            return primary
+        },
+        .None => {},
+    }
+    let legacy = join_path(home, name)
+    match path_lstat(legacy, "sandbox directory")? {
+        .Some(st) => {
+            if kind_of(st) == 0o040000u16 && uid_of(st) == current_euid_or_fail()? && name != "images" && name != "sandboxes" {
+                return legacy
+            }
+        },
+        .None => {},
+    }
+    fail Failure { message: "sandbox '${name}' not found under ${join_path(home, "sandboxes")}" }
+}
+
+fn resolve_vsock_path(sandbox_dir: str) -> str needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    let meta_path = join_path(sandbox_dir, "vm.json")
+    let fallback = join_path(sandbox_dir, "vsock.sock")
+    match path_lstat(meta_path, "sandbox metadata")? {
+        .None => return fallback,
+        .Some(st) => {
+            if kind_of(st) != 0o100000u16 {
+                fail Failure { message: "sandbox metadata is not a regular file: ${meta_path}" }
+            }
+            let text = read_text_file_limited(meta_path, 1_048_576u64, "sandbox metadata")?
+            let doc = try {
+                std.json.Doc.parse(text)?
+            } catch {
+                std.json.Bad { .. } => fail Failure { message: "sandbox metadata is not valid JSON: ${meta_path}" },
+            }
+            let root = doc.root()
+            if !root.is_object() {
+                fail Failure { message: "sandbox metadata must be a JSON object: ${meta_path}" }
+            }
+            match root.get("vsock") {
+                .Some(node) => {
+                    if node.is_str() {
+                        match node.as_str() {
+                            .Some(v) => {
+                                ensure_no_nul(v, "sandbox metadata.vsock")?
+                                if v.len() > 0u64 {
+                                    return v
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                },
+                .None => {},
+            }
+            fallback
+        },
+    }
+}
+
+fn validate_vsock_path(vsock: str) fails { Failure } {
+    if vsock.len() == 0u64 || vsock.len() > 107u64 {
+        fail Failure { message: "vsock socket path is empty or too long for a Unix socket" }
+    }
+    ensure_no_nul(vsock, "vsock socket path")?
+}
+
+fn sibling_path(name: str, label: str) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.FsSys } fails { Failure } {
+    let exe = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Failure { message: "cannot determine executable path" },
+    }
+    let exe_abs = abs_path(exe, "executable path")?
+    let dir = parent_of(exe_abs)
+    let path = join_path(dir, name)
+    match path_lstat(path, label)? {
+        .Some(st) => {
+            if kind_of(st) != 0o100000u16 {
+                fail Failure { message: "${label} is not a regular file: ${path}" }
+            }
+            if (mode_of(st) & 0o111u16) == 0u16 {
+                fail Failure { message: "${label} is not executable: ${path}" }
+            }
+            if uid_of(st) != current_euid_or_fail()? {
+                fail Failure { message: "${label} is not owned by the current user: ${path}" }
+            }
+        },
+        .None => fail Failure { message: "${label} not found: ${path}" },
+    }
+    path
+}
+
+fn clean_environment(extra: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = ["PATH=${SAFE_PATH}".clone()]
+    for item in extra {
+        out.push(item.clone())
+    }
+    out
+}
+
+fn exit_code_of(status: std.sys.Exit) -> u8 {
+    match status {
+        .Code(code) => code,
+        .Signal(number) => {
+            let value = 128u64 + number.to_u64()
+            if value > 255u64 {
+                1u8
+            } else {
+                value.to_u8()
+            }
+        },
+        .Unknown => 1u8,
+    }
+}
+
+fn run_capture_env(
+    program: str,
+    args: Vec<str>,
+    limit: u64,
+    env_entries: Option<Vec<str>>,
+    timeout_ns: u64,
+    cwd: str,
+) -> CmdResult needs { std.sys.Process, std.sys.Fs, std.sys.FsSys } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    if cwd.len() > 0u64 {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    match env_entries {
+        .Some(entries) => {
+            cmd.env = .Some(entries.clone())
+        },
+        .None => {},
+    }
+    if timeout_ns > 0u64 {
+        cmd.timeout_ns = timeout_ns
+    }
+    let output = try {
+        std.sys.run_bytes(cmd, limit)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            return CmdResult { code: 127u8, stdout: [], stderr: [], spawn_error: true }
+        },
+    }
+    if output.spawn is .Some(_) {
+        return CmdResult { code: 127u8, stdout: [], stderr: [], spawn_error: true }
+    }
+    CmdResult {
+        code: exit_code_of(output.status),
+        stdout: output.stdout,
+        stderr: output.stderr,
+        spawn_error: false,
+    }
+}
+
+fn run_capture(program: str, args: Vec<str>, limit: u64, timeout_ns: u64) -> CmdResult needs { std.sys.Process, std.sys.Fs, std.sys.FsSys } {
+    run_capture_env(program, args, limit, .None, timeout_ns, "")
+}
+
+fn run_clean_capture(program: str, args: Vec<str>, limit: u64, timeout_ns: u64, cwd: str, extra_env: Vec<str>) -> CmdResult needs { std.sys.Process, std.sys.Fs, std.sys.FsSys } {
+    run_capture_env(program, args, limit, .Some(clean_environment(extra_env)), timeout_ns, cwd)
+}
+
+fn detail_text(move bytes: Vec<u8>) -> str {
+    let b = std.bytes.Bytes.from_vec(move bytes)
+    let text = b.into_str_lossy().trim().clone()
+    if text.len() > 2048u64 {
+        text[0..2048u64].clone()
+    } else {
+        text
+    }
+}
+
+// ---------------------------------------------------------------- egress helper
+
+fn validate_egress_policy(policy_path: str, egress: Vec<str>) needs { std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    if egress.len() == 0u64 {
+        return
+    }
+    let helper = sibling_path("biodome-egress", "egress helper")?
+    let args: Vec<str> = ["validate".clone(), policy_path.clone()]
+    let result = run_capture(helper, args, 4_194_304u64, VALIDATE_TIMEOUT_NS)
+    if result.spawn_error {
+        fail Failure { message: "cannot execute biodome-egress validate" }
+    }
+    if result.code != 0u8 {
+        let detail = detail_text(result.stderr.clone())
+        if detail.len() > 0u64 {
+            write_stderr_bytes(result.stderr.view_of())
+            fail Failure { message: "egress policy validation failed" }
+        }
+        fail Failure { message: "egress policy validation failed with exit ${result.code}" }
+    }
+}
+
+// ---------------------------------------------------------------- port waiting
+
+fn tcp_wait_timeout() -> std.os.Timespec {
+    std.os.Timespec { sec: 0i64, nsec: 250_000_000i64 }
+}
+
+fn host_port_accepts(bind: str, host_port: u64) -> bool needs { std.os.Libc } {
+    if host_port == 0u64 || host_port > 65535u64 {
+        return false
+    }
+    let addr = if bind.len() == 0u64 || bind == "localhost" || bind == "0.0.0.0" {
+        0x7f00_0001u32
+    } else {
+        if parse_ipv4(bind) is .None {
+            return false
+        }
+        bind_address_for(bind)
+    }
+    let ready = try {
+        let fd = std.os.tcp_connect(addr, host_port.to_u16(), .Some(tcp_wait_timeout()))?
+        std.os.close_quiet(move fd)
+        true
+    } catch {
+        std.os.Errno { code: _ } => false,
+    }
+    ready
+}
+
+fn wait_for_ingress_ready(ingress: Vec<ResolvedIngress>, rules: Vec<IngressRule>) needs { std.os.Libc, std.sys.Clock } fails { Failure } {
+    for rule in rules {
+        if !rule.wait {
+            continue
+        }
+        let host_port: u64 = 0u64
+        let bind = rule.bind.clone()
+        for item in ingress {
+            if item.guest_port == rule.guest_port {
+                host_port = item.host_port
+            }
+        }
+        if host_port == 0u64 {
+            fail Failure { message: "wait requested for guest port ${rule.guest_port}, but no host mapping was allocated" }
+        }
+        let deadline = std.sys.Clock.now() + WAIT_PORT_TIMEOUT_NS
+        let ready = false
+        while !ready {
+            if host_port_accepts(bind, host_port) {
+                ready = true
+            } else if std.sys.Clock.now() >= deadline {
+                fail Failure { message: "timed out waiting for ingress on ${bind}:${host_port} for guest port ${rule.guest_port}" }
+            } else {
+                std.sys.Clock.sleep(std.time.millis(POLL_SLEEP_MS.to_i64()))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- forward starters
+
+fn remove_ready_file(path: str) needs { std.sys.Fs } {
+    remove_path_quiet(path)
+    remove_path_quiet("${path}.tmp")
+}
+
+fn parse_ready_mapping(text: str, expected_guest: u64) -> Option<ResolvedIngress> {
+    let doc_opt: Option<std.json.Doc> = try {
+        .Some(std.json.Doc.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match doc_opt {
+        .Some(doc) => {
+            let root = doc.root()
+            if !root.is_object() {
+                return .None
+            }
+            let guest = match root.get("guest_port") {
+                .Some(node) => match node.as_u64() {
+                    .Some(v) => v,
+                    .None => return .None,
+                },
+                .None => return .None,
+            }
+            let host = match root.get("host_port") {
+                .Some(node) => match node.as_u64() {
+                    .Some(v) => v,
+                    .None => return .None,
+                },
+                .None => return .None,
+            }
+            let bind = match root.get("bind") {
+                .Some(node) => match node.as_str() {
+                    .Some(v) => v,
+                    .None => return .None,
+                },
+                .None => return .None,
+            }
+            if guest != expected_guest || host < 1u64 || host > 65535u64 || bind.len() == 0u64 {
+                return .None
+            }
+            .Some(ResolvedIngress { guest_port: guest, host_port: host, bind: bind })
+        },
+        .None => .None,
+    }
+}
+
+fn parse_ready_line(text: str, expected_guest: u64) -> Option<ResolvedIngress> {
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        let after = if line.starts_with("biodome-forward ready ") {
+            line[(22u64)..].trim().clone()
+        } else if line.starts_with("ready ") {
+            line[(6u64)..].trim().clone()
+        } else {
+            continue
+        }
+        let fields = after.split(" ")
+        if fields.len() < 1u64 {
+            continue
+        }
+        let endpoint = fields[0]
+        let colon = endpoint.find(":") ?? endpoint.len()
+        if colon == endpoint.len() {
+            continue
+        }
+        let bind = endpoint[0..colon].clone()
+        let port = match parse_u64_digits(endpoint[(colon + 1u64)..]) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if port < 1u64 || port > 65535u64 || bind.len() == 0u64 {
+            continue
+        }
+        let guest = if fields.len() >= 2u64 && fields[1].starts_with("guest:") {
+            match parse_u64_digits(fields[1][6u64..]) {
+                .Some(v) => v,
+                .None => expected_guest,
+            }
+        } else {
+            expected_guest
+        }
+        if guest != expected_guest {
+            continue
+        }
+        return .Some(ResolvedIngress { guest_port: guest, host_port: port, bind: bind })
+    }
+    .None
+}
+
+fn bind_matches_expected(actual: str, expected: str) -> bool {
+    if actual == expected {
+        return true
+    }
+    if expected == "localhost" && actual == "127.0.0.1" {
+        return true
+    }
+    if expected == "127.0.0.1" && actual == "127.0.0.1" {
+        return true
+    }
+    false
+}
+
+fn read_file_quiet(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+        std.Malformed { at: _ } => .None,
+    }
+}
+
+fn spawn_forward(
+    forward_path: str,
+    sandbox_dir: str,
+    vsock: str,
+    rule: IngressRule,
+) -> (ResolvedIngress, DaemonRecord) needs {
+    std.os.Libc,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.Clock,
+} fails { Failure } {
+    let guest_text = u64_text(rule.guest_port)
+    let host_arg = if rule.host_port == 0u64 { "0".clone() } else { u64_text(rule.host_port) }
+    let ready_path = join_path(sandbox_dir, "forward-${rule.guest_port}.ready.json")
+    let log_path = join_path(sandbox_dir, "forward-${rule.guest_port}.log")
+    remove_ready_file(ready_path)
+    remove_path_quiet(log_path)
+
+    let cmd = std.sys.command(forward_path)
+    std.sys.arg(mut cmd, vsock.clone())
+    std.sys.arg(mut cmd, guest_text)
+    std.sys.arg(mut cmd, host_arg)
+    std.sys.arg(mut cmd, "--managed")
+    let extra: Vec<str> = [
+        "BIODOME_FORWARD_READY_FILE=${ready_path}".clone(),
+    ]
+    if rule.bind != "127.0.0.1" {
+        extra.push("BIODOME_FORWARD_BIND=${rule.bind}".clone())
+    }
+    cmd.env = .Some(clean_environment(extra))
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.File { path: log_path.clone(), append: false },
+            stderr: std.sys.Stream.MergeStdout,
+            own_group: true,
+            reset_sigpipe: false,
+            detached: true,
+        })?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Failure { message: "cannot start biodome-forward for guest port ${rule.guest_port}" },
+    }
+    let pid = match move child.detach() {
+        .Ok(p) => p.to_u64(),
+        .Err(std.sys.IoDetachError { child: c, error: _ }) => {
+            std.sys.IoChild.abort(move c)
+            fail Failure { message: "cannot detach biodome-forward for guest port ${rule.guest_port}" }
+        },
+    }
+    if pid <= 1u64 || pid > std.sys.PID_MAX {
+        fail Failure { message: "biodome-forward returned an invalid pid" }
+    }
+    let start_ticks_opt = proc_start_ticks(pid)
+    if start_ticks_opt is .None {
+        fail Failure { message: "biodome-forward for guest port ${rule.guest_port} exited before ready" }
+    }
+    let start_ticks = start_ticks_opt ?? 0u64
+
+    let deadline = std.sys.Clock.now() + READY_TIMEOUT_NS
+    let mapping: Option<ResolvedIngress> = .None
+    while true {
+        if proc_alive(pid) {
+            match read_file_quiet(ready_path) {
+                .Some(text) => {
+                    if parse_ready_mapping(text, rule.guest_port) is .Some(found) {
+                        let expected_bind = if rule.bind.len() == 0u64 { "127.0.0.1".clone() } else { rule.bind.clone() }
+                        if bind_matches_expected(found.bind, expected_bind) &&
+                            (rule.host_port == 0u64 || found.host_port == rule.host_port) {
+                            mapping = .Some(ResolvedIngress {
+                                guest_port: rule.guest_port,
+                                host_port: found.host_port,
+                                bind: expected_bind,
+                            })
+                        }
+                    }
+                },
+                .None => {},
+            }
+            if mapping is .None {
+                match read_file_quiet(log_path) {
+                    .Some(text) => {
+                        if parse_ready_line(text, rule.guest_port) is .Some(found) {
+                            let expected_bind = if rule.bind.len() == 0u64 { "127.0.0.1".clone() } else { rule.bind.clone() }
+                            if bind_matches_expected(found.bind, expected_bind) &&
+                                (rule.host_port == 0u64 || found.host_port == rule.host_port) {
+                                mapping = .Some(ResolvedIngress {
+                                    guest_port: rule.guest_port,
+                                    host_port: found.host_port,
+                                    bind: expected_bind,
+                                })
+                            }
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            if mapping is .Some(_) {
+                break
+            }
+            if std.sys.Clock.now() >= deadline {
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(POLL_SLEEP_MS.to_i64()))
+        } else {
+            break
+        }
+    }
+    if mapping is .None {
+        let log_detail = match read_file_quiet(log_path) {
+            .Some(text) => " ${text.trim()}",
+            .None => "",
+        }
+        send_signal(pid, SIGTERM)
+        std.sys.Clock.sleep(std.time.millis(50i64))
+        if proc_alive(pid) {
+            send_signal(pid, SIGKILL)
+        }
+        remove_ready_file(ready_path)
+        fail Failure { message: "biodome-forward for guest port ${rule.guest_port} did not publish a ready mapping:${log_detail}" }
+    }
+    let resolved = mapping ?? ResolvedIngress { guest_port: rule.guest_port, host_port: rule.host_port, bind: rule.bind.clone() }
+    if resolved.host_port < 1024u64 || resolved.host_port > 65535u64 {
+        send_signal(pid, SIGTERM)
+        remove_ready_file(ready_path)
+        fail Failure { message: "biodome-forward returned invalid host port ${resolved.host_port} for guest port ${rule.guest_port}" }
+    }
+    remove_ready_file(ready_path)
+    let record = DaemonRecord {
+        kind: "forward".clone(),
+        pid: pid,
+        start_ticks: start_ticks,
+        program: forward_path.clone(),
+        socket: vsock.clone(),
+        guest_port: rule.guest_port,
+        host_port: resolved.host_port,
+        bind: resolved.bind.clone(),
+        policy: "",
+    }
+    (resolved, record)
+}
+
+fn record_is_same_process(rec: DaemonRecord, vsock: str) -> bool needs { std.sys.Fs } {
+    if rec.socket != vsock || rec.pid <= 1u64 {
+        return false
+    }
+    match proc_info(rec.pid) {
+        .Some(info) => {
+            if !state_is_live(info.state) || info.start_ticks != rec.start_ticks {
+                return false
+            }
+            let data = read_proc_cmdline(rec.pid)
+            if data.len() == 0u64 {
+                return false
+            }
+            let view = data.view_of()
+            if !(cmdline_has_arg(view, rec.socket) &&
+                (cmdline_has_arg(view, rec.program) || cmdline_has_program_name(view, rec.kind))) {
+                return false
+            }
+            if rec.kind == "forward" && !cmdline_has_arg(view, "--managed") {
+                return false
+            }
+            true
+        },
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------- stop
+
+fn stop_internal(sandbox_dir: str, vsock: str, name: str) needs {
+    std.os.Libc,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.Clock,
+} fails { Failure } {
+    let state: Option<NetworkState> = try {
+        load_state(sandbox_dir)?
+    } catch {
+        Failure { message: _ } => .None,
+    }
+    let ingress: Vec<ResolvedIngress> = match state {
+        .Some(s) => s.ingress,
+        .None => load_netd_ingress(sandbox_dir),
+    }
+    let targets: Vec<Target> = []
+    let seen: Vec<u64> = []
+    match state {
+        .Some(s) => {
+            for rec in s.daemons {
+                if record_is_same_process(rec, vsock) {
+                    if !seen.contains(rec.pid) {
+                        seen.push(rec.pid)
+                        targets.push(Target { pid: rec.pid, start_ticks: rec.start_ticks, kind: rec.kind.clone() })
+                    }
+                }
+            }
+        },
+        .None => {},
+    }
+    for kind in ["forward".clone(), "egress".clone()] {
+        let scanned = scan_targets(vsock, kind)
+        for t in scanned {
+            if !seen.contains(t.pid) {
+                seen.push(t.pid)
+                targets.push(Target { pid: t.pid, start_ticks: t.start_ticks, kind: t.kind.clone() })
+            }
+        }
+    }
+    stop_targets(targets)
+
+    // Verify that recorded processes really stopped.
+    let still_running: Vec<u64> = []
+    match state {
+        .Some(s) => {
+            for rec in s.daemons {
+                if record_is_same_process(rec, vsock) {
+                    still_running.push(rec.pid)
+                }
+            }
+        },
+        .None => {},
+    }
+    for kind in ["forward".clone(), "egress".clone()] {
+        for t in scan_targets(vsock, kind) {
+            if !still_running.contains(t.pid) {
+                still_running.push(t.pid)
+            }
+        }
+    }
+    if still_running.len() > 0u64 {
+        fail Failure { message: "network daemon processes for '${name}' did not stop: ${still_running.len()} still running" }
+    }
+    wait_ports_free(ingress)?
+    remove_egress_sockets(vsock)
+    clear_state_files(sandbox_dir)
+    let _ = sandbox_dir
+}
+
+fn cleanup_after_failure(sandbox_dir: str, vsock: str, name: str) needs {
+    std.os.Libc,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.Clock,
+} {
+    let ignored: Option<()> = try {
+        stop_internal(sandbox_dir, vsock, name)?
+        .Some(())
+    } catch {
+        Failure { message: _ } => .None,
+    }
+    let _ = ignored
+    clear_state_files(sandbox_dir)
+    remove_egress_sockets(vsock)
+}
+
+// ---------------------------------------------------------------- start
+
+fn ensure_no_existing_network(sandbox_dir: str, vsock: str, name: str) needs {
+    std.os.Libc,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.Clock,
+} fails { Failure } {
+    stop_internal(sandbox_dir, vsock, name)?
+}
+
+fn start_network(
+    sandbox_dir: str,
+    vsock: str,
+    name: str,
+    policy_path: str,
+    policy: PolicyConfig,
+    forward_path: str,
+    egress_path: str,
+) needs {
+    std.os.Libc,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+} fails { Failure } {
+    ensure_no_existing_network(sandbox_dir, vsock, name)?
+
+    let resolved: Vec<ResolvedIngress> = []
+    let daemons: Vec<DaemonRecord> = []
+    let state = NetworkState {
+        format_version: 1u64,
+        name: name.clone(),
+        vsock: vsock.clone(),
+        policy_path: policy_path.clone(),
+        egress: policy.egress.clone(),
+        ingress: resolved,
+        daemons: daemons,
+    }
+    let mut_state = state
+
+    if policy.ingress.len() == 0u64 && policy.egress.len() == 0u64 {
+        write_state(sandbox_dir, mut_state, true)?
+        return
+    }
+
+    // Start all ingress forwarders first. Each forwarder configures its own
+    // ingress port with guest egress disabled; egress is started afterwards.
+    for rule in policy.ingress {
+        let pair = spawn_forward(forward_path, sandbox_dir, vsock, rule)?
+        mut_state.ingress.push(pair.0)
+        mut_state.daemons.push(pair.1)
+        write_state(sandbox_dir, mut_state, false)?
+    }
+
+    wait_for_ingress_ready(mut_state.ingress, policy.ingress)?
+
+    if policy.egress.len() > 0u64 {
+        let args: Vec<str> = ["start".clone(), vsock.clone(), policy_path.clone()]
+        let started = run_clean_capture(egress_path, args, 4_194_304u64, EGRESS_START_TIMEOUT_NS, sandbox_dir, [])
+        if started.spawn_error {
+            fail Failure { message: "cannot execute biodome-egress start" }
+        }
+        if started.code != 0u8 {
+            let detail = detail_text(started.stderr.clone())
+            if detail.len() > 0u64 {
+                write_stderr_bytes(started.stderr.view_of())
+                fail Failure { message: "biodome-egress start failed" }
+            }
+            fail Failure { message: "biodome-egress start failed with exit ${started.code}" }
+        }
+        // Record any detached egress daemon(s) for pid-safe stop.
+        for t in scan_targets(vsock, "egress".clone()) {
+            let exists = false
+            for d in mut_state.daemons {
+                if d.pid == t.pid && d.start_ticks == t.start_ticks {
+                    exists = true
+                }
+            }
+            if !exists {
+                mut_state.daemons.push(DaemonRecord {
+                    kind: "egress".clone(),
+                    pid: t.pid,
+                    start_ticks: t.start_ticks,
+                    program: egress_path.clone(),
+                    socket: vsock.clone(),
+                    guest_port: 0u64,
+                    host_port: 0u64,
+                    bind: "".clone(),
+                    policy: policy_path.clone(),
+                })
+            }
+        }
+    }
+    write_state(sandbox_dir, mut_state, true)?
+}
+
+fn cmd_start(args: Vec<str>) -> u8 needs {
+    std.os.Libc,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+} fails { Failure } {
+    if args.len() != 2u64 {
+        fail Failure { message: "usage: biodome-network start NAME POLICY_PATH" }
+    }
+    let name = args[0].clone()
+    validate_sandbox_name(name)?
+    let policy_path = abs_path(args[1], "POLICY_PATH")?
+    let policy = load_policy(policy_path.clone())?
+    validate_egress_policy(policy_path.clone(), policy.egress)?
+
+    let home = home_path()?
+    let sandbox_dir = resolve_sandbox_dir(home, name.clone())?
+    let vsock = resolve_vsock_path(sandbox_dir)?
+    validate_vsock_path(vsock)?
+
+    let forward_path = if policy.ingress.len() > 0u64 {
+        sibling_path("biodome-forward", "forward helper")?
+    } else {
+        "".clone()
+    }
+    let egress_path = if policy.egress.len() > 0u64 {
+        sibling_path("biodome-egress", "egress helper")?
+    } else {
+        "".clone()
+    }
+
+    let outcome: Option<u8> = try {
+        start_network(sandbox_dir, vsock, name.clone(), policy_path.clone(), policy, forward_path, egress_path)?
+        .None
+    } catch {
+        Failure { message } => {
+            cleanup_after_failure(sandbox_dir, vsock, name.clone())
+            fail Failure { message: message }
+        },
+    }
+    let _ = outcome
+    let state = match load_state(sandbox_dir)? {
+        .Some(s) => s,
+        .None => NetworkState {
+            format_version: 1u64,
+            name: name,
+            vsock: vsock,
+            policy_path: policy_path,
+            egress: [],
+            ingress: [],
+            daemons: [],
+        },
+    }
+    write_stdout_text("${resolved_json(state.ingress)}\n")?
+    0u8
+}
+
+// ---------------------------------------------------------------- validate
+
+fn cmd_validate(args: Vec<str>) -> u8 needs {
+    std.os.Libc,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.Stdio,
+} fails { Failure } {
+    if args.len() != 1u64 {
+        fail Failure { message: "usage: biodome-network validate POLICY_PATH" }
+    }
+    let policy_path = abs_path(args[0], "POLICY_PATH")?
+    let policy = load_policy(policy_path.clone())?
+    validate_egress_policy(policy_path, policy.egress)?
+    0u8
+}
+
+// ---------------------------------------------------------------- query commands
+
+fn cmd_ports(args: Vec<str>) -> u8 needs {
+    std.os.Libc,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Stdio,
+} fails { Failure } {
+    let name = ""
+    let as_json = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--json" {
+            if as_json {
+                fail Failure { message: "duplicate --json option" }
+            }
+            as_json = true
+        } else if arg.starts_with("-") {
+            fail Failure { message: "unknown option '${arg}'" }
+        } else if name.len() == 0u64 {
+            name = arg.clone()
+        } else {
+            fail Failure { message: "unexpected argument '${arg}'" }
+        }
+        i += 1u64
+    }
+    if name.len() == 0u64 {
+        fail Failure { message: "usage: biodome-network ports NAME [--json]" }
+    }
+    validate_sandbox_name(name)?
+    let home = home_path()?
+    let sandbox_dir = resolve_sandbox_dir(home, name)?
+    let ingress: Vec<ResolvedIngress> = match load_state(sandbox_dir)? {
+        .Some(state) => state.ingress,
+        .None => load_netd_ingress(sandbox_dir),
+    }
+    if as_json {
+        write_stdout_text("${resolved_json(ingress)}\n")?
+    } else {
+        for item in ingress {
+            write_stdout_text("${item.bind}:${item.host_port} -> guest:${item.guest_port}\n")?
+        }
+    }
+    0u8
+}
+
+fn cmd_egress(args: Vec<str>) -> u8 needs {
+    std.os.Libc,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Stdio,
+} fails { Failure } {
+    if args.len() != 1u64 {
+        fail Failure { message: "usage: biodome-network egress NAME" }
+    }
+    let name = args[0].clone()
+    if name.starts_with("-") {
+        fail Failure { message: "unknown option '${name}'" }
+    }
+    validate_sandbox_name(name)?
+    let home = home_path()?
+    let sandbox_dir = resolve_sandbox_dir(home, name)?
+    let egress: Vec<str> = match load_state(sandbox_dir)? {
+        .Some(state) => state.egress,
+        .None => {
+            // Fallback to a stored vm.json network policy when network state
+            // was not initialized through this helper.
+            let out: Vec<str> = []
+            let meta_path = join_path(sandbox_dir, "vm.json")
+            match read_file_quiet(meta_path) {
+                .Some(text) => {
+                    let doc_opt: Option<std.json.Doc> = try {
+                        .Some(std.json.Doc.parse(text)?)
+                    } catch {
+                        std.json.Bad { .. } => .None,
+                    }
+                    match doc_opt {
+                        .Some(doc) => {
+                            let root = doc.root()
+                            if root.is_object() {
+                                match root.get("network") {
+                                    .Some(net) => {
+                                        if net.is_object() {
+                                            match net.get("egress") {
+                                                .Some(node) => {
+                                                    if node.is_array() {
+                                                        let elems = node.elems()
+                                                        while elems.next(node) is .Some(elem) {
+                                                            match elem.as_str() {
+                                                                .Some(v) => out.push(v),
+                                                                .None => {},
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                .None => {},
+                                            }
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+            out
+        },
+    }
+    write_stdout_text("${json_string_array(egress)}\n")?
+    0u8
+}
+
+fn cmd_stop(args: Vec<str>) -> u8 needs {
+    std.os.Libc,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.Clock,
+} fails { Failure } {
+    if args.len() != 1u64 {
+        fail Failure { message: "usage: biodome-network stop NAME" }
+    }
+    let name = args[0].clone()
+    if name.starts_with("-") {
+        fail Failure { message: "unknown option '${name}'" }
+    }
+    validate_sandbox_name(name)?
+    let home = home_path()?
+    let primary = join_path(join_path(home, "sandboxes"), name.clone())
+    let legacy = join_path(home, name.clone())
+    let sandbox_dir = match path_lstat(primary, "sandbox directory")? {
+        .Some(st) => {
+            if kind_of(st) != 0o040000u16 {
+                fail Failure { message: "sandbox path is not a real directory: ${primary}" }
+            }
+            primary
+        },
+        .None => match path_lstat(legacy, "sandbox directory")? {
+            .Some(st) => {
+                if kind_of(st) == 0o040000u16 && name != "images" && name != "sandboxes" {
+                    legacy
+                } else {
+                    return 0u8
+                }
+            },
+            .None => return 0u8,
+        },
+    }
+    let vsock = resolve_vsock_path(sandbox_dir)?
+    stop_internal(sandbox_dir, vsock, name)?
+    0u8
+}
+
+// ---------------------------------------------------------------- CLI entry
+
+fn usage() -> str {
+    "usage: biodome-network validate POLICY_PATH\n  biodome-network start NAME POLICY_PATH\n  biodome-network ports NAME --json\n  biodome-network egress NAME\n  biodome-network stop NAME\n"
+}
+
+fn run(args: Vec<str>) -> u8 needs {
+    std.os.Libc,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+} fails { Failure } {
+    if args.len() == 0u64 {
+        fail Failure { message: usage() }
+    }
+    let verb = args[0]
+    if verb == "help" || verb == "--help" || verb == "-h" {
+        write_stdout_text(usage())?
+        return 0u8
+    }
+    let rest: Vec<str> = []
+    let i: u64 = 1u64
+    while i < args.len() {
+        rest.push(args[i].clone())
+        i += 1u64
+    }
+    if verb == "validate" {
+        return cmd_validate(rest)?
+    }
+    if verb == "start" {
+        return cmd_start(rest)?
+    }
+    if verb == "ports" {
+        return cmd_ports(rest)?
+    }
+    if verb == "egress" {
+        return cmd_egress(rest)?
+    }
+    if verb == "stop" {
+        return cmd_stop(rest)?
+    }
+    fail Failure { message: "unknown command '${verb}'\n${usage()}" }
+}
+
+pub fn main() -> u8 needs {
+    std.os.Libc,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+} {
+    let args = std.os.args()
+    let code: u8 = try {
+        run(args)?
+    } catch {
+        Failure { message } => {
+            std.sys.Stdio.eprintln("error: ${message}")
+            1u8
+        },
+    }
+    code
+}

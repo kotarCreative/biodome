@@ -1,5 +1,10 @@
 # File layout
 
+The experimental [Blood CLI](../blood/README.md) reads `.biodome/biodome.toml`.
+Its [service example](../blood/examples/services/.biodome/biodome.toml) declares
+PostgreSQL and Redis in the same file as the application and its actions.
+The layout below describes the JavaScript configuration used by the npm CLI.
+
 Every biodome project has a `.biodome/` directory at the repository root. The directory contains metadata, services, implicit application entries, and feature files. Generated build artifacts are written to `.biodome-build/` so config and generated output stay separate.
 
 ```

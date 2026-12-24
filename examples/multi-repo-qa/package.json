@@ -6,6 +6,7 @@
     "validate": "node -e \"process.exit(0)\""
   },
   "dependencies": {
-    "@kotarcreative/biodome": "file:../.."
+    "@kotarcreative/biodome": "file:../../packages/cli",
+    "@kotarcreative/biodome-core": "file:../../packages/core"
   }
 }

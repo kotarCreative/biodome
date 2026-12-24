@@ -1,0 +1,5 @@
+Package {
+    name: "biodome-images"
+    entry: "images.main"
+    ffi: Ffi {}
+}

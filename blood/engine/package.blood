@@ -1,0 +1,4 @@
+Package {
+    name: "biodome-engine"
+    entry: "engine.main"
+}

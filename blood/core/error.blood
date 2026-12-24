@@ -1,0 +1,5 @@
+namespace biodome.core
+
+pub struct Failure {
+    pub message: str
+}

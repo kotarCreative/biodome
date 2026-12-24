@@ -2,3 +2,4 @@
 .dockerignore
 .biodome/.env
 results/
+.env

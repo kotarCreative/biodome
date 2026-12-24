@@ -1,0 +1,412 @@
+// The engine validates collected results for both Compose and Firecracker.
+//
+// This module depends only on std.sys.Fs (plus the pure standard library). It
+// never reads environment variables, logs to stdio, starts a shell/process, or
+// follows symbolic links.
+namespace engine.results
+
+pub const ACTION_RESULT_MAX_BYTES: u64 = 65_536
+pub const ACTION_RESULT_MAX_DEPTH: u64 = 64
+
+/// Typed failure for both result validation and receipt writing.
+pub struct ResultFailure {
+    pub message: str
+}
+
+/// Metadata for one declared action output in a receipt.
+pub struct OutputMetadata {
+    pub path: str
+    pub collected: bool
+    pub size_bytes: Option<u64>
+}
+
+/// Host-written receipt for one completed action. The caller supplies the
+/// result JSON text returned by `read_action_result`, or `result_error` when
+/// the configured result was missing/malformed; both are omitted when None.
+pub struct ActionReceipt {
+    pub run_id: str
+    pub action: str
+    pub target: str
+    pub profile: str
+    pub exit_code: u8
+    pub duration_ms: u64
+    pub artifact_dir: str
+    pub outputs: Vec<OutputMetadata>
+    pub result_json: Option<str>
+    pub result_error: Option<str>
+}
+
+// ---------------------------------------------------------------- path safety
+
+priv fn contains_nul(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Canonical path with no symlink component anywhere in the path. Missing
+/// trailing components are allowed so a receipt path can be absent; callers
+/// separately verify the parent directory and target entry.
+priv fn resolve_clean(path: str, label: str) -> str needs { std.sys.Fs } fails { ResultFailure } {
+    if path.len() == 0u64 {
+        fail ResultFailure { message: "${label} must not be empty" }
+    }
+    if contains_nul(path) {
+        fail ResultFailure { message: "${label} must not contain NUL" }
+    }
+    let cwd = try {
+        std.sys.Fs.resolve(".")?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            fail ResultFailure { message: "cannot resolve working directory" }
+        },
+    }
+    let lexical = if std.path.is_abs(path) {
+        std.path.normalize(path)
+    } else {
+        std.path.normalize(std.path.join(cwd, path))
+    }
+    let resolved = try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            fail ResultFailure { message: "${label} cannot be resolved without symbolic links: '${path}'" }
+        },
+    }
+    if resolved != lexical {
+        fail ResultFailure { message: "${label} must stay inside the expected directory without symbolic links (symlink): '${path}'" }
+    }
+    resolved
+}
+
+priv fn is_below(root: str, path: str) -> bool {
+    if root == "/" {
+        return path != "/" && path.starts_with("/")
+    }
+    let prefix = "${root}/"
+    path.starts_with(prefix)
+}
+
+priv fn is_same_or_below(root: str, path: str) -> bool {
+    if path == root {
+        return true
+    }
+    is_below(root, path)
+}
+
+priv fn lstat_required(path: str, label: str) -> std.sys.Stat needs { std.sys.Fs } fails { ResultFailure } {
+    try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            fail ResultFailure { message: "${label} is not accessible (${kind.message()}): '${path}'" }
+        },
+    }
+}
+
+priv fn lstat_optional(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { ResultFailure } {
+    try {
+        let st = std.sys.Fs.lstat(path)?
+        .Some(st)
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            if kind is std.sys.IoKind.NotFound {
+                .None
+            } else {
+                fail ResultFailure { message: "cannot inspect path '${path}': ${kind.message()}" }
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------- result read
+
+priv fn numbers_finite(node: std.json.DocNode) -> bool {
+    if node.is_number() {
+        // Overflowing JSON numbers (for example 1e309) do not fit a finite f64.
+        return node.as_f64().is_some()
+    }
+    if node.is_array() {
+        let elems = node.elems()
+        while elems.next(node) is .Some(child) {
+            if !numbers_finite(child) {
+                return false
+            }
+        }
+        return true
+    }
+    if node.is_object() {
+        let fields = node.fields()
+        while fields.next(node) is .Some(field) {
+            if !numbers_finite(field.value) {
+                return false
+            }
+        }
+        return true
+    }
+    true
+}
+
+/// Read the bounded collected copy of a structured action result and return
+/// the JSON text of its `result` object. Mirrors action-result.ts: the
+/// collected file must be a regular file strictly inside `artifact_dir`, with
+/// no symlinks, at most 64 KiB, valid UTF-8 JSON, at most 64 nesting levels,
+/// finite numbers, a matching `runId`, and an object `result`.
+pub fn read_action_result(
+    local_path: str,
+    artifact_dir: str,
+    run_id: str,
+) -> str needs { std.sys.Fs } fails { ResultFailure } {
+    let root = resolve_clean(artifact_dir, "artifact directory")?
+    let root_stat = lstat_required(root, "artifact directory")?
+    if !(root_stat.kind is std.sys.FileKind.Dir) {
+        fail ResultFailure { message: "artifact directory must be a directory" }
+    }
+    let path = resolve_clean(local_path, "result path")?
+    if path == root || !is_below(root, path) {
+        fail ResultFailure { message: "result must be a collected file inside this run's artifact directory" }
+    }
+    let st = lstat_required(path, "result")?
+    if st.kind is std.sys.FileKind.Symlink {
+        fail ResultFailure { message: "result must not be a symbolic link" }
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail ResultFailure { message: "result must be a regular file" }
+    }
+    if st.len > ACTION_RESULT_MAX_BYTES {
+        fail ResultFailure { message: "result must not exceed ${ACTION_RESULT_MAX_BYTES} bytes" }
+    }
+    let raw = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, ACTION_RESULT_MAX_BYTES)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            if kind is std.sys.IoKind.Invalid {
+                fail ResultFailure { message: "result must be a regular file of at most ${ACTION_RESULT_MAX_BYTES} bytes" }
+            }
+            fail ResultFailure { message: "cannot read result: ${kind.message()}" }
+        },
+    }
+    let doc = try {
+        std.json.Doc.parse_bytes_with(
+            raw.view_of(),
+            std.json.ParseOptions { max_depth: ACTION_RESULT_MAX_DEPTH },
+        )?
+    } catch {
+        std.json.Bad { .. } => {
+            let deeper_ok = try {
+                let _doc = std.json.Doc.parse_bytes_with(
+                    raw.view_of(),
+                    std.json.ParseOptions { max_depth: std.json.MAX_DEPTH },
+                )?
+                true
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+            if deeper_ok {
+                fail ResultFailure { message: "result JSON must not exceed ${ACTION_RESULT_MAX_DEPTH} nesting levels" }
+            }
+            fail ResultFailure { message: "result must be valid UTF-8 JSON" }
+        },
+    }
+    let root_node = doc.root()
+    if !root_node.is_object() {
+        fail ResultFailure { message: "result document must be a JSON object" }
+    }
+    let run_node = match root_node.get("runId") {
+        .Some(value) => value,
+        .None => fail ResultFailure { message: "result document is missing runId" },
+    }
+    let document_run_id = match run_node.as_str() {
+        .Some(value) => value,
+        .None => fail ResultFailure { message: "result runId must be a string" },
+    }
+    if document_run_id != run_id {
+        fail ResultFailure { message: "result runId does not match this invocation" }
+    }
+    let result_node = match root_node.get("result") {
+        .Some(value) => value,
+        .None => fail ResultFailure { message: "result document is missing result" },
+    }
+    if !result_node.is_object() {
+        fail ResultFailure { message: "result must be a JSON object" }
+    }
+    if !numbers_finite(root_node) {
+        fail ResultFailure { message: "result JSON numbers must be finite" }
+    }
+    result_node.encode()
+}
+
+// ---------------------------------------------------------------- receipt
+
+/// Snapshot metadata for declared outputs under `artifact_dir`: each item is
+/// collected only when it resolves without symlinks to a regular file strictly
+/// inside the artifact directory.
+pub fn collect_output_metadata(
+    artifact_dir: str,
+    outputs: Vec<str>,
+) -> Vec<OutputMetadata> needs { std.sys.Fs } {
+    let items: Vec<OutputMetadata> = []
+    let root = try {
+        resolve_clean(artifact_dir, "artifact directory")?
+    } catch {
+        ResultFailure { message: _ } => return items,
+    }
+    let root_st = try {
+        lstat_required(root.clone(), "artifact directory")?
+    } catch {
+        ResultFailure { message: _ } => return items,
+    }
+    if !(root_st.kind is std.sys.FileKind.Dir) {
+        return items
+    }
+    for rel in outputs {
+        let collected = false
+        let size: Option<u64> = .None
+        if rel.len() > 0u64 && !contains_nul(rel) && !std.path.is_abs(rel) {
+            let candidate = std.path.join(root.clone(), rel.clone())
+            let clean_opt: Option<str> = try {
+                .Some(resolve_clean(candidate, "output path")?)
+            } catch {
+                ResultFailure { message: _ } => .None,
+            }
+            if clean_opt is .Some(clean) {
+                if clean != root && is_below(root, clean) {
+                    let st_opt: Option<std.sys.Stat> = try {
+                        lstat_optional(clean)?
+                    } catch {
+                        ResultFailure { message: _ } => .None,
+                    }
+                    if st_opt is .Some(st) {
+                        if st.kind is std.sys.FileKind.File {
+                            collected = true
+                            size = .Some(st.len)
+                        }
+                    }
+                }
+            }
+        }
+        items.push(OutputMetadata {
+            path: rel.clone(),
+            collected: collected,
+            size_bytes: size,
+        })
+    }
+    items
+}
+
+/// Encode an action receipt as JSON. Timestamps and durations are supplied by
+/// the caller; this module does not read clocks or environment.
+pub fn encode_action_receipt(receipt: ActionReceipt) -> str fails { ResultFailure } {
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    writer.field_str("runId", receipt.run_id.clone())
+    writer.field_str("action", receipt.action.clone())
+    writer.field_str("target", receipt.target.clone())
+    writer.field_str("profile", receipt.profile.clone())
+    writer.field_u64("exitCode", receipt.exit_code.to_u64())
+    writer.field_u64("durationMs", receipt.duration_ms)
+    writer.field_str("artifactDir", receipt.artifact_dir.clone())
+    writer.key("outputs")
+    writer.begin_array()
+    for item in receipt.outputs {
+        writer.begin_object()
+        writer.field_str("path", item.path.clone())
+        writer.field_bool("collected", item.collected)
+        match item.size_bytes {
+            .Some(size) => writer.field_u64("sizeBytes", size),
+            .None => {},
+        }
+        writer.end_object()
+    }
+    writer.end_array()
+    let maybe_result = receipt.result_json.clone()
+    match maybe_result {
+        .Some(raw) => {
+            try {
+                writer.field_raw("result", raw)?
+            } catch {
+                std.json.Bad { .. } => {
+                    fail ResultFailure { message: "receipt result must be valid JSON" }
+                },
+            }
+        },
+        .None => {},
+    }
+    let maybe_error = receipt.result_error.clone()
+    match maybe_error {
+        .Some(message) => writer.field_str("resultError", message),
+        .None => {},
+    }
+    writer.end_object()
+    writer.finish()
+}
+
+priv fn restrict_receipt_mode(path: str) needs { std.sys.Fs } fails { ResultFailure } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.WriteOnlyNoFollow)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            fail ResultFailure { message: "cannot set receipt permissions: ${kind.message()}" }
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.set_file_mode(fd, 0o600u32)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            fail ResultFailure { message: "cannot set receipt permissions: ${kind.message()}" }
+        },
+    }
+}
+
+/// Atomically write a host-owned JSON receipt. The receipt path must resolve
+/// without symlinks to a regular file path outside `receipt.artifact_dir`, its
+/// parent directory must already exist, and the final file is written with
+/// mode 0600 via an exclusive sibling temporary file and rename.
+pub fn write_action_receipt(
+    receipt_path: str,
+    receipt: ActionReceipt,
+) needs { std.sys.Fs } fails { ResultFailure } {
+    if receipt_path.len() == 0u64 || receipt_path.ends_with("/") {
+        fail ResultFailure { message: "receipt path must name a file" }
+    }
+    let artifact_dir = resolve_clean(receipt.artifact_dir, "artifact directory")?
+    let path = resolve_clean(receipt_path, "receipt path")?
+    if is_same_or_below(artifact_dir, path) {
+        fail ResultFailure { message: "receipt must be outside the artifact directory" }
+    }
+    let parent = try {
+        std.path.parent(path)?
+    } catch {
+        std.NotFound {} => fail ResultFailure { message: "receipt path must have a parent directory" },
+    }
+    let parent_stat = lstat_required(parent, "receipt parent directory")?
+    if !(parent_stat.kind is std.sys.FileKind.Dir) {
+        fail ResultFailure { message: "receipt parent must be a directory" }
+    }
+    match lstat_optional(path.clone())? {
+        .Some(st) => {
+            if st.kind is std.sys.FileKind.Symlink {
+                fail ResultFailure { message: "receipt path must not be a symbolic link" }
+            }
+            if !(st.kind is std.sys.FileKind.File) {
+                fail ResultFailure { message: "receipt path must be a regular file path" }
+            }
+        },
+        .None => {},
+    }
+    let json = encode_action_receipt(receipt)?
+    try {
+        std.sys.Fs.write_atomic(path.clone(), std.bytes.of_str(json))?
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            fail ResultFailure { message: "cannot write receipt: ${kind.message()}" }
+        },
+    }
+    restrict_receipt_mode(path)?
+}

@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { StringDecoder } from "node:string_decoder";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const cli = resolve(here, "../../dist/cli/index.js");
+const cli = resolve(here, "../../packages/cli/dist/cli/index.js");
 const root = resolve(process.argv[2] ?? "/tmp/opencode/biodome-public-qa");
 const fixtures = join(here, "fixtures");
 const projects = [

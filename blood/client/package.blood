@@ -1,0 +1,5 @@
+Package {
+    name: "biodome-client"
+    entry: "client.main"
+    ffi: Ffi {}
+}

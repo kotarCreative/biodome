@@ -30,6 +30,10 @@ current behavior. `--isolated` overrides the action's cleanup policy to `always`
 
 ## Real-application compatibility follow-up — 2026-10-24
 
+Historical verification with the earlier Go microVM runtime; retained for the
+record. The runtime has since been replaced by the native Blood implementation
+under `blood/`, and the root `microvm:*` scripts now invoke Blood builds/tests.
+
 Implemented and verified: imported dependencies and home contents seed private
 writable state before snapshotting; image environment/working directory and
 declared runtime/profile variables reach workloads. Resolved host references stay
@@ -72,6 +76,10 @@ Do not claim the full milestone or hostile-PR safety from this first slice.
 
 ## First-slice verification — 2026-10-24
 
+Historical verification with the earlier Go microVM runtime (then under
+`runtime/microvm/`); the runtime is now native Blood under `blood/`. The
+`microvm:*` npm commands have since been re-pointed to Blood build/test targets.
+
 - Biodome `npm run check`: formatting, lint, types, and 897 unit/contract tests passed.
 - Biodome `npm run build`: passed.
 - Biodome `npm run test:integration`: 11 passed; AWS live proof and the two
@@ -80,7 +88,8 @@ Do not claim the full milestone or hostile-PR safety from this first slice.
   and real KVM, using only the bundled binary/assets without path overrides.
 - Package install test: passed; native source/build scripts are included and
   downloaded binaries/generated assets are excluded.
-- Native runtime `npm run microvm:test` (Go module in `runtime/microvm/`): passed.
+- Native runtime `npm run microvm:test` (then the Go module in `runtime/microvm/`):
+  passed.
 - Native runtime `npm run microvm:smoke`:
   four concurrent forks, listener release, and failed-create rollback passed.
 
@@ -94,8 +103,17 @@ above; this is not a complete milestone report.
 
 ## Repository ownership
 
-All implementation, guest code, native tests and benchmarks are owned by this
-Biodome repository under `runtime/microvm/`; the TypeScript driver resolves the
-local binary without another checkout or a `PATH` installation. Root npm scripts
-build and test the native runtime. Go source and scripts ship with the package;
-downloaded binaries and generated VM assets remain ignored local files.
+The native runtime, guest agent, helpers, tests, and build scripts are owned by
+this Biodome repository under [`blood/`](../../blood/README.md) (see the
+[microvm compatibility CLI](../../blood/microvm/README.md)); external Firecracker,
+kernel, and Alpine assets and the historical Go-era prototype benchmarks remain
+under `packages/core/runtime/microvm/` (see
+[native setup](../../packages/core/runtime/microvm/README.md)). The TypeScript
+driver resolves `blood/bin/microvm` in a source checkout without another
+checkout or a `PATH` installation; installed npm packages require an absolute
+`BIODOME_MICROVM_BIN`. Root npm scripts build and test the Blood runtime with
+`make -C blood toolchain docker-image` once, then `npm run microvm:build`,
+`npm run microvm:rootfs`, `npm run microvm:test`, `npm run microvm:smoke`, and
+`npm run microvm:test:integration`. Downloaded binaries and generated VM assets
+remain ignored local files, and the legacy Go source is no longer part of the
+runtime.

@@ -1,0 +1,6 @@
+/bin/
+/.blood/
+/.build/
+/.toolchain/
+__pycache__/
+*.pyc

@@ -1,0 +1,102 @@
+namespace guest.b64
+
+pub fn encode_into(mut out: std.bytes.Bytes, data: [u8]) {
+    let table = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let i: u64 = 0
+    let len = data.len()
+    while i + 3 <= len {
+        let b0 = data[i].to_u32()
+        let b1 = data[i + 1].to_u32()
+        let b2 = data[i + 2].to_u32()
+        let v = (b0 << 16) | (b1 << 8) | b2
+        out.push_byte(table[((v >> 18) & 63u32).to_u64()])
+        out.push_byte(table[((v >> 12) & 63u32).to_u64()])
+        out.push_byte(table[((v >> 6) & 63u32).to_u64()])
+        out.push_byte(table[(v & 63u32).to_u64()])
+        i += 3
+    }
+    let rem = len - i
+    if rem == 1 {
+        let v = data[i].to_u32() << 16
+        out.push_byte(table[((v >> 18) & 63u32).to_u64()])
+        out.push_byte(table[((v >> 12) & 63u32).to_u64()])
+        out.push_byte('=')
+        out.push_byte('=')
+    } else if rem == 2 {
+        let v = (data[i].to_u32() << 16) | (data[i + 1].to_u32() << 8)
+        out.push_byte(table[((v >> 18) & 63u32).to_u64()])
+        out.push_byte(table[((v >> 12) & 63u32).to_u64()])
+        out.push_byte(table[((v >> 6) & 63u32).to_u64()])
+        out.push_byte('=')
+    }
+}
+
+priv fn value_of(b: u8) -> i32 {
+    if b >= 'A' && b <= 'Z' {
+        return (b - 'A').to_i32()
+    }
+    if b >= 'a' && b <= 'z' {
+        return (b - 'a').to_i32() + 26
+    }
+    if b >= '0' && b <= '9' {
+        return (b - '0').to_i32() + 52
+    }
+    if b == '+' {
+        return 62
+    }
+    if b == '/' {
+        return 63
+    }
+    -1
+}
+
+pub fn decode(s: str) -> std.bytes.Bytes fails { guest.err.Failure } {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let vals: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b != '\n' && b != '\r' {
+            if b == '=' {
+                vals.push(64u8)
+            } else {
+                let v = value_of(b)
+                if v < 0 {
+                    fail guest.err.Failure { message: "illegal base64 data" }
+                }
+                vals.push(v.to_u8())
+            }
+        }
+        i += 1
+    }
+    if vals.len() % 4 != 0 {
+        fail guest.err.Failure { message: "illegal base64 data at input byte: length" }
+    }
+    let j: u64 = 0
+    while j < vals.len() {
+        let a = vals[j]
+        let b = vals[j + 1]
+        let c = vals[j + 2]
+        let d = vals[j + 3]
+        if c == 64u8 && d != 64u8 {
+            fail guest.err.Failure { message: "illegal base64 padding" }
+        }
+        let av = a.to_u32()
+        let bv = if b == 64u8 { 0u32 } else { b.to_u32() }
+        let cv = if c == 64u8 { 0u32 } else { c.to_u32() }
+        let dv = if d == 64u8 { 0u32 } else { d.to_u32() }
+        if av >= 64u32 || bv >= 64u32 || cv >= 64u32 || dv >= 64u32 {
+            fail guest.err.Failure { message: "illegal base64 padding" }
+        }
+        let v = (av << 18) | (bv << 12) | (cv << 6) | dv
+        out.push_byte(((v >> 16) & 255u32).to_u8())
+        if c != 64u8 {
+            out.push_byte(((v >> 8) & 255u32).to_u8())
+        }
+        if d != 64u8 {
+            out.push_byte((v & 255u32).to_u8())
+        }
+        j += 4
+    }
+    out
+}

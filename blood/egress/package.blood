@@ -1,0 +1,13 @@
+Package {
+    name: "biodome-egress"
+    entry: "egress.main"
+    ffi: Ffi {
+        symbols: [
+            "_exit", "accept4", "bind", "chmod", "clearenv", "clock_gettime",
+            "close", "connect", "dup2", "fcntl", "fork", "fstat", "getsockopt",
+            "kill", "listen", "lstat", "open", "pipe2", "poll", "prctl",
+            "read", "send", "setenv", "setsid", "setsockopt", "shutdown",
+            "signal", "socket", "unlink", "waitpid", "write"
+        ]
+    }
+}

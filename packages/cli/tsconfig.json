@@ -1,0 +1,30 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "lib": ["ES2022"],
+    "outDir": "./dist",
+    "baseUrl": ".",
+    "paths": {
+      "@kotarcreative/biodome-core": ["../core/src/index.ts"],
+      "@kotarcreative/biodome-core/app": ["../core/src/apps/index.ts"],
+      "@kotarcreative/biodome-core/recipes/computer-use": ["../core/src/recipes/computer-use.ts"],
+      "@kotarcreative/biodome-core/operations": ["../core/src/operations.ts"],
+      "@kotarcreative/biodome-core/*": ["../core/src/*"]
+    },
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "resolveJsonModule": true,
+    "declaration": true,
+    "noImplicitAny": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noImplicitReturns": true,
+    "noFallthroughCasesInSwitch": true
+  },
+  "include": ["src/**/*"],
+  "exclude": ["node_modules", "dist"]
+}

@@ -1,0 +1,3819 @@
+// Native Blood 0.0.19 sandbox orchestrator for the Firecracker target.
+//
+// Usage:
+//   biodome-sandbox VERB FILE_PLAN_JSON PROJECT_ROOT OUTPUT_DIR
+//
+// Verbs:
+//   build    render the image definition and build it with Docker Compose
+//   prepare  build if needed and bake the image into a cached Firecracker snapshot
+//   run      fork the prepared snapshot, run the action, collect artifacts, clean up
+//
+// Trusted sibling helpers are resolved next to this executable:
+//   biodome-render, biodome-images, biodome (vm host/client dispatcher)
+//
+// Plan and action commands are never passed through a host shell. Every external
+// program receives an explicit argv array. Guest-side commands are passed as
+// positional parameters to a fixed `sh -c` script; plan data is not interpolated
+// into shell source.
+
+namespace sandbox
+
+const MAX_PLAN_BYTES: u64 = 4_194_304
+const MAX_COMMAND_OUTPUT: u64 = 33_554_432
+const TEMPLATE_MEM: u64 = 4096
+const TEMPLATE_VCPU: u64 = 2
+
+struct Failure {
+    message: str
+}
+
+struct EnvVar {
+    key: str
+    value: str
+}
+
+struct RecipeSpec {
+    name: str
+    source: str
+}
+
+struct ProcessSpec {
+    name: str
+    command: Vec<str>
+    port: u64
+    health: str
+}
+
+struct Plan {
+    project: str
+    target: str
+    runtime: str
+    profile: str
+    env: Vec<EnvVar>
+    recipes: Vec<RecipeSpec>
+    processes: Vec<ProcessSpec>
+    secrets: Vec<str>
+    action: str
+    command: Vec<str>
+    outputs: Vec<str>
+    required_processes: Vec<str>
+    timeout_ms: u64
+    timeout_text: str
+    cleanup: str
+    intent: str
+    result: str
+    input_json: str
+}
+
+struct CmdResult {
+    code: u8
+    stdout: Vec<u8>
+    stderr: Vec<u8>
+    spawn_error: bool
+}
+
+struct BuildOutcome {
+    code: u8
+    image: str
+    image_id: str
+}
+
+struct PrepareOutcome {
+    code: u8
+    snapshot: str
+    template: str
+}
+
+struct TemplateIdentity {
+    digest: str
+    rootfs_bytes: u64
+    vmstate_bytes: u64
+    mem_bytes: u64
+}
+
+struct HostMeta {
+    name: str
+    pid: u64
+    api: str
+    vsock: str
+    image: str
+    snapshot: str
+    ready_ms: u64
+    created_at: str
+}
+
+struct HostState {
+    present: bool
+    meta: Option<HostMeta>
+    corrupt: bool
+}
+
+struct OwnershipMarker {
+    identity: str
+    name: str
+    project: str
+    target: str
+    profile: str
+    project_root: str
+    runtime: str
+    template: str
+    snapshot: str
+    phase: str
+}
+
+// ---------------------------------------------------------------- small helpers
+
+priv fn has_byte(s: str, target: u8) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == target {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn contains_str(xs: Vec<str>, needle: str) -> bool {
+    for x in xs {
+        if x == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_name_byte(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == '.' || b == '_' || b == '-'
+}
+
+priv fn ensure_no_nul(s: str, label: str) fails { Failure } {
+    if has_byte(s, 0) {
+        fail Failure { message: "${label} must not contain a NUL byte" }
+    }
+}
+
+priv fn validate_name(s: str, label: str) fails { Failure } {
+    if s.len() == 0 {
+        fail Failure { message: "${label} must not be empty" }
+    }
+    if s.len() > 100 {
+        fail Failure { message: "${label} is too long" }
+    }
+    if has_byte(s, 0) {
+        fail Failure { message: "${label} contains a NUL byte" }
+    }
+    let first = s.byte(0)
+    if !(is_ascii_alpha(first) || is_ascii_digit(first)) {
+        fail Failure { message: "${label} must start with an ASCII letter or digit" }
+    }
+    let last = s.byte(s.len() - 1)
+    if !(is_ascii_alpha(last) || is_ascii_digit(last)) {
+        fail Failure { message: "${label} must end with an ASCII letter or digit" }
+    }
+    let i: u64 = 1
+    while i < s.len() {
+        if !is_name_byte(s.byte(i)) {
+            fail Failure { message: "${label} contains an unsupported character" }
+        }
+        i += 1
+    }
+}
+
+priv fn validate_env_name(s: str, label: str) fails { Failure } {
+    if s.len() == 0 || s.len() > 128 {
+        fail Failure { message: "${label} must be a non-empty environment variable name" }
+    }
+    if has_byte(s, 0) {
+        fail Failure { message: "${label} contains a NUL byte" }
+    }
+    let first = s.byte(0)
+    if !(is_ascii_alpha(first) || first == '_') {
+        fail Failure { message: "${label} must start with a letter or underscore" }
+    }
+    let i: u64 = 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if !(is_ascii_alpha(b) || is_ascii_digit(b) || b == '_') {
+            fail Failure { message: "${label} contains an invalid character" }
+        }
+        i += 1
+    }
+}
+
+priv fn valid_secret_env_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 128 {
+        return false
+    }
+    let first = name.byte(0)
+    if !((first >= 'A' && first <= 'Z') || first == '_') {
+        return false
+    }
+    let i: u64 = 1
+    while i < name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn reserved_secret_env_name(name: str) -> bool {
+    if name.starts_with("BIODOME_") || name.starts_with("MICROVM_") ||
+        name.starts_with("DOCKER_") || name.starts_with("COMPOSE_") ||
+        name.starts_with("LD_") || name.starts_with("DYLD_") ||
+        name.starts_with("MALLOC_") || name.starts_with("GLIBC_") ||
+        name.starts_with("BASH_FUNC_") || name.starts_with("LC_") ||
+        name.starts_with("XDG_") {
+        return true
+    }
+    name == "BIODOME" || name == "MICROVM" || name == "DOCKER" ||
+        name == "COMPOSE" || name == "LD" || name == "DYLD" ||
+        name == "PATH" || name == "HOME" || name == "USER" ||
+        name == "LOGNAME" || name == "SHELL" || name == "ENV" ||
+        name == "BASH_ENV" || name == "NODE_OPTIONS" || name == "TMPDIR" ||
+        name == "TMP" || name == "TEMP" || name == "PWD" ||
+        name == "OLDPWD" || name == "IFS" || name == "SHLVL" ||
+        name == "PS1" || name == "PS2" || name == "PS3" || name == "PS4" ||
+        name == "PROMPT_COMMAND" || name == "SHELLOPTS" || name == "BASHOPTS" ||
+        name == "CDPATH" || name == "GLOBIGNORE" || name == "HOSTNAME" ||
+        name == "TERM" || name == "COLORTERM" || name == "TZ" ||
+        name == "LANG" || name == "LANGUAGE" || name == "LC_ALL" ||
+        name == "EDITOR" || name == "VISUAL" || name == "PAGER" ||
+        name == "BROWSER" || name == "PYTHONPATH" || name == "PYTHONHOME" ||
+        name == "PYTHONSTARTUP" || name == "PYTHONINSPECT" ||
+        name == "PYTHONBREAKPOINT" || name == "NODE_PATH" ||
+        name == "NODE_EXTRA_CA_CERTS" || name == "NODE_NO_WARNINGS" ||
+        name == "NODE_REPL_EXTERNAL_MODULE" || name == "NODE_REPL_HISTORY" ||
+        name == "NODE_V8_COVERAGE" || name == "SSH_AUTH_SOCK" ||
+        name == "SSH_ASKPASS" || name == "BASH_LOADABLES_PATH" ||
+        name == "PERL5LIB" || name == "PERL5OPT" || name == "PERL5DB" ||
+        name == "RUBYLIB" || name == "RUBYOPT" ||
+        name == "JAVA_TOOL_OPTIONS" || name == "JDK_JAVA_OPTIONS" ||
+        name == "_JAVA_OPTIONS" || name == "GIT_SSH_COMMAND" ||
+        name == "GIT_ASKPASS"
+}
+
+priv fn validate_relative_path(s: str, label: str) fails { Failure } {
+    if s.len() == 0 || s.len() > 2048 {
+        fail Failure { message: "${label} must be a short non-empty relative path" }
+    }
+    if has_byte(s, 0) {
+        fail Failure { message: "${label} contains a NUL byte" }
+    }
+    if s.starts_with("/") {
+        fail Failure { message: "${label} must be relative: $s" }
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 || b == '\\' {
+            fail Failure { message: "${label} contains an unsupported character: $s" }
+        }
+        i += 1
+    }
+    for part in s.split("/") {
+        if part.len() == 0 || part == "." || part == ".." {
+            fail Failure { message: "${label} contains an unsafe path component: $s" }
+        }
+    }
+}
+
+priv fn validate_health(s: str, label: str) fails { Failure } {
+    if s.len() == 0 || s.len() > 2048 {
+        fail Failure { message: "${label} must be a non-empty health URL or command" }
+    }
+    if has_byte(s, 0) || has_byte(s, '\n') || has_byte(s, '\r') {
+        fail Failure { message: "${label} contains a control byte" }
+    }
+}
+
+priv fn parse_duration_ms(s: str, label: str) -> u64 fails { Failure } {
+    if s.len() == 0 || s.len() > 64 {
+        fail Failure { message: "${label} is not a valid duration" }
+    }
+    let i: u64 = 0
+    let groups: u64 = 0
+    let total: u64 = 0
+    while i < s.len() {
+        let start = i
+        while i < s.len() {
+            let b = s.byte(i)
+            if b >= '0' && b <= '9' {
+                i += 1
+            } else {
+                break
+            }
+        }
+        if i == start || i >= s.len() {
+            fail Failure { message: "${label} is not a valid duration: $s" }
+        }
+        if i - start > 18 {
+            fail Failure { message: "${label} is out of range: $s" }
+        }
+        let value: u64 = 0
+        let j = start
+        while j < i {
+            let d: u64 = (s.byte(j) - '0').to_u64()
+            if value > (std.u64.MAX - d) / 10 {
+                fail Failure { message: "${label} is out of range: $s" }
+            }
+            value = value * 10 + d
+            j += 1
+        }
+        let unit = s.byte(i)
+        i += 1
+        let mult: u64 = if unit == 's' {
+            1000
+        } else if unit == 'm' {
+            60_000
+        } else if unit == 'h' {
+            3_600_000
+        } else {
+            fail Failure { message: "${label} is not a valid duration: $s" }
+        }
+        if value > (std.u64.MAX - total) / mult {
+            fail Failure { message: "${label} is out of range: $s" }
+        }
+        total = total + value * mult
+        groups += 1
+    }
+    if groups == 0 || total == 0 || total > 1_000_000_000 {
+        fail Failure { message: "${label} is out of range: $s" }
+    }
+    total
+}
+
+priv fn u64_text(v: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(24)
+    out.push_u64(v)
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { at: _ } => "0",
+    }
+}
+
+priv fn push_hex_byte(mut out: std.bytes.Bytes, d: u8) {
+    if d < 10 {
+        out.push_byte('0' + d)
+    } else {
+        out.push_byte('a' + d - 10)
+    }
+}
+
+priv fn push_json_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == 8 {
+            out.push_str("\\b")
+        } else if b == 12 {
+            out.push_str("\\f")
+        } else if b < 32 {
+            out.push_str("\\u00")
+            push_hex_byte(mut out, (b >> 4) & 15)
+            push_hex_byte(mut out, b & 15)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_byte('"')
+}
+
+priv fn push_json_string_array(mut out: std.bytes.Bytes, xs: Vec<str>) {
+    out.push_byte('[')
+    let first = true
+    for x in xs {
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        push_json_string(mut out, x)
+    }
+    out.push_byte(']')
+}
+
+priv fn json_string_array(xs: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    push_json_string_array(mut out, xs)
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { at: _ } => "[]",
+    }
+}
+
+priv fn join_path(base: str, child: str) -> str {
+    if base == "/" {
+        let out = "/"
+        out.push(child)
+        return out
+    }
+    if child.len() == 0 {
+        return base.clone()
+    }
+    let out = base.clone()
+    out.push("/")
+    out.push(child)
+    out
+}
+
+priv fn path_basename(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let start = end
+    while start > 0 && path.byte(start - 1) != '/' {
+        start -= 1
+    }
+    if end <= start {
+        return "".clone()
+    }
+    path[start..end].clone()
+}
+
+priv fn path_has_parent_component(raw: str) -> bool {
+    for part in raw.split("/") {
+        if part == ".." {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lexical_abs(raw: str, label: str) -> str needs { std.sys.FsSys } fails { Failure } {
+    if raw.len() == 0 || raw.len() > 4096 {
+        fail Failure { message: "${label} must be a non-empty path of reasonable length" }
+    }
+    if has_byte(raw, 0) {
+        fail Failure { message: "${label} contains a NUL byte" }
+    }
+    let base = if raw.starts_with("/") {
+        raw.clone()
+    } else {
+        let cwd = try {
+            std.sys.cwd()?
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => {
+                fail Failure { message: "cannot determine current directory for ${label}" }
+            },
+        }
+        let joined = cwd.clone()
+        joined.push("/")
+        joined.push(raw)
+        joined
+    }
+    let parts: Vec<str> = []
+    for part in base.split("/") {
+        if part.len() == 0 || part == "." {
+            continue
+        }
+        if part == ".." {
+            fail Failure { message: "${label} must not contain '..' path components" }
+        }
+        parts.push(part.clone())
+    }
+    let out = ""
+    for part in parts {
+        out.push("/")
+        out.push(part)
+    }
+    if out.len() == 0 {
+        out.push("/")
+    }
+    out
+}
+
+// ---------------------------------------------------------------- filesystem
+
+priv fn path_lstat(path: str, label: str) -> Option<std.sys.CStat> needs { std.os.Libc } fails { Failure } {
+    try {
+        let st = std.os.lstat(path)?
+        .Some(st)
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT || code == std.os.ENOTDIR {
+                .None
+            } else {
+                fail Failure { message: "cannot inspect ${label}: errno ${code}" }
+            }
+        },
+    }
+}
+
+priv fn current_euid_or_fail() -> u32 fails { Failure } {
+    match std.os.current_euid() {
+        .Some(v) => v,
+        .None => fail Failure { message: "cannot determine effective user id" },
+    }
+}
+
+priv fn check_private_dir_stat(st: std.sys.CStat, label: str) fails { Failure } {
+    let mode = std.sys.stat_mode(st)
+    let uid = std.sys.stat_uid(st)
+    let euid = current_euid_or_fail()?
+    let kind = mode & 0o170000
+    if kind != 0o040000 {
+        fail Failure { message: "${label} is not a directory (refusing symlinks and special files)" }
+    }
+    if uid != euid {
+        fail Failure { message: "${label} is not owned by the current user" }
+    }
+    if (mode & 0o077) != 0 {
+        fail Failure { message: "${label} must not be group/world accessible (expected mode 0700)" }
+    }
+    if (mode & 0o700) != 0o700 {
+        fail Failure { message: "${label} must be owner-readable/writable/searchable (expected mode 0700)" }
+    }
+}
+
+priv fn validate_private_dir(path: str, label: str) needs { std.os.Libc } fails { Failure } {
+    match path_lstat(path, label)? {
+        .Some(st) => check_private_dir_stat(st, label)?,
+        .None => fail Failure { message: "${label} does not exist: ${path}" },
+    }
+}
+
+priv fn ensure_private_dir(path: str, label: str) needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    match path_lstat(path, label)? {
+        .Some(st) => check_private_dir_stat(st, label)?,
+        .None => {
+            try {
+                std.sys.Fs.create_dir_mode(path, 0o700)?
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => {
+                    // Another helper may have created the private directory
+                    // between lstat and mkdir; validate it below.
+                },
+            }
+            validate_private_dir(path, label)?
+        },
+    }
+}
+
+priv fn require_dir_if_exists(path: str, label: str) -> bool needs { std.os.Libc } fails { Failure } {
+    match path_lstat(path, label)? {
+        .None => false,
+        .Some(st) => {
+            let mode = std.sys.stat_mode(st)
+            if (mode & 0o170000) != 0o040000 {
+                fail Failure { message: "${label} is not a real directory: ${path}" }
+            }
+            true
+        },
+    }
+}
+
+priv fn regular_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return false,
+    }
+    st.kind is std.sys.FileKind.File
+}
+
+priv fn require_dir(path: str, label: str) needs { std.sys.Fs } fails { Failure } {
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            fail Failure { message: "${label} does not exist: $path" }
+        },
+    }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        fail Failure { message: "${label} is not a directory: $path" }
+    }
+}
+
+priv fn require_regular_file(path: str, label: str) needs { std.sys.Fs } fails { Failure } {
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            fail Failure { message: "${label} is missing: $path" }
+        },
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail Failure { message: "${label} is not a regular file: $path" }
+    }
+}
+
+priv fn ensure_output_dir(path: str) needs { std.sys.Fs } fails { Failure } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            fail Failure { message: "cannot create OUTPUT_DIR '$path': ${kind.message()}" }
+        },
+    }
+    require_dir(path, "OUTPUT_DIR")?
+}
+
+priv fn ensure_artifacts_dir(out_dir: str) -> str needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    let dir = join_path(out_dir, "artifacts")
+    if require_dir_if_exists(dir, "artifacts directory")? {
+        return dir
+    }
+    try {
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            // A concurrent call may have created it between the lstat and mkdir.
+            if !regular_file_exists(dir) && !require_dir_if_exists(dir, "artifacts directory")? {
+                fail Failure { message: "cannot create artifacts directory: ${dir}" }
+            }
+        },
+    }
+    if !require_dir_if_exists(dir, "artifacts directory")? {
+        fail Failure { message: "artifacts path is not a directory: ${dir}" }
+    }
+    dir
+}
+
+priv fn read_text_file_limited(path: str, max_bytes: u64, label: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Failure { message: "cannot stat ${label}: ${path}" },
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail Failure { message: "${label} is not a regular file: ${path}" }
+    }
+    if st.len > max_bytes {
+        fail Failure { message: "${label} is too large: ${path}" }
+    }
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Failure { message: "cannot read ${label}: ${path}" },
+        std.Malformed { at: _ } => fail Failure { message: "${label} is not valid UTF-8: ${path}" },
+    }
+}
+
+// ---------------------------------------------------------------- sibling processes
+
+priv fn exit_code(exit: std.sys.Exit) -> u8 {
+    match exit {
+        .Code(code) => code,
+        .Signal(number) => {
+            let status: u64 = 128 + number.to_u64()
+            if status > 255 {
+                1
+            } else {
+                status.to_u8()
+            }
+        },
+        .Unknown => 1,
+    }
+}
+
+priv fn env_with_overrides(overrides: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let skip = false
+        for ov in overrides {
+            if pair.0 == ov.0 {
+                skip = true
+            }
+        }
+        if !skip {
+            out.push("${pair.0}=${pair.1}")
+        }
+    }
+    for ov in overrides {
+        out.push("${ov.0}=${ov.1}")
+    }
+    out
+}
+
+priv fn run_capture_with_env(
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    overrides: Vec<(str, str)>,
+) -> CmdResult needs { std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    if cwd.len() > 0 {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    cmd.env = .Some(env_with_overrides(overrides))
+    let output = try {
+        std.sys.run_bytes(cmd, MAX_COMMAND_OUTPUT)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            return CmdResult {
+                code: 127,
+                stdout: [],
+                stderr: [],
+                spawn_error: true,
+            }
+        },
+    }
+    if output.spawn is .Some(_) {
+        return CmdResult {
+            code: 127,
+            stdout: [],
+            stderr: [],
+            spawn_error: true,
+        }
+    }
+    CmdResult {
+        code: exit_code(output.status),
+        stdout: output.stdout,
+        stderr: output.stderr,
+        spawn_error: false,
+    }
+}
+
+priv fn run_capture(program: str, args: Vec<str>, cwd: str) -> CmdResult needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    if cwd.len() > 0 {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    let output = try {
+        std.sys.run_bytes(cmd, MAX_COMMAND_OUTPUT)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            return CmdResult {
+                code: 127,
+                stdout: [],
+                stderr: [],
+                spawn_error: true,
+            }
+        },
+    }
+    if output.spawn is .Some(_) {
+        return CmdResult {
+            code: 127,
+            stdout: [],
+            stderr: [],
+            spawn_error: true,
+        }
+    }
+    CmdResult {
+        code: exit_code(output.status),
+        stdout: output.stdout,
+        stderr: output.stderr,
+        spawn_error: false,
+    }
+}
+
+priv fn run_inherit(program: str, args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let argv: Vec<std.bytes.Bytes> = []
+    let argv0 = std.bytes.Bytes.new()
+    argv0.push_str(program)
+    argv.push(argv0)
+    for a in args {
+        let item = std.bytes.Bytes.new()
+        item.push_str(a)
+        argv.push(item)
+    }
+    let cmd = std.sys.RawCommand.new(move argv)
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let result = try {
+        std.sys.run_raw_inherit(cmd, opts)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            std.sys.Stdio.eprintln("error: cannot execute ${program}")
+            return 127
+        },
+    }
+    exit_code(result)
+}
+
+priv fn write_stderr_bytes(data: [u8]) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_err_bytes(data)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+}
+
+priv fn report_failure(label: str, r: CmdResult) needs { std.sys.Stdio } {
+    if r.stderr.len() > 0 {
+        let _ = write_stderr_bytes(r.stderr.view_of())
+    }
+    if r.stdout.len() > 0 {
+        let _ = write_stderr_bytes(r.stdout.view_of())
+    }
+    if r.spawn_error {
+        std.sys.Stdio.eprintln("error: cannot execute ${label}")
+    } else {
+        std.sys.Stdio.eprintln("error: ${label} failed with exit ${r.code}")
+    }
+}
+
+priv fn report_message(message: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: ${message}")
+}
+
+priv fn sibling_path(name: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let exe_path = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Failure { message: "cannot determine executable path" },
+    }
+    let exe_dir = try {
+        std.path.parent(exe_path)?
+    } catch {
+        std.NotFound {} => fail Failure { message: "cannot determine executable directory" },
+    }
+    let path = join_path(exe_dir, name)
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            fail Failure { message: "required helper not found: ${path}" }
+        },
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail Failure { message: "helper is not a regular file: ${path}" }
+    }
+    if (st.mode & 0o111u16) == 0 {
+        fail Failure { message: "helper is not executable: ${path}" }
+    }
+    path
+}
+
+// ---------------------------------------------------------------- plan parsing
+
+priv fn field_required(root: std.json.DocNode, key: str, label: str) -> std.json.DocNode fails { Failure } {
+    match root.get(key) {
+        .Some(node) => node,
+        .None => fail Failure { message: "plan is missing required field '${label}'" },
+    }
+}
+
+priv fn node_string(node: std.json.DocNode, label: str) -> str fails { Failure } {
+    if !node.is_str() {
+        fail Failure { message: "${label} must be a string" }
+    }
+    match node.as_str() {
+        .Some(v) => {
+            ensure_no_nul(v, label)?
+            v
+        },
+        .None => fail Failure { message: "${label} must be a string" },
+    }
+}
+
+priv fn required_string(root: std.json.DocNode, key: str, label: str) -> str fails { Failure } {
+    let node = field_required(root, key, label)?
+    node_string(node, label)?
+}
+
+priv fn optional_string(root: std.json.DocNode, key: str, fallback: str, label: str) -> str fails { Failure } {
+    match root.get(key) {
+        .Some(node) => node_string(node, label)?,
+        .None => fallback.clone(),
+    }
+}
+
+priv fn string_array_node(node: std.json.DocNode, label: str) -> Vec<str> fails { Failure } {
+    if !node.is_array() {
+        fail Failure { message: "${label} must be an array of strings" }
+    }
+    let out: Vec<str> = []
+    let elems = node.elems()
+    while elems.next(node) is .Some(elem) {
+        let value = node_string(elem, "${label}[]")?
+        ensure_no_nul(value, label)?
+        out.push(value)
+    }
+    out
+}
+
+priv fn optional_string_array(root: std.json.DocNode, key: str, label: str) -> Vec<str> fails { Failure } {
+    match root.get(key) {
+        .Some(node) => string_array_node(node, label)?,
+        .None => [],
+    }
+}
+
+priv fn parse_plan_env(root: std.json.DocNode) -> Vec<EnvVar> fails { Failure } {
+    let out: Vec<EnvVar> = []
+    match root.get("env") {
+        .None => {},
+        .Some(node) => {
+            if !node.is_object() {
+                fail Failure { message: "plan.env must be an object of string values" }
+            }
+            let keys: Vec<str> = []
+            let fields = node.fields()
+            while fields.next(node) is .Some(field) {
+                let key = field.key_str()
+                validate_env_name(key, "env key")?
+                if contains_str(keys, key) {
+                    fail Failure { message: "plan.env contains duplicate key '$key'" }
+                }
+                let value = node_string(field.value, "env.$key")?
+                keys.push(key.clone())
+                out.push(EnvVar { key: key.clone(), value: value })
+            }
+        },
+    }
+    out
+}
+
+priv fn read_recipe_source(node: std.json.DocNode, label: str) -> str fails { Failure } {
+    if !node.is_object() {
+        fail Failure { message: "${label} must be an object" }
+    }
+    let source_seen = false
+    let source = ""
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        let key = field.key_str()
+        if key != "source" {
+            fail Failure { message: "${label} has unsupported field '${key}'" }
+        }
+        if source_seen {
+            fail Failure { message: "${label} contains duplicate field 'source'" }
+        }
+        source = node_string(field.value, "${label}.source")?
+        if source.len() == 0 {
+            fail Failure { message: "${label}.source must not be empty" }
+        }
+        source_seen = true
+    }
+    if !source_seen {
+        fail Failure { message: "${label}.source is required" }
+    }
+    source
+}
+
+priv fn parse_recipes(root: std.json.DocNode) -> Vec<RecipeSpec> fails { Failure } {
+    let node = field_required(root, "recipes", "recipes")?
+    if !node.is_object() {
+        fail Failure { message: "plan.recipes must be an object" }
+    }
+    let out: Vec<RecipeSpec> = []
+    let node_seen = false
+    let names: Vec<str> = []
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        let name = field.key_str()
+        if contains_str(names, name) {
+            fail Failure { message: "plan.recipes contains duplicate recipe '${name}'" }
+        }
+        names.push(name.clone())
+        if name == "node" {
+            let source = read_recipe_source(field.value, "recipes.node")?
+            if source != "biodome/node@20" && source != "biodome/node@22" && source != "biodome/node@24" {
+                fail Failure { message: "recipes.node.source '${source}' is not supported (expected 'biodome/node@20', 'biodome/node@22', or 'biodome/node@24')" }
+            }
+            node_seen = true
+            out.push(RecipeSpec { name: name.clone(), source: source })
+        } else if name == "browser" {
+            let source = read_recipe_source(field.value, "recipes.browser")?
+            if source != "biodome/computer-use@1" {
+                fail Failure { message: "recipes.browser.source '${source}' is not supported (expected 'biodome/computer-use@1')" }
+            }
+            out.push(RecipeSpec { name: name.clone(), source: source })
+        } else {
+            fail Failure { message: "unsupported recipe '${name}' in plan.recipes" }
+        }
+    }
+    if !node_seen {
+        fail Failure { message: "plan.recipes.node (biodome/node@20, biodome/node@22, or biodome/node@24) is required" }
+    }
+    out
+}
+
+priv fn parse_processes(root: std.json.DocNode) -> Vec<ProcessSpec> fails { Failure } {
+    let node = field_required(root, "processes", "processes")?
+    if !node.is_object() {
+        fail Failure { message: "plan.processes must be an object" }
+    }
+    let out: Vec<ProcessSpec> = []
+    let names: Vec<str> = []
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        let name = field.key_str()
+        validate_name(name, "process name")?
+        if contains_str(names, name) {
+            fail Failure { message: "plan.processes contains duplicate process '$name'" }
+        }
+        names.push(name.clone())
+        let spec = field.value
+        if !spec.is_object() {
+            fail Failure { message: "plan.processes.$name must be an object" }
+        }
+        let command: Vec<str> = []
+        let command_seen = false
+        let port: u64 = 0
+        let port_seen = false
+        let health = ""
+        let health_seen = false
+        let sfields = spec.fields()
+        while sfields.next(spec) is .Some(sf) {
+            let key = sf.key_str()
+            if key == "command" {
+                if command_seen {
+                    fail Failure { message: "processes.$name has duplicate field 'command'" }
+                }
+                command = string_array_node(sf.value, "processes.$name.command")?
+                command_seen = true
+            } else if key == "port" {
+                if port_seen {
+                    fail Failure { message: "processes.$name has duplicate field 'port'" }
+                }
+                if !sf.value.is_number() {
+                    fail Failure { message: "processes.$name.port must be an integer" }
+                }
+                let parsed = match sf.value.as_u64() {
+                    .Some(v) => v,
+                    .None => fail Failure { message: "processes.$name.port must be a positive integer" },
+                }
+                if parsed < 1 || parsed > 65535 {
+                    fail Failure { message: "processes.$name.port is out of range" }
+                }
+                port = parsed
+                port_seen = true
+            } else if key == "health" {
+                if health_seen {
+                    fail Failure { message: "processes.$name has duplicate field 'health'" }
+                }
+                health = node_string(sf.value, "processes.$name.health")?
+                validate_health(health, "processes.$name.health")?
+                health_seen = true
+            } else {
+                fail Failure { message: "processes.$name has unsupported field '$key'" }
+            }
+        }
+        if !command_seen || command.len() == 0 {
+            fail Failure { message: "process '$name' requires a non-empty command array" }
+        }
+        if command[0].len() == 0 {
+            fail Failure { message: "process '$name' command executable must not be empty" }
+        }
+        if !port_seen {
+            fail Failure { message: "process '$name' requires a port" }
+        }
+        if !health_seen {
+            fail Failure { message: "process '$name' requires a health value" }
+        }
+        out.push(ProcessSpec {
+            name: name.clone(),
+            command: command,
+            port: port,
+            health: health,
+        })
+    }
+    if out.len() == 0 {
+        fail Failure { message: "plan.processes must declare at least one process" }
+    }
+    out
+}
+
+priv fn parse_plan(text: str) -> Plan fails { Failure } {
+    let doc = try {
+        std.json.Doc.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail Failure { message: "plan is not valid JSON" },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail Failure { message: "plan JSON must be a top-level object" }
+    }
+
+    let allowed: Vec<str> = [
+        "project", "target", "runtime", "profile", "env", "recipes", "processes",
+        "secrets", "action", "command", "outputs", "requires", "timeout", "cleanup",
+        "intent", "result", "input",
+    ]
+    let top_fields = root.fields()
+    while top_fields.next(root) is .Some(field) {
+        let key = field.key_str()
+        if !contains_str(allowed, key) {
+            fail Failure { message: "plan has unsupported top-level field '${key}'" }
+        }
+    }
+
+    let project = required_string(root, "project", "project")?
+    validate_name(project, "project")?
+    let target = required_string(root, "target", "target")?
+    validate_name(target, "target")?
+    let runtime = required_string(root, "runtime", "runtime")?
+    if runtime != "firecracker" {
+        fail Failure { message: "unsupported runtime '${runtime}' (biodome-sandbox supports only firecracker targets)" }
+    }
+    let profile = optional_string(root, "profile", "", "profile")?
+    if profile.len() > 0 {
+        validate_name(profile, "profile")?
+    }
+
+    let env = parse_plan_env(root)?
+    let recipes = parse_recipes(root)?
+    let processes = parse_processes(root)?
+    let secrets = optional_string_array(root, "secrets", "secrets")?
+    if secrets.len() > 32u64 {
+        fail Failure { message: "plan.secrets must contain at most 32 names" }
+    }
+    let seen_secrets: Vec<str> = []
+    for secret in secrets {
+        ensure_no_nul(secret, "secrets[]")?
+        if !valid_secret_env_name(secret) {
+            fail Failure { message: "secret '${secret}' is not a valid uppercase environment name" }
+        }
+        if reserved_secret_env_name(secret) {
+            fail Failure { message: "secret '${secret}' is a reserved runtime control" }
+        }
+        if contains_str(seen_secrets, secret) {
+            fail Failure { message: "plan.secrets contains duplicate secret '${secret}'" }
+        }
+        seen_secrets.push(secret.clone())
+    }
+    for secret in seen_secrets {
+        for kv in env {
+            if kv.key == secret {
+                fail Failure { message: "secret '${secret}' collides with plan env" }
+            }
+        }
+    }
+
+    let action = optional_string(root, "action", "", "action")?
+    if action.len() > 0 {
+        validate_name(action, "action")?
+    }
+    let command = optional_string_array(root, "command", "command")?
+    if action.len() > 0 {
+        if command.len() == 0 {
+            fail Failure { message: "action '${action}' requires a non-empty command" }
+        }
+        if command[0].len() == 0 {
+            fail Failure { message: "action '${action}' command executable must not be empty" }
+        }
+    } else if command.len() > 0 {
+        if command[0].len() == 0 {
+            fail Failure { message: "command executable must not be empty" }
+        }
+    }
+
+    let intent = ""
+    match root.get("intent") {
+        .None => {},
+        .Some(node) => {
+            if !node.is_null() {
+                let value = node_string(node, "intent")?
+                if value.len() > 65536 {
+                    fail Failure { message: "intent is too long" }
+                }
+                intent = value
+            }
+        },
+    }
+    let result = ""
+    match root.get("result") {
+        .None => {},
+        .Some(node) => {
+            if !node.is_null() {
+                let value = node_string(node, "result")?
+                if value.len() > 65536 {
+                    fail Failure { message: "result is too long" }
+                }
+                result = value
+            }
+        },
+    }
+
+    let outputs = optional_string_array(root, "outputs", "outputs")?
+    for output in outputs {
+        validate_relative_path(output, "outputs[]")?
+    }
+
+    let required_list = optional_string_array(root, "requires", "requires")?
+    for required in required_list {
+        validate_name(required, "requires[]")?
+        let found = false
+        for proc in processes {
+            if proc.name == required {
+                found = true
+                break
+            }
+        }
+        if !found {
+            fail Failure { message: "requires references unknown process '$required'" }
+        }
+    }
+
+    let timeout_text = optional_string(root, "timeout", "10m", "timeout")?
+    let effective_timeout = if timeout_text.len() == 0 { "10m".clone() } else { timeout_text.clone() }
+    let timeout_ms = parse_duration_ms(effective_timeout, "timeout")?
+
+    let cleanup_raw = optional_string(root, "cleanup", "always", "cleanup")?
+    let cleanup = if cleanup_raw.len() == 0 { "always".clone() } else { cleanup_raw.clone() }
+    if cleanup != "always" {
+        fail Failure { message: "unsupported cleanup policy '${cleanup}' (biodome-sandbox supports only 'always')" }
+    }
+
+    let input_json = "{}"
+    match root.get("input") {
+        .None => {},
+        .Some(node) => {
+            if !node.is_object() {
+                fail Failure { message: "input must be a JSON object" }
+            }
+            let encoded = node.encode()
+            if encoded.len() > 65536 {
+                fail Failure { message: "input exceeds the 64 KiB plan input limit" }
+            }
+            input_json = encoded
+        },
+    }
+
+    Plan {
+        project: project,
+        target: target,
+        runtime: runtime,
+        profile: profile,
+        env: env,
+        recipes: recipes,
+        processes: processes,
+        secrets: secrets,
+        action: action,
+        command: command,
+        outputs: outputs,
+        required_processes: required_list,
+        timeout_ms: timeout_ms,
+        timeout_text: effective_timeout,
+        cleanup: cleanup,
+        intent: intent,
+        result: result,
+        input_json: input_json,
+    }
+}
+
+priv fn plan_content_key(plan: Plan, project_root: str) -> str fails { Failure } {
+    // Config key stored beside the immutable template. It deliberately
+    // excludes action/command/outputs/timeout/input so different actions with
+    // the same project root, target, profile, environment, recipes and
+    // processes may share one prepared snapshot.
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("biodome-sandbox-config-v1\n")
+    out.push_str(project_root)
+    out.push_byte('\n')
+    push_json_string(mut out, plan.project)
+    out.push_byte('\n')
+    push_json_string(mut out, plan.target)
+    out.push_byte('\n')
+    push_json_string(mut out, plan.runtime)
+    out.push_byte('\n')
+    push_json_string(mut out, plan.profile)
+    out.push_byte('\n')
+    out.push_str("env|")
+    for kv in plan.env {
+        push_json_string(mut out, kv.key)
+        out.push_byte('=')
+        push_json_string(mut out, kv.value)
+        out.push_byte(';')
+    }
+    out.push_str("recipes|")
+    for r in plan.recipes {
+        push_json_string(mut out, r.name)
+        out.push_byte('=')
+        push_json_string(mut out, r.source)
+        out.push_byte(';')
+    }
+    out.push_str("processes|")
+    for p in plan.processes {
+        push_json_string(mut out, p.name)
+        out.push_byte(':')
+        push_json_string_array(mut out, p.command)
+        out.push_byte(':')
+        out.push_u64(p.port)
+        out.push_byte(':')
+        push_json_string(mut out, p.health)
+        out.push_byte(';')
+    }
+    let digest = std.crypto.sha256(out.view_of())
+    let hex = std.bytes.Bytes.with_capacity(32)
+    let i: u64 = 0
+    while i < 16 {
+        let b = digest[i]
+        push_hex_byte(mut hex, (b >> 4) & 15)
+        push_hex_byte(mut hex, b & 15)
+        i += 1
+    }
+    try {
+        hex.to_str()?
+    } catch {
+        std.Malformed { at: _ } => fail Failure { message: "internal hex encoding error" },
+    }
+}
+
+// ---------------------------------------------------------------- template locations
+
+priv fn template_base_path() -> str needs { std.os.Libc, std.sys.Env, std.sys.FsSys, std.sys.Fs } fails { Failure } {
+    let euid = match std.os.current_euid() {
+        .Some(v) => v,
+        .None => fail Failure { message: "cannot determine effective user id" },
+    }
+    let raw = match std.sys.Env.var("TMPDIR") {
+        .Some(v) => {
+            if v.len() > 0 {
+                v.clone()
+            } else {
+                "/tmp".clone()
+            }
+        },
+        .None => "/tmp".clone(),
+    }
+    let tmp = if raw.starts_with("/") && !has_byte(raw, 0) && !path_has_parent_component(raw) && raw.len() <= 240 {
+        raw
+    } else {
+        "/tmp".clone()
+    }
+    let st = try {
+        std.sys.Fs.stat(tmp)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Failure { message: "temporary directory does not exist: ${tmp}" },
+    }
+    if !(st.kind is std.sys.FileKind.Dir) {
+        fail Failure { message: "temporary path is not a directory: ${tmp}" }
+    }
+    join_path(tmp, "biodome-sandbox-${euid}")
+}
+
+priv fn ensure_template_base() -> str needs {
+    std.os.Libc,
+    std.sys.Env,
+    std.sys.FsSys,
+    std.sys.Fs,
+} fails { Failure } {
+    let base = template_base_path()?
+    ensure_private_dir(base, "sandbox template cache")?
+    base
+}
+
+priv fn valid_image_ref(s: str) -> bool {
+    if s.len() == 0 || s.len() > 512 {
+        return false
+    }
+    let first = s.byte(0)
+    if !(is_ascii_alpha(first) || is_ascii_digit(first)) {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = is_ascii_alpha(b) || is_ascii_digit(b) || b == '.' || b == '_' ||
+            b == '-' || b == '/' || b == ':' || b == '@'
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn valid_image_id(s: str) -> bool {
+    if s.len() != 71 || !s.starts_with("sha256:") {
+        return false
+    }
+    let i: u64 = 7
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'f') || (b >= '0' && b <= '9') || (b >= 'A' && b <= 'F')
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn valid_template_key(s: str) -> bool {
+    if s.len() != 32u64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn parse_template_key_output(stdout: Vec<u8>) -> Option<str> {
+    let text = try {
+        std.text.from_utf8_slice(stdout.view_of())?
+    } catch {
+        std.Malformed { at: _ } => return .None,
+    }
+    let trimmed = text.trim().clone()
+    if !valid_template_key(trimmed) {
+        return .None
+    }
+    .Some(trimmed)
+}
+
+// ---------------------------------------------------------------- build / prepare
+
+priv fn valid_hex64(s: str) -> bool {
+    if s.len() != 64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn required_u64(root: std.json.DocNode, key: str, label: str) -> u64 fails { Failure } {
+    let node = field_required(root, key, label)?
+    if !node.is_number() {
+        fail Failure { message: "${label}.${key} must be an unsigned integer" }
+    }
+    match node.as_u64() {
+        .Some(v) => v,
+        .None => fail Failure { message: "${label}.${key} must be an unsigned integer" },
+    }
+}
+
+priv fn config_metadata_path(template_dir: str, config_key: str) -> str {
+    join_path(template_dir, ".biodome-sandbox-config-${config_key}.json")
+}
+
+priv fn chmod_private_file(path: str, label: str) needs { std.sys.Fs } fails { Failure } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Failure { message: "cannot open ${label}: ${path}" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.set_file_mode(fd, 0o600u32)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Failure { message: "cannot chmod ${label}: ${path}" },
+    }
+}
+
+priv fn write_private_text(path: str, text: str, label: str) needs { std.sys.Fs } fails { Failure } {
+    let raw = std.bytes.of_str(text)
+    let view = raw.view_of()
+    try {
+        std.sys.Fs.write_atomic(path, view)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Failure { message: "cannot write ${label}: ${path}" },
+    }
+    chmod_private_file(path, label)?
+}
+
+priv fn template_metadata_json(plan: Plan, project_root: str, config_key: str, image_id: str) -> str fails { Failure } {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"format_version\":1,\"project\":")
+    push_json_string(mut out, plan.project)
+    out.push_str(",\"target\":")
+    push_json_string(mut out, plan.target)
+    out.push_str(",\"runtime\":")
+    push_json_string(mut out, plan.runtime)
+    out.push_str(",\"profile\":")
+    push_json_string(mut out, plan.profile)
+    out.push_str(",\"project_root\":")
+    push_json_string(mut out, project_root)
+    out.push_str(",\"config_key\":")
+    push_json_string(mut out, config_key)
+    out.push_str(",\"image_id\":")
+    push_json_string(mut out, image_id)
+    out.push_str(",\"mem_mib\":")
+    out.push_u64(TEMPLATE_MEM)
+    out.push_str(",\"vcpus\":")
+    out.push_u64(TEMPLATE_VCPU)
+    out.push_str("}\n")
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { at: _ } => fail Failure { message: "internal metadata encoding error" },
+    }
+}
+
+priv fn validate_identity_file(template_dir: str) -> TemplateIdentity needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    let path = join_path(template_dir, "identity.json")
+    match path_lstat(path, "template identity.json")? {
+        .None => fail Failure { message: "template identity.json is missing: ${path}" },
+        .Some(st) => {
+            let mode = std.sys.stat_mode(st)
+            if (mode & 0o170000) != 0o100000 {
+                fail Failure { message: "template identity.json is not a regular file: ${path}" }
+            }
+            if std.sys.stat_uid(st) != current_euid_or_fail()? {
+                fail Failure { message: "template identity.json is not owned by the current user: ${path}" }
+            }
+        },
+    }
+    let text = read_text_file_limited(path, 65536, "template identity.json")?
+    let doc = try {
+        std.json.Doc.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail Failure { message: "template identity.json is not valid JSON" },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail Failure { message: "template identity.json must be an object" }
+    }
+    let format_version = required_u64(root, "format_version", "identity.json")?
+    if format_version != 1 {
+        fail Failure { message: "template identity.json has unsupported format_version ${format_version}" }
+    }
+    let snapshot_format = required_string(root, "snapshot_format", "identity.json.snapshot_format")?
+    if snapshot_format != "firecracker-full-v1" {
+        fail Failure { message: "template identity.json has unsupported snapshot_format '${snapshot_format}'" }
+    }
+    let digest = required_string(root, "digest", "identity.json.digest")?
+    if !valid_image_id(digest) {
+        fail Failure { message: "template identity.json digest is not an immutable sha256 image ID" }
+    }
+    let mem_mib = required_u64(root, "mem_mib", "identity.json")?
+    if mem_mib != TEMPLATE_MEM {
+        fail Failure { message: "template identity.json mem_mib does not match ${TEMPLATE_MEM}" }
+    }
+    let vcpus = required_u64(root, "vcpus", "identity.json")?
+    if vcpus != TEMPLATE_VCPU {
+        fail Failure { message: "template identity.json vcpus does not match ${TEMPLATE_VCPU}" }
+    }
+    let agent_sha256 = required_string(root, "agent_sha256", "identity.json.agent_sha256")?
+    let init_sha256 = required_string(root, "init_sha256", "identity.json.init_sha256")?
+    let loader_sha256 = required_string(root, "loader_sha256", "identity.json.loader_sha256")?
+    let libc_sha256 = required_string(root, "libc_sha256", "identity.json.libc_sha256")?
+    let kernel_sha256 = required_string(root, "kernel_sha256", "identity.json.kernel_sha256")?
+    let firecracker_sha256 = required_string(root, "firecracker_sha256", "identity.json.firecracker_sha256")?
+    if !valid_hex64(agent_sha256) || !valid_hex64(init_sha256) || !valid_hex64(loader_sha256) ||
+        !valid_hex64(libc_sha256) || !valid_hex64(kernel_sha256) || !valid_hex64(firecracker_sha256) {
+        fail Failure { message: "template identity.json has an invalid component hash" }
+    }
+    let identity_sha256 = required_string(root, "identity_sha256", "identity.json.identity_sha256")?
+    if !valid_hex64(identity_sha256) {
+        fail Failure { message: "template identity.json has an invalid identity_sha256" }
+    }
+    let rootfs_bytes = required_u64(root, "rootfs_bytes", "identity.json")?
+    let vmstate_bytes = required_u64(root, "snapshot_vmstate_bytes", "identity.json")?
+    let mem_bytes = required_u64(root, "snapshot_mem_bytes", "identity.json")?
+    if rootfs_bytes == 0 || vmstate_bytes == 0 || mem_bytes == 0 {
+        fail Failure { message: "template identity.json declares empty artifacts" }
+    }
+    let canon = std.bytes.Bytes.with_capacity(512)
+    canon.push_str("biodome-images-identity-v1\nformat_version=")
+    canon.push_u64(format_version)
+    canon.push_str("\nsnapshot_format=")
+    canon.push_str(snapshot_format)
+    canon.push_str("\ndigest=")
+    canon.push_str(digest)
+    canon.push_str("\nmem_mib=")
+    canon.push_u64(mem_mib)
+    canon.push_str("\nvcpus=")
+    canon.push_u64(vcpus)
+    canon.push_str("\nagent_sha256=")
+    canon.push_str(agent_sha256)
+    canon.push_str("\ninit_sha256=")
+    canon.push_str(init_sha256)
+    canon.push_str("\nloader_sha256=")
+    canon.push_str(loader_sha256)
+    canon.push_str("\nlibc_sha256=")
+    canon.push_str(libc_sha256)
+    canon.push_str("\nkernel_sha256=")
+    canon.push_str(kernel_sha256)
+    canon.push_str("\nfirecracker_sha256=")
+    canon.push_str(firecracker_sha256)
+    canon.push_str("\n")
+    let computed = std.enc.hex_32(std.crypto.sha256(canon.view_of()))
+    if computed != identity_sha256 {
+        fail Failure { message: "template identity.json checksum mismatch" }
+    }
+    TemplateIdentity {
+        digest: digest,
+        rootfs_bytes: rootfs_bytes,
+        vmstate_bytes: vmstate_bytes,
+        mem_bytes: mem_bytes,
+    }
+}
+
+priv fn validate_owned_regular_size(path: str, label: str, expected_size: u64) needs { std.os.Libc } fails { Failure } {
+    match path_lstat(path, label)? {
+        .None => fail Failure { message: "${label} is missing: ${path}" },
+        .Some(st) => {
+            let mode = std.sys.stat_mode(st)
+            if (mode & 0o170000) != 0o100000 {
+                fail Failure { message: "${label} is not a regular file: ${path}" }
+            }
+            if std.sys.stat_uid(st) != current_euid_or_fail()? {
+                fail Failure { message: "${label} is not owned by the current user: ${path}" }
+            }
+            let sz = std.sys.stat_size(st)
+            if sz <= 0 {
+                fail Failure { message: "${label} is empty: ${path}" }
+            }
+            if sz.to_u64() != expected_size {
+                fail Failure { message: "${label} size does not match template identity: ${path}" }
+            }
+        },
+    }
+}
+
+priv fn validate_pinned_template(
+    raw: str,
+    plan: Plan,
+    project_root: str,
+) -> str needs { std.os.Libc, std.sys.Fs, std.sys.FsSys } fails { Failure } {
+    if raw.len() == 0 || raw.len() > 4096 {
+        fail Failure { message: "BIODOME_TEMPLATE must be a non-empty absolute path" }
+    }
+    if !raw.starts_with("/") {
+        fail Failure { message: "BIODOME_TEMPLATE must be an absolute path" }
+    }
+    if has_byte(raw, 0) {
+        fail Failure { message: "BIODOME_TEMPLATE contains a NUL byte" }
+    }
+    let template_dir = lexical_abs(raw, "BIODOME_TEMPLATE")?
+    if template_dir == "/" {
+        fail Failure { message: "BIODOME_TEMPLATE must not be /" }
+    }
+    match path_lstat(template_dir, "BIODOME_TEMPLATE")? {
+        .Some(st) => check_private_dir_stat(st, "BIODOME_TEMPLATE")?,
+        .None => fail Failure { message: "BIODOME_TEMPLATE does not exist: ${template_dir}" },
+    }
+    let snapshot_dir = join_path(template_dir, "snapshot")
+    validate_private_dir(snapshot_dir, "pinned template snapshot directory")?
+
+    let identity = validate_identity_file(template_dir)?
+    validate_owned_regular_size(join_path(template_dir, "rootfs.ext4"), "pinned template rootfs.ext4", identity.rootfs_bytes)?
+    validate_owned_regular_size(join_path(snapshot_dir, "snapshot.vmstate"), "pinned template snapshot.vmstate", identity.vmstate_bytes)?
+    validate_owned_regular_size(join_path(snapshot_dir, "snapshot.mem"), "pinned template snapshot.mem", identity.mem_bytes)?
+
+    let config_key = plan_content_key(plan, project_root)?
+    let metadata_path = config_metadata_path(template_dir, config_key)
+    match path_lstat(metadata_path, "template config metadata")? {
+        .None => {
+            fail Failure { message: "pinned template was not prepared for this project/target/profile config: missing ${metadata_path}" }
+        },
+        .Some(st) => {
+            let mode = std.sys.stat_mode(st)
+            if (mode & 0o170000) != 0o100000 {
+                fail Failure { message: "template config metadata is not a regular file: ${metadata_path}" }
+            }
+            if std.sys.stat_uid(st) != current_euid_or_fail()? {
+                fail Failure { message: "template config metadata is not owned by the current user: ${metadata_path}" }
+            }
+            if (mode & 0o077) != 0 {
+                fail Failure { message: "template config metadata must be private mode 0600: ${metadata_path}" }
+            }
+            if (mode & 0o400) == 0 {
+                fail Failure { message: "template config metadata is not owner-readable: ${metadata_path}" }
+            }
+        },
+    }
+    let metadata_text = read_text_file_limited(metadata_path, 65536, "template config metadata")?
+    let doc = try {
+        std.json.Doc.parse(metadata_text)?
+    } catch {
+        std.json.Bad { .. } => fail Failure { message: "template config metadata is not valid JSON" },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail Failure { message: "template config metadata must be a JSON object" }
+    }
+    let format_version = required_u64(root, "format_version", "template metadata")?
+    if format_version != 1 {
+        fail Failure { message: "template config metadata has unsupported format_version" }
+    }
+    let meta_project = required_string(root, "project", "template metadata.project")?
+    let meta_target = required_string(root, "target", "template metadata.target")?
+    let meta_runtime = required_string(root, "runtime", "template metadata.runtime")?
+    let meta_profile = required_string(root, "profile", "template metadata.profile")?
+    let meta_root = required_string(root, "project_root", "template metadata.project_root")?
+    let meta_config_key = required_string(root, "config_key", "template metadata.config_key")?
+    let meta_image_id = required_string(root, "image_id", "template metadata.image_id")?
+    let meta_mem = required_u64(root, "mem_mib", "template metadata")?
+    let meta_vcpu = required_u64(root, "vcpus", "template metadata")?
+    if meta_project != plan.project || meta_target != plan.target || meta_runtime != plan.runtime ||
+        meta_profile != plan.profile || meta_root != project_root || meta_config_key != config_key ||
+        meta_image_id != identity.digest || meta_mem != TEMPLATE_MEM || meta_vcpu != TEMPLATE_VCPU {
+        fail Failure { message: "pinned template config does not match the current project root, target, profile or configuration" }
+    }
+    template_dir
+}
+
+priv fn parse_one_image(stdout: Vec<u8>) -> str fails { Failure } {
+    let text = try {
+        std.text.from_utf8_slice(stdout.view_of())?
+    } catch {
+        std.Malformed { at: _ } => fail Failure { message: "docker compose config --images output is not valid UTF-8" },
+    }
+    let lines = text.lines()
+    let found = ""
+    let count: u64 = 0
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.len() > 0 {
+            count += 1
+            found = trimmed.clone()
+        }
+    }
+    if count == 0 {
+        fail Failure { message: "docker compose config --images returned no image" }
+    }
+    if count != 1 {
+        fail Failure { message: "docker compose config --images must return exactly one image" }
+    }
+    if !valid_image_ref(found) {
+        fail Failure { message: "docker compose config --images returned an invalid image reference" }
+    }
+    found
+}
+
+priv fn compose_project_name(plan: Plan, project_root: str) -> str fails { Failure } {
+    // Stable per project/target/profile checkout so the rendered image tag
+    // (`biodome-native-${COMPOSE_PROJECT_NAME}:latest`) is reused instead of
+    // creating a disposable tag on every invocation.
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("biodome-sandbox-project-v1\n")
+    out.push_str(project_root)
+    out.push_byte('\n')
+    push_json_string(mut out, plan.project)
+    out.push_byte('\n')
+    push_json_string(mut out, plan.target)
+    let digest = std.crypto.sha256(out.view_of())
+    let hex = std.bytes.Bytes.with_capacity(16)
+    let i: u64 = 0
+    while i < 8 {
+        let b = digest[i]
+        push_hex_byte(mut hex, (b >> 4) & 15)
+        push_hex_byte(mut hex, b & 15)
+        i += 1
+    }
+    let suffix = try {
+        hex.to_str()?
+    } catch {
+        std.Malformed { at: _ } => fail Failure { message: "internal hex encoding error" },
+    }
+    "biodome-${suffix}"
+}
+
+priv fn inspect_image_id(image_ref: str, cwd: str) -> BuildOutcome needs { std.sys.Process, std.sys.Stdio } {
+    let args: Vec<str> = [
+        "image".clone(),
+        "inspect".clone(),
+        "--format".clone(),
+        "{{.Id}}".clone(),
+        image_ref.clone(),
+    ]
+    let inspected = run_capture("docker", args, cwd)
+    if inspected.code != 0 {
+        report_failure("docker image inspect ${image_ref}", inspected)
+        return BuildOutcome { code: inspected.code, image: image_ref.clone(), image_id: "" }
+    }
+    let parsed: Option<str> = try {
+        let text = std.text.from_utf8_slice(inspected.stdout.view_of())?
+        let trimmed = text.trim().clone()
+        if !valid_image_id(trimmed) {
+            fail Failure { message: "Docker did not return an immutable sha256 image ID: ${trimmed}" }
+        }
+        .Some(trimmed)
+    } catch {
+        std.Malformed { at: _ } => {
+            report_message("docker image inspect output is not valid UTF-8")
+            .None
+        },
+        Failure { message } => {
+            report_message(message)
+            .None
+        },
+    }
+    match parsed {
+        .Some(v) => BuildOutcome { code: 0, image: image_ref.clone(), image_id: v },
+        .None => BuildOutcome { code: 1, image: image_ref.clone(), image_id: "" },
+    }
+}
+
+priv fn build_image(
+    render_path: str,
+    plan_path: str,
+    project_root: str,
+    out_dir: str,
+    plan: Plan,
+    plan_key: str,
+) -> BuildOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } fails { Failure } {
+    let render_args: Vec<str> = [plan_path.clone(), project_root.clone(), out_dir.clone()]
+    let rendered = run_capture(render_path, render_args, "")
+    if rendered.code != 0 {
+        report_failure("biodome-render", rendered)
+        return BuildOutcome { code: rendered.code, image: "", image_id: "" }
+    }
+    let compose_path = join_path(out_dir, "compose.yaml")
+    let dockerfile_path = join_path(out_dir, "Dockerfile")
+    if !regular_file_exists(compose_path) {
+        report_message("biodome-render did not produce compose.yaml in OUTPUT_DIR")
+        return BuildOutcome { code: 1, image: "", image_id: "" }
+    }
+    if !regular_file_exists(dockerfile_path) {
+        report_message("biodome-render did not produce Dockerfile in OUTPUT_DIR")
+        return BuildOutcome { code: 1, image: "", image_id: "" }
+    }
+
+    let project_name = compose_project_name(plan, project_root)?
+    let build_args: Vec<str> = [
+        "compose".clone(),
+        "-p".clone(),
+        project_name.clone(),
+        "-f".clone(),
+        compose_path.clone(),
+        "build".clone(),
+    ]
+    let build_env: Vec<(str, str)> = [
+        ("BUILDX_NO_DEFAULT_ATTESTATIONS".clone(), "1".clone()),
+    ]
+    let built = run_capture_with_env("docker", build_args, out_dir, build_env)
+    if built.code != 0 {
+        report_failure("docker compose build", built)
+        return BuildOutcome { code: built.code, image: "", image_id: "" }
+    }
+
+    let image_args: Vec<str> = [
+        "compose".clone(),
+        "-p".clone(),
+        project_name.clone(),
+        "-f".clone(),
+        compose_path.clone(),
+        "config".clone(),
+        "--images".clone(),
+    ]
+    let imaged = run_capture("docker", image_args, out_dir)
+    if imaged.code != 0 {
+        report_failure("docker compose config --images", imaged)
+        return BuildOutcome { code: imaged.code, image: "", image_id: "" }
+    }
+    let parsed: Option<str> = try {
+        .Some(parse_one_image(imaged.stdout)?)
+    } catch {
+        Failure { message } => {
+            report_message(message)
+            .None
+        },
+    }
+    let image_ref = match parsed {
+        .Some(v) => v,
+        .None => return BuildOutcome { code: 1, image: "", image_id: "" },
+    }
+    let inspected = inspect_image_id(image_ref, out_dir)
+    if inspected.code != 0 {
+        return inspected
+    }
+    let _ = plan_key
+    inspected
+}
+
+priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {},
+    }
+}
+
+priv fn prepare_pipeline(
+    plan_path: str,
+    project_root: str,
+    out_dir: str,
+    plan: Plan,
+    plan_key: str,
+) -> PrepareOutcome needs {
+    std.sys.Process,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.FsSys,
+    std.os.Libc,
+} fails { Failure } {
+    // Always render/build the current source tree (Docker cache makes this
+    // cheap), inspect the immutable image ID, and let biodome-images validate
+    // or create the matching template by identity. Never reuse a stale
+    // target pointer/snapshot after source changes.
+    let render_path = sibling_path("biodome-render")?
+    let outcome = build_image(render_path, plan_path, project_root, out_dir, plan, plan_key)?
+    if outcome.code != 0 {
+        return PrepareOutcome { code: outcome.code, snapshot: "", template: "" }
+    }
+    let image_id = outcome.image_id.clone()
+    if image_id.len() == 0 {
+        report_message("sandbox image identity is empty")
+        return PrepareOutcome { code: 1, snapshot: "", template: "" }
+    }
+
+    let images_path = sibling_path("biodome-images")?
+    let key_args: Vec<str> = [
+        "key".clone(),
+        image_id.clone(),
+        "--mem".clone(),
+        u64_text(TEMPLATE_MEM),
+        "--vcpu".clone(),
+        u64_text(TEMPLATE_VCPU),
+    ]
+    let keyed = run_capture(images_path.clone(), key_args, "")
+    if keyed.code != 0 {
+        report_failure("biodome-images key", keyed)
+        return PrepareOutcome { code: keyed.code, snapshot: "", template: "" }
+    }
+    let template_key = match parse_template_key_output(keyed.stdout) {
+        .Some(v) => v,
+        .None => {
+            report_message("biodome-images key returned an invalid template key (expected 32 lowercase hex characters)")
+            return PrepareOutcome { code: 1, snapshot: "", template: "" }
+        },
+    }
+    let base = ensure_template_base()?
+    let template_dir = join_path(base, "tpl-${template_key}")
+    let prepare_args: Vec<str> = [
+        "prepare".clone(),
+        image_id.clone(),
+        template_dir.clone(),
+        "--mem".clone(),
+        u64_text(TEMPLATE_MEM),
+        "--vcpu".clone(),
+        u64_text(TEMPLATE_VCPU),
+    ]
+    let prepared = run_capture(images_path, prepare_args, "")
+    if prepared.code != 0 {
+        report_failure("biodome-images prepare", prepared)
+        return PrepareOutcome { code: prepared.code, snapshot: "", template: "" }
+    }
+    let template_ok = require_dir_if_exists(template_dir, "sandbox template directory")?
+    let snapshot_dir = join_path(template_dir, "snapshot")
+    let snapshot_ok = require_dir_if_exists(snapshot_dir, "sandbox snapshot")?
+    if !template_ok || !snapshot_ok {
+        report_message("biodome-images prepare did not create TEMPLATE_DIR/snapshot")
+        return PrepareOutcome { code: 1, snapshot: "", template: "" }
+    }
+    let config_key = plan_content_key(plan, project_root)?
+    let metadata_path = config_metadata_path(template_dir, config_key)
+    let metadata = template_metadata_json(plan, project_root, config_key, image_id)?
+    write_private_text(metadata_path, metadata, "sandbox template config metadata")?
+    // Validate the exact template we are about to advertise.
+    let checked = validate_pinned_template(template_dir, plan, project_root)?
+    PrepareOutcome { code: 0, snapshot: join_path(checked, "snapshot"), template: checked }
+}
+
+// ---------------------------------------------------------------- guest execution
+
+priv fn find_process_index(processes: Vec<ProcessSpec>, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < processes.len() {
+        if processes[i].name == name {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn copy_env_with_action(plan: Plan, output_dir: str) -> Vec<EnvVar> {
+    let envs: Vec<EnvVar> = []
+    for kv in plan.env {
+        envs.push(EnvVar { key: kv.key.clone(), value: kv.value.clone() })
+    }
+    let outputs_json = json_string_array(plan.outputs)
+    set_env(mut envs, "BIODOME_ACTION_OUTPUTS", outputs_json)
+    set_env(mut envs, "BIODOME_ACTION_INPUT", plan.input_json)
+    set_env(mut envs, "BIODOME_ACTION_NAME", plan.action)
+    set_env(mut envs, "BIODOME_PROFILE", plan.profile)
+    set_env(mut envs, "BIODOME_ACTION_INTENT", plan.intent)
+    set_env(mut envs, "BIODOME_RUN_ID", path_basename(output_dir))
+    set_env(mut envs, "BIODOME_WORKSPACE", "/workspace")
+    if plan.result.len() > 0 {
+        set_env(mut envs, "BIODOME_ACTION_RESULT", join_path("/workspace", plan.result))
+    }
+    envs
+}
+
+priv fn copy_env_profile(plan: Plan) -> Vec<EnvVar> {
+    let envs: Vec<EnvVar> = []
+    for kv in plan.env {
+        envs.push(EnvVar { key: kv.key.clone(), value: kv.value.clone() })
+    }
+    envs
+}
+
+priv fn secret_allowed_by_worker(key: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("BIODOME_ALLOW_DIRECT_SECRETS") {
+        .None => false,
+        .Some(raw) => {
+            if raw.len() == 0 {
+                return false
+            }
+            for part in raw.split(",") {
+                let entry = part.trim()
+                if entry.len() > 0 && entry == key {
+                    return true
+                }
+            }
+            false
+        },
+    }
+}
+
+priv fn validate_action_secrets(plan: Plan) -> () needs { std.sys.Env } fails { Failure } {
+    for key in plan.secrets {
+        match std.sys.Env.var(key) {
+            .Some(value) => {
+                if value.len() == 0 {
+                    fail Failure { message: "action secret environment variable '${key}' is empty" }
+                }
+            },
+            .None => fail Failure { message: "action secret environment variable '${key}' is not set" },
+        }
+        if !secret_allowed_by_worker(key) {
+            fail Failure {
+                message: "action secret '${key}' is not permitted for direct injection by this worker",
+            }
+        }
+    }
+}
+
+priv fn set_env(mut env: Vec<EnvVar>, key: str, value: str) -> () {
+    let i: u64 = 0
+    while i < env.len() {
+        if env[i].key == key {
+            env[i].value = value.clone()
+            return
+        }
+        i += 1
+    }
+    env.push(EnvVar { key: key.clone(), value: value.clone() })
+}
+
+priv fn push_vm_exec_prefix_with_secrets(
+    mut args: Vec<str>,
+    sandbox: str,
+    envs: Vec<EnvVar>,
+    secrets: Vec<str>,
+    timeout_ms: u64,
+) -> () {
+    args.push("vm".clone())
+    args.push("exec".clone())
+    args.push(sandbox.clone())
+    args.push("--user".clone())
+    args.push("biodome".clone())
+    args.push("--cwd".clone())
+    args.push("/workspace".clone())
+    for kv in envs {
+        args.push("--env".clone())
+        let pair = kv.key.clone()
+        pair.push("=")
+        pair.push(kv.value)
+        args.push(pair)
+    }
+    for secret in secrets {
+        args.push("--env-from-host".clone())
+        args.push(secret.clone())
+    }
+    args.push("--timeout-ms".clone())
+    args.push(u64_text(timeout_ms))
+    args.push("--".clone())
+}
+
+priv fn push_vm_exec_prefix(
+    mut args: Vec<str>,
+    sandbox: str,
+    envs: Vec<EnvVar>,
+    timeout_ms: u64,
+) -> () {
+    let no_secrets: Vec<str> = []
+    push_vm_exec_prefix_with_secrets(mut args, sandbox, envs, no_secrets, timeout_ms)
+}
+
+priv fn is_http_health(health: str) -> bool {
+    health.starts_with("http://") || health.starts_with("https://")
+}
+
+priv fn readiness_probe_script() -> str {
+    "if command -v curl >/dev/null 2>&1; then exec curl -fsS -o /dev/null --max-time 3 \"$1\"; fi\nif command -v node >/dev/null 2>&1; then exec node -e 'const u=process.argv[1];const m=u.startsWith(\"https:\")?require(\"https\"):require(\"http\");const r=m.get(u,{timeout:3000},res=>{res.resume();process.exit(res.statusCode>=200&&res.statusCode<400?0:1)});r.on(\"error\",()=>process.exit(1));r.on(\"timeout\",()=>{r.destroy();process.exit(1)});' \"$1\"; fi\nexit 127"
+}
+
+priv fn probe_command(proc: ProcessSpec) -> Vec<str> {
+    let argv: Vec<str> = []
+    if is_http_health(proc.health) {
+        argv.push("sh".clone())
+        argv.push("-c".clone())
+        argv.push(readiness_probe_script())
+        argv.push("biodome-health".clone())
+        argv.push(proc.health.clone())
+    } else {
+        argv.push("sh".clone())
+        argv.push("-c".clone())
+        argv.push(proc.health.clone())
+    }
+    argv
+}
+
+priv fn wait_process_ready(
+    biodome_path: str,
+    sandbox: str,
+    proc: ProcessSpec,
+    overall_timeout_ms: u64,
+) -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let probe_timeout_ms: u64 = if overall_timeout_ms > 5_000u64 {
+        5_000u64
+    } else {
+        overall_timeout_ms
+    }
+    let deadline_ns = std.sys.Clock.now() + overall_timeout_ms * 1_000_000u64
+    let probe_argv = probe_command(proc)
+    while true {
+        let args: Vec<str> = []
+        push_vm_exec_prefix(mut args, sandbox, [], probe_timeout_ms)
+        for part in probe_argv {
+            args.push(part.clone())
+        }
+        let result = run_capture(biodome_path, args, "")
+        if result.code == 0 {
+            return 0
+        }
+        if result.code == 127 || result.code == 126 {
+            report_failure("guest HTTP readiness probe", result)
+            return result.code
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            report_message("timed out waiting for process '${proc.name}' readiness")
+            return 124
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    124
+}
+
+priv fn copy_command_args(proc: ProcessSpec, mut args: Vec<str>) -> () {
+    let i: u64 = 0
+    while i < proc.command.len() {
+        args.push(proc.command[i].clone())
+        i += 1
+    }
+}
+
+priv fn new_sandbox_name() -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let seed = std.sys.Fs.temp_seed("sandbox")
+    let now = std.sys.Clock.now()
+    let pid = std.sys.Process.pid()
+    let out = "sbx-"
+    out.push_u64(now % 1_000_000_000)
+    out.push_byte('-')
+    out.push_u64(seed.1)
+    out.push_byte('-')
+    out.push_u64(pid.to_u64())
+    out
+}
+
+priv fn start_process(
+    biodome_path: str,
+    sandbox: str,
+    proc: ProcessSpec,
+    envs: Vec<EnvVar>,
+    timeout_ms: u64,
+) -> CmdResult needs { std.sys.Process } {
+    let script = "nohup \"$@\" >/tmp/biodome-"
+    script.push(proc.name)
+    script.push(".log 2>&1 </dev/null &")
+    let guest_argv: Vec<str> = [
+        "sh".clone(),
+        "-c".clone(),
+        script,
+        "biodome-process".clone(),
+    ]
+    copy_command_args(proc, mut guest_argv)
+    let args: Vec<str> = []
+    push_vm_exec_prefix(mut args, sandbox, envs, timeout_ms)
+    for part in guest_argv {
+        args.push(part.clone())
+    }
+    run_capture(biodome_path, args, "")
+}
+
+priv fn process_is_service(proc: ProcessSpec) -> bool {
+    if proc.command.len() == 0 {
+        return false
+    }
+    let exe = proc.command[0]
+    exe == "/usr/local/bin/biodome-postgres" || exe == "/usr/local/bin/biodome-redis"
+}
+
+priv fn start_process_set(
+    biodome_path: str,
+    sandbox: str,
+    plan: Plan,
+    names: Vec<str>,
+) -> (bool, u8) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let service_names: Vec<str> = []
+    let app_names: Vec<str> = []
+    for name in names {
+        let idx = match find_process_index(plan.processes, name) {
+            .Some(i) => i,
+            .None => {
+                report_message("unknown required process '${name}'")
+                return (false, 1)
+            },
+        }
+        let proc = plan.processes[idx]
+        if process_is_service(proc) {
+            service_names.push(name.clone())
+        } else {
+            app_names.push(name.clone())
+        }
+    }
+    let readiness_ms: u64 = if plan.timeout_ms > 10_000u64 {
+        10_000u64
+    } else {
+        plan.timeout_ms
+    }
+
+    // Services (Postgres/Redis) start and become ready before any application
+    // process starts. Identify them by their declared executable path rather
+    // than by process name or ordering in the plan.
+    for name in service_names {
+        let idx = match find_process_index(plan.processes, name) {
+            .Some(i) => i,
+            .None => {
+                report_message("unknown required process '${name}'")
+                return (false, 1)
+            },
+        }
+        let proc = plan.processes[idx]
+        let started = start_process(biodome_path, sandbox, proc, copy_env_profile(plan), plan.timeout_ms)
+        if started.code != 0 {
+            report_failure("guest process '${proc.name}' start", started)
+            return (false, started.code)
+        }
+        let ready_code = wait_process_ready(biodome_path, sandbox, proc, readiness_ms)
+        if ready_code != 0 {
+            return (false, ready_code)
+        }
+    }
+
+    for name in app_names {
+        let idx = match find_process_index(plan.processes, name) {
+            .Some(i) => i,
+            .None => {
+                report_message("unknown required process '${name}'")
+                return (false, 1)
+            },
+        }
+        let proc = plan.processes[idx]
+        let started = start_process(biodome_path, sandbox, proc, copy_env_profile(plan), plan.timeout_ms)
+        if started.code != 0 {
+            report_failure("guest process '${proc.name}' start", started)
+            return (false, started.code)
+        }
+    }
+    for name in app_names {
+        let idx = match find_process_index(plan.processes, name) {
+            .Some(i) => i,
+            .None => {
+                report_message("unknown required process '${name}'")
+                return (false, 1)
+            },
+        }
+        let proc = plan.processes[idx]
+        let ready_code = wait_process_ready(biodome_path, sandbox, proc, readiness_ms)
+        if ready_code != 0 {
+            return (false, ready_code)
+        }
+    }
+    (true, 0)
+}
+
+priv fn process_healthy_once(
+    biodome_path: str,
+    sandbox: str,
+    proc: ProcessSpec,
+    timeout_ms: u64,
+) -> bool needs { std.sys.Process } {
+    let probe_timeout_ms: u64 = if timeout_ms > 5_000u64 {
+        5_000u64
+    } else {
+        timeout_ms
+    }
+    let probe_argv = probe_command(proc)
+    let args: Vec<str> = []
+    push_vm_exec_prefix(mut args, sandbox, [], probe_timeout_ms)
+    for part in probe_argv {
+        args.push(part.clone())
+    }
+    let result = run_capture(biodome_path, args, "")
+    result.code == 0
+}
+
+priv fn all_processes_healthy_once(
+    biodome_path: str,
+    sandbox: str,
+    plan: Plan,
+) -> bool needs { std.sys.Process } {
+    for proc in plan.processes {
+        if !process_healthy_once(biodome_path, sandbox, proc, plan.timeout_ms) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn run_in_vm(
+    biodome_path: str,
+    sandbox: str,
+    plan: Plan,
+    artifacts_dir: str,
+    output_dir: str,
+) -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    let required_unique: Vec<str> = []
+    for item in plan.required_processes {
+        if !contains_str(required_unique, item) {
+            required_unique.push(item.clone())
+        }
+    }
+    let setup = start_process_set(biodome_path, sandbox, plan, required_unique)
+    let setup_ok = setup.0
+    let result_code: u8 = setup.1
+
+    if setup_ok && plan.command.len() > 0 {
+        let action_env = copy_env_with_action(plan, output_dir)
+        let args: Vec<str> = []
+        push_vm_exec_prefix_with_secrets(mut args, sandbox, action_env, plan.secrets, plan.timeout_ms)
+        let i: u64 = 0
+        while i < plan.command.len() {
+            args.push(plan.command[i].clone())
+            i += 1
+        }
+        let action_code = run_inherit(biodome_path, args)
+        if action_code != 0 {
+            result_code = action_code
+        }
+    }
+
+    if setup_ok && plan.outputs.len() > 0 {
+        let pull_failed = false
+        let pull_code: u8 = 1
+        let i: u64 = 0
+        while i < plan.outputs.len() {
+            let pull_args: Vec<str> = [
+                "vm".clone(),
+                "pull".clone(),
+                sandbox.clone(),
+                plan.outputs[i].clone(),
+                artifacts_dir.clone(),
+            ]
+            let pulled = run_capture(biodome_path, pull_args, "")
+            if pulled.code != 0 {
+                report_failure("biodome vm pull '${plan.outputs[i]}'", pulled)
+                if !pull_failed {
+                    pull_failed = true
+                    pull_code = pulled.code
+                }
+            }
+            i += 1
+        }
+        if pull_failed && result_code == 0 {
+            result_code = pull_code
+        }
+    }
+
+    result_code
+}
+
+priv fn execute_sandbox(
+    biodome_path: str,
+    plan: Plan,
+    template_dir: str,
+    project_root: str,
+    artifacts_dir: str,
+    output_dir: str,
+ ) -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.FsSys, std.os.Libc } fails { Failure } {
+    let sandbox = new_sandbox_name()
+    let forked = fork_from_locked_template(
+        biodome_path,
+        sandbox.clone(),
+        template_dir,
+        plan,
+        project_root,
+        "",
+        "",
+        false,
+        false,
+        "",
+    )?
+    let result_code: u8 = 0
+    let fork_ok = false
+    if forked.code != 0 {
+        report_failure("biodome vm fork", forked)
+        result_code = forked.code
+    } else {
+        fork_ok = true
+        result_code = run_in_vm(biodome_path, sandbox, plan, artifacts_dir, output_dir)
+    }
+
+    // Disposable sandbox: always remove the VM, including on startup,
+    // readiness, action, pull, or timeout failures. Preserve a non-zero action
+    // exit status even when cleanup also reports an error.
+    let _ = fork_ok
+    let rm_args: Vec<str> = ["vm".clone(), "rm".clone(), sandbox.clone()]
+    let removed = run_capture(biodome_path, rm_args, "")
+    if removed.code != 0 {
+        report_failure("biodome vm rm", removed)
+        if result_code == 0 {
+            result_code = removed.code
+        }
+    }
+    result_code
+}
+
+// ---------------------------------------------------------------- template locking
+
+priv fn verify_locked_template(
+    fd: std.os.Fd,
+    template_dir: str,
+    plan: Plan,
+    project_root: str,
+) -> () needs { std.os.Libc, std.sys.Fs, std.sys.FsSys } fails { Failure } {
+    let fst = try {
+        fd.fstat()?
+    } catch {
+        std.os.Errno { code } => fail Failure {
+            message: "cannot stat locked sandbox template directory: errno ${code}",
+        },
+    }
+    check_private_dir_stat(fst, "sandbox template directory")?
+    let lst = match path_lstat(template_dir, "sandbox template directory")? {
+        .Some(st) => st,
+        .None => fail Failure {
+            message: "sandbox template directory disappeared after locking: ${template_dir}",
+        },
+    }
+    if (std.sys.stat_mode(lst) & 0o170000) != 0o040000 {
+        fail Failure { message: "sandbox template directory is not a directory: ${template_dir}" }
+    }
+    if std.sys.stat_dev(lst) != std.sys.stat_dev(fst) ||
+        std.sys.stat_ino(lst) != std.sys.stat_ino(fst) {
+        fail Failure {
+            message: "sandbox template directory changed after locking: ${template_dir}",
+        }
+    }
+    let _ = validate_pinned_template(template_dir, plan, project_root)?
+}
+
+priv fn open_locked_template_dir(
+    template_dir: str,
+    plan: Plan,
+    project_root: str,
+) -> std.os.Fd needs { std.os.Libc, std.sys.Fs, std.sys.FsSys } fails { Failure } {
+    let fd = try {
+        std.sys.Fs.open(template_dir, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Failure {
+            message: "cannot open sandbox template directory: ${template_dir}",
+        },
+    }
+    try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.Shared)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail Failure { message: "cannot lock sandbox template directory: ${template_dir}" }
+        },
+    }
+    let verified = try {
+        verify_locked_template(fd, template_dir, plan, project_root)?
+        true
+    } catch {
+        Failure { message } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail Failure { message: message }
+        },
+    }
+    let _ = verified
+    fd
+}
+
+priv fn fork_from_locked_template(
+    biodome_path: str,
+    sandbox: str,
+    template_dir: str,
+    plan: Plan,
+    project_root: str,
+    marker_path: str,
+    marker_text: str,
+    write_marker: bool,
+    verify_meta: bool,
+    home: str,
+) -> CmdResult needs {
+    std.os.Libc,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.Stdio,
+} fails { Failure } {
+    let fd = open_locked_template_dir(template_dir, plan, project_root)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if write_marker {
+        write_private_text(marker_path, marker_text, "sandbox ownership marker")?
+    }
+    let fork_args: Vec<str> = [
+        "vm".clone(),
+        "fork".clone(),
+        sandbox.clone(),
+        "--snapshot".clone(),
+        join_path(template_dir, "snapshot"),
+    ]
+    let result = run_capture(biodome_path, fork_args, "")
+    if verify_meta && result.code == 0 {
+        let state = inspect_host_state(home, sandbox)?
+        if !state.present || state.corrupt || state.meta is .None {
+            report_message("biodome vm fork did not publish host sandbox metadata for '${sandbox}'")
+            return CmdResult {
+                code: 1,
+                stdout: result.stdout,
+                stderr: result.stderr,
+                spawn_error: result.spawn_error,
+            }
+        }
+        let expected_snapshot = join_path(template_dir, "snapshot")
+        match state.meta {
+            .Some(meta) => {
+                if meta.name != sandbox {
+                    report_message("biodome vm fork published metadata for a different sandbox")
+                    return CmdResult {
+                        code: 1,
+                        stdout: result.stdout,
+                        stderr: result.stderr,
+                        spawn_error: result.spawn_error,
+                    }
+                }
+                if meta.snapshot.len() > 0 && meta.snapshot != expected_snapshot {
+                    report_message("biodome vm fork metadata does not reference the requested template snapshot")
+                    return CmdResult {
+                        code: 1,
+                        stdout: result.stdout,
+                        stderr: result.stderr,
+                        spawn_error: result.spawn_error,
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    result
+}
+
+// ---------------------------------------------------------------- persistent state
+
+priv fn optional_u64(root: std.json.DocNode, key: str, fallback: u64, label: str) -> u64 fails { Failure } {
+    match root.get(key) {
+        .None => fallback,
+        .Some(node) => {
+            if !node.is_number() {
+                fail Failure { message: "${label}.${key} must be an unsigned integer" }
+            }
+            match node.as_u64() {
+                .Some(v) => v,
+                .None => fail Failure { message: "${label}.${key} must be an unsigned integer" },
+            }
+        },
+    }
+}
+
+priv fn raw_microvm_home() -> str needs { std.sys.Env } fails { Failure } {
+    match std.sys.Env.var("MICROVM_HOME") {
+        .Some(v) => {
+            if v.len() > 0 {
+                return v.clone()
+            }
+        },
+        .None => {},
+    }
+    match std.sys.Env.var("HOME") {
+        .Some(h) => {
+            if h.len() == 0 {
+                fail Failure { message: "MICROVM_HOME is not set and HOME is empty" }
+            }
+            let out = h.clone()
+            out.push("/.local/state/microvm")
+            out
+        },
+        .None => fail Failure { message: "MICROVM_HOME is not set and HOME is empty" },
+    }
+}
+
+priv fn locate_microvm_home(create: bool) -> Option<str> needs {
+    std.os.Libc,
+    std.sys.Env,
+    std.sys.FsSys,
+    std.sys.Fs,
+} fails { Failure } {
+    let raw = raw_microvm_home()?
+    let home = lexical_abs(raw, "MICROVM_HOME")?
+    if home == "/" {
+        fail Failure { message: "MICROVM_HOME must not be /" }
+    }
+    match path_lstat(home, "MICROVM_HOME")? {
+        .Some(st) => {
+            check_private_dir_stat(st, "MICROVM_HOME")?
+            .Some(home)
+        },
+        .None => {
+            if !create {
+                return .None
+            }
+            try {
+                std.sys.Fs.create_dir_mode(home, 0o700)?
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => {
+                    // A concurrent invocation may have created the home.
+                },
+            }
+            validate_private_dir(home, "MICROVM_HOME")?
+            .Some(home)
+        },
+    }
+}
+
+priv fn ensure_state_paths(home: str) -> (str, str) needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    let base = join_path(home, "biodome-sandbox")
+    ensure_private_dir(base, "biodome sandbox state directory")?
+    let projects = join_path(base, "projects")
+    ensure_private_dir(projects, "sandbox ownership marker directory")?
+    let locks = join_path(base, "locks")
+    ensure_private_dir(locks, "sandbox lock directory")?
+    (projects, locks)
+}
+
+priv fn persistent_identity(plan: Plan, project_root: str) -> str fails { Failure } {
+    // Stable identity scoped to the absolute project checkout, target and profile.
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("biodome-sandbox-persistent-v1\n")
+    push_json_string(mut out, project_root)
+    out.push_byte('\n')
+    push_json_string(mut out, plan.target)
+    out.push_byte('\n')
+    push_json_string(mut out, plan.profile)
+    out.push_byte('\n')
+    let digest = std.crypto.sha256(out.view_of())
+    let hex = ""
+    std.enc.push_hex(mut hex, digest, 32u64)
+    hex
+}
+
+priv fn persistent_vm_name(identity: str) -> str {
+    let out = "bio-"
+    let i: u64 = 0
+    while i < 48u64 && i < identity.len() {
+        out.push_byte(identity.byte(i))
+        i += 1
+    }
+    out
+}
+
+priv fn verify_lock_file(fd: std.os.Fd, path: str) -> () needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    let fst = try {
+        fd.fstat()?
+    } catch {
+        std.os.Errno { code } => fail Failure { message: "cannot stat sandbox lock file: errno ${code}" },
+    }
+    if (std.sys.stat_mode(fst) & 0o170000) != 0o100000 {
+        fail Failure { message: "sandbox lock path is not a regular file: ${path}" }
+    }
+    if std.sys.stat_uid(fst) != current_euid_or_fail()? {
+        fail Failure { message: "sandbox lock file is not owned by the current user: ${path}" }
+    }
+    let lst = match path_lstat(path, "sandbox lock file")? {
+        .Some(st) => st,
+        .None => fail Failure { message: "sandbox lock file disappeared: ${path}" },
+    }
+    if (std.sys.stat_mode(lst) & 0o170000) != 0o100000 ||
+        std.sys.stat_uid(lst) != current_euid_or_fail()? ||
+        std.sys.stat_dev(lst) != std.sys.stat_dev(fst) ||
+        std.sys.stat_ino(lst) != std.sys.stat_ino(fst) {
+        fail Failure { message: "sandbox lock file changed while locking: ${path}" }
+    }
+}
+
+priv fn acquire_project_lock(path: str, exclusive: bool) -> std.os.Fd needs {
+    std.os.Libc,
+    std.sys.Fs,
+} fails { Failure } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Failure {
+            message: "cannot open sandbox lock file: ${path}",
+        },
+    }
+    try {
+        std.sys.set_file_mode(fd, 0o600u32)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail Failure { message: "cannot secure sandbox lock file: ${path}" }
+        },
+    }
+    let mode = if exclusive {
+        std.os.FlockMode.Exclusive
+    } else {
+        std.os.FlockMode.Shared
+    }
+    try {
+        std.sys.Fs.lock(fd, mode)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail Failure { message: "cannot lock sandbox state: ${path}" }
+        },
+    }
+    let verified = try {
+        verify_lock_file(fd, path)?
+        true
+    } catch {
+        Failure { message } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail Failure { message: message }
+        },
+    }
+    let _ = verified
+    fd
+}
+
+priv fn build_marker_json(
+    plan: Plan,
+    project_root: str,
+    identity: str,
+    vm_name: str,
+    template: str,
+    snapshot: str,
+    phase: str,
+) -> str fails { Failure } {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"format_version\":1,\"identity\":")
+    push_json_string(mut out, identity)
+    out.push_str(",\"name\":")
+    push_json_string(mut out, vm_name)
+    out.push_str(",\"project\":")
+    push_json_string(mut out, plan.project)
+    out.push_str(",\"target\":")
+    push_json_string(mut out, plan.target)
+    out.push_str(",\"profile\":")
+    push_json_string(mut out, plan.profile)
+    out.push_str(",\"project_root\":")
+    push_json_string(mut out, project_root)
+    out.push_str(",\"runtime\":")
+    push_json_string(mut out, plan.runtime)
+    out.push_str(",\"template\":")
+    push_json_string(mut out, template)
+    out.push_str(",\"snapshot\":")
+    push_json_string(mut out, snapshot)
+    out.push_str(",\"phase\":")
+    push_json_string(mut out, phase)
+    out.push_str("}\n")
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { at: _ } => fail Failure { message: "internal ownership marker encoding error" },
+    }
+}
+
+priv fn load_owned_marker(
+    path: str,
+    identity: str,
+    plan: Plan,
+    project_root: str,
+    vm_name: str,
+) -> Option<OwnershipMarker> needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    match path_lstat(path, "sandbox ownership marker")? {
+        .None => return .None,
+        .Some(st) => {
+            let mode = std.sys.stat_mode(st)
+            if (mode & 0o170000) != 0o100000 {
+                fail Failure { message: "sandbox ownership marker is not a regular file: ${path}" }
+            }
+            if std.sys.stat_uid(st) != current_euid_or_fail()? {
+                fail Failure { message: "sandbox ownership marker is not owned by the current user" }
+            }
+            if (mode & 0o077) != 0 {
+                fail Failure { message: "sandbox ownership marker must be private mode 0600: ${path}" }
+            }
+        },
+    }
+    let text = read_text_file_limited(path, 65536, "sandbox ownership marker")?
+    let doc = try {
+        std.json.Doc.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail Failure { message: "sandbox ownership marker is not valid JSON" },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail Failure { message: "sandbox ownership marker must be an object" }
+    }
+    let version = required_u64(root, "format_version", "ownership marker")?
+    if version != 1 {
+        fail Failure { message: "sandbox ownership marker has unsupported format_version ${version}" }
+    }
+    let marker_identity = required_string(root, "identity", "ownership marker.identity")?
+    let marker_name = required_string(root, "name", "ownership marker.name")?
+    let marker_project = required_string(root, "project", "ownership marker.project")?
+    let marker_target = required_string(root, "target", "ownership marker.target")?
+    let marker_profile = required_string(root, "profile", "ownership marker.profile")?
+    let marker_root = required_string(root, "project_root", "ownership marker.project_root")?
+    let marker_runtime = required_string(root, "runtime", "ownership marker.runtime")?
+    let marker_template = required_string(root, "template", "ownership marker.template")?
+    let marker_snapshot = required_string(root, "snapshot", "ownership marker.snapshot")?
+    let marker_phase = required_string(root, "phase", "ownership marker.phase")?
+    if marker_phase != "starting" && marker_phase != "ready" {
+        fail Failure { message: "sandbox ownership marker has invalid phase '${marker_phase}'" }
+    }
+    if !marker_template.starts_with("/") || !marker_snapshot.starts_with("/") {
+        fail Failure { message: "sandbox ownership marker contains a non-absolute template path" }
+    }
+    if marker_identity != identity || marker_name != vm_name ||
+        marker_target != plan.target || marker_profile != plan.profile ||
+        marker_root != project_root {
+        fail Failure { message: "sandbox ownership marker does not match this project/target/profile" }
+    }
+    .Some(OwnershipMarker {
+        identity: marker_identity,
+        name: marker_name,
+        project: marker_project,
+        target: marker_target,
+        profile: marker_profile,
+        project_root: marker_root,
+        runtime: marker_runtime,
+        template: marker_template,
+        snapshot: marker_snapshot,
+        phase: marker_phase,
+    })
+}
+
+priv fn remove_owned_marker(path: str) needs { std.os.Libc, std.sys.Fs } {
+    let euid = match std.os.current_euid() {
+        .Some(v) => v,
+        .None => return
+    }
+    let maybe: Option<std.sys.CStat> = try {
+        path_lstat(path, "sandbox ownership marker")?
+    } catch {
+        Failure { message: _ } => .None,
+    }
+    match maybe {
+        .Some(st) => {
+            let mode = std.sys.stat_mode(st)
+            if (mode & 0o170000) == 0o100000 && std.sys.stat_uid(st) == euid {
+                try {
+                    std.sys.Fs.remove(path)?
+                } catch {
+                    std.sys.IoError { kind: _, path: _ } => {},
+                }
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn parse_host_meta(text: str) -> HostMeta fails { Failure } {
+    let doc = try {
+        std.json.Doc.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail Failure { message: "sandbox host metadata is not valid JSON" },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail Failure { message: "sandbox host metadata must be an object" }
+    }
+    let name = required_string(root, "name", "vm.json.name")?
+    let pid = required_u64(root, "pid", "vm.json")?
+    let api = optional_string(root, "api", "", "vm.json.api")?
+    let vsock = optional_string(root, "vsock", "", "vm.json.vsock")?
+    let image = optional_string(root, "image", "", "vm.json.image")?
+    let snapshot = optional_string(root, "snapshot", "", "vm.json.snapshot")?
+    let ready_ms = optional_u64(root, "ready_ms", 0u64, "vm.json")?
+    let created_at = optional_string(root, "created_at", "", "vm.json.created_at")?
+    HostMeta { name, pid, api, vsock, image, snapshot, ready_ms, created_at }
+}
+
+priv fn inspect_host_state(home: str, vm_name: str) -> HostState needs {
+    std.os.Libc,
+    std.sys.Fs,
+} fails { Failure } {
+    let sandboxes = join_path(home, "sandboxes")
+    let sandboxes_st = match path_lstat(sandboxes, "MICROVM_HOME/sandboxes")? {
+        .Some(st) => st,
+        .None => return HostState { present: false, meta: .None, corrupt: false },
+    }
+    if (std.sys.stat_mode(sandboxes_st) & 0o170000) != 0o040000 ||
+        std.sys.stat_uid(sandboxes_st) != current_euid_or_fail()? {
+        fail Failure { message: "MICROVM_HOME/sandboxes is not an owned directory: ${sandboxes}" }
+    }
+    let dir = join_path(sandboxes, vm_name)
+    let dir_st = match path_lstat(dir, "sandbox directory")? {
+        .Some(st) => st,
+        .None => return HostState { present: false, meta: .None, corrupt: false },
+    }
+    if (std.sys.stat_mode(dir_st) & 0o170000) != 0o040000 ||
+        std.sys.stat_uid(dir_st) != current_euid_or_fail()? {
+        fail Failure { message: "sandbox path is not an owned directory: ${dir}" }
+    }
+    let meta_path = join_path(dir, "vm.json")
+    match path_lstat(meta_path, "sandbox host metadata")? {
+        .None => HostState { present: true, meta: .None, corrupt: false },
+        .Some(st) => {
+            let mode = std.sys.stat_mode(st)
+            if (mode & 0o170000) != 0o100000 {
+                fail Failure { message: "sandbox host metadata is not a regular file: ${meta_path}" }
+            }
+            if std.sys.stat_uid(st) != current_euid_or_fail()? {
+                fail Failure { message: "sandbox host metadata is not owned by the current user" }
+            }
+            let text_opt: Option<str> = try {
+                .Some(read_text_file_limited(meta_path, 65536, "sandbox host metadata")?)
+            } catch {
+                Failure { message: _ } => .None,
+            }
+            match text_opt {
+                .None => HostState { present: true, meta: .None, corrupt: true },
+                .Some(text) => {
+                    let meta_opt: Option<HostMeta> = try {
+                        .Some(parse_host_meta(text)?)
+                    } catch {
+                        Failure { message: _ } => .None,
+                    }
+                    match meta_opt {
+                        .Some(m) => HostState { present: true, meta: .Some(m), corrupt: false },
+                        .None => HostState { present: true, meta: .None, corrupt: true },
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn process_state(pid: u64) -> Option<u8> needs { std.sys.Fs } {
+    let path = "/proc/${pid}/stat"
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return .None,
+        std.Malformed { at: _ } => return .None,
+    }
+    let i = text.len()
+    while i > 0 {
+        let idx = i - 1
+        if text.byte(idx) == ')' && idx + 2 < text.len() {
+            return .Some(text.byte(idx + 2))
+        }
+        i -= 1
+    }
+    .None
+}
+
+priv fn process_alive(pid: u64) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if pid <= 1 || pid > std.sys.PID_MAX {
+        return false
+    }
+    let exists = try {
+        std.sys.Process.kill(pid, 0)?
+        true
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ESRCH {
+                false
+            } else {
+                true
+            }
+        },
+    }
+    if !exists {
+        return false
+    }
+    if process_state(pid) is .Some(state) {
+        if state == 'Z' || state == 'X' || state == 'x' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn host_meta_matches(meta: HostMeta, marker: OwnershipMarker, vm_name: str) -> bool {
+    if meta.name != vm_name {
+        return false
+    }
+    if meta.snapshot.len() > 0 && marker.snapshot.len() > 0 && meta.snapshot != marker.snapshot {
+        return false
+    }
+    true
+}
+
+priv fn rollback_owned_environment(
+    biodome_path: str,
+    home: str,
+    vm_name: str,
+    marker_path: str,
+) -> u8 needs {
+    std.os.Libc,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+} fails { Failure } {
+    let state = inspect_host_state(home, vm_name)?
+    if state.present {
+        let rm_args: Vec<str> = ["vm".clone(), "rm".clone(), vm_name.clone()]
+        let removed = run_capture(biodome_path, rm_args, "")
+        if removed.code != 0 {
+            report_failure("biodome vm rm", removed)
+            return removed.code
+        }
+    }
+    remove_owned_marker(marker_path)
+    0
+}
+
+// ---------------------------------------------------------------- CLI
+
+priv fn usage() -> str {
+    "usage: biodome-sandbox VERB FILE_PLAN_JSON PROJECT_ROOT OUTPUT_DIR [-- ARGS...]\nverbs: build, prepare, run, up, status, down, exec, forward\n"
+}
+
+priv fn load_invocation(
+    plan_raw: str,
+    project_raw: str,
+    output_raw: str,
+) -> (str, str, str, Plan) needs { std.sys.Fs, std.sys.FsSys } fails { Failure } {
+    let plan_path = lexical_abs(plan_raw, "FILE_PLAN_JSON")?
+    let project_root = lexical_abs(project_raw, "PROJECT_ROOT")?
+    let output_dir = lexical_abs(output_raw, "OUTPUT_DIR")?
+    require_regular_file(plan_path, "FILE_PLAN_JSON")?
+    require_dir(project_root, "PROJECT_ROOT")?
+    if output_dir == "/" {
+        fail Failure { message: "OUTPUT_DIR must not be the filesystem root" }
+    }
+    if output_dir == project_root {
+        fail Failure { message: "OUTPUT_DIR must not equal PROJECT_ROOT" }
+    }
+    let text = read_text_file_limited(plan_path, MAX_PLAN_BYTES, "plan JSON")?
+    let plan = parse_plan(text)?
+    ensure_output_dir(output_dir)?
+    (plan_path, project_root, output_dir, plan)
+}
+
+priv fn cmd_build(plan_raw: str, project_raw: str, output_raw: str) -> u8 needs {
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.os.Libc,
+} fails { Failure } {
+    let invocation = load_invocation(plan_raw, project_raw, output_raw)?
+    let plan_path = invocation.0
+    let project_root = invocation.1
+    let output_dir = invocation.2
+    let plan = invocation.3
+    let plan_key = plan_content_key(plan, project_root)?
+    let render_path = sibling_path("biodome-render")?
+    let outcome = build_image(render_path, plan_path, project_root, output_dir, plan, plan_key)?
+    outcome.code
+}
+
+priv fn cmd_prepare(plan_raw: str, project_raw: str, output_raw: str) -> u8 needs {
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.os.Libc,
+} fails { Failure } {
+    let invocation = load_invocation(plan_raw, project_raw, output_raw)?
+    let plan_path = invocation.0
+    let project_root = invocation.1
+    let output_dir = invocation.2
+    let plan = invocation.3
+    let plan_key = plan_content_key(plan, project_root)?
+    let outcome = prepare_pipeline(plan_path, project_root, output_dir, plan, plan_key)?
+    if outcome.code != 0 {
+        return outcome.code
+    }
+    if outcome.template.len() == 0 {
+        report_message("prepared template path is empty")
+        return 1
+    }
+    let line = "BIODOME_TEMPLATE=${outcome.template}\n"
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(line))?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Failure { message: "cannot write prepare output" },
+    }
+    0
+}
+
+priv fn cmd_run(plan_raw: str, project_raw: str, output_raw: str) -> u8 needs {
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Clock,
+    std.os.Libc,
+} fails { Failure } {
+    let invocation = load_invocation(plan_raw, project_raw, output_raw)?
+    let plan_path = invocation.0
+    let project_root = invocation.1
+    let output_dir = invocation.2
+    let plan = invocation.3
+    validate_action_secrets(plan)?
+    let plan_key = plan_content_key(plan, project_root)?
+
+    let bidome_path = sibling_path("biodome")?
+    let pinned = match std.sys.Env.var("BIODOME_TEMPLATE") {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+    let template_dir = if pinned.len() > 0 {
+        validate_pinned_template(pinned, plan, project_root)?
+    } else {
+        let outcome = prepare_pipeline(plan_path, project_root, output_dir, plan, plan_key)?
+        if outcome.code != 0 {
+            return outcome.code
+        }
+        if outcome.template.len() == 0 {
+            report_message("sandbox template path is empty")
+            return 1
+        }
+        outcome.template
+    }
+    let artifacts_dir = if plan.outputs.len() > 0 {
+        ensure_artifacts_dir(output_dir)?
+    } else {
+        ""
+    }
+    execute_sandbox(bidome_path, plan, template_dir, project_root, artifacts_dir, output_dir)?
+}
+
+priv fn persistent_all_process_names(plan: Plan) -> Vec<str> {
+    let out: Vec<str> = []
+    for proc in plan.processes {
+        out.push(proc.name.clone())
+    }
+    out
+}
+
+priv fn cmd_up(plan_raw: str, project_raw: str, output_raw: str) -> u8 needs {
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Clock,
+    std.os.Libc,
+} fails { Failure } {
+    let invocation = load_invocation(plan_raw, project_raw, output_raw)?
+    let plan_path = invocation.0
+    let project_root = invocation.1
+    let output_dir = invocation.2
+    let plan = invocation.3
+    let plan_key = plan_content_key(plan, project_root)?
+    let biodome_path = sibling_path("biodome")?
+    let home = match locate_microvm_home(true)? {
+        .Some(v) => v,
+        .None => fail Failure { message: "MICROVM_HOME is required for persistent environments" },
+    }
+    let dirs = ensure_state_paths(home)?
+    let identity = persistent_identity(plan, project_root)?
+    let vm_name = persistent_vm_name(identity)
+    let marker_path = join_path(dirs.0, "${identity}.json")
+    let lock_path = join_path(dirs.1, "${identity}.lock")
+    let lock_fd = acquire_project_lock(lock_path, true)?
+    defer std.sys.Fs.close_quiet(move lock_fd)
+
+    let marker_opt = load_owned_marker(marker_path, identity, plan, project_root, vm_name)?
+    let host_state = inspect_host_state(home, vm_name)?
+    if marker_opt is .Some(marker) {
+        let healthy_repeat = if marker.phase == "ready" && host_state.present && !host_state.corrupt && host_state.meta is .Some(meta) {
+            host_meta_matches(meta, marker, vm_name) &&
+                process_alive(meta.pid) &&
+                all_processes_healthy_once(biodome_path, vm_name, plan)
+        } else {
+            false
+        }
+        if healthy_repeat {
+            return 0
+        }
+        if host_state.present {
+            match host_state.meta {
+                .Some(meta) => {
+                    if !host_meta_matches(meta, marker, vm_name) {
+                        fail Failure { message: "refusing to replace sandbox '${vm_name}': host metadata does not match the ownership marker" }
+                    }
+                },
+                .None => {},
+            }
+        }
+        let cleaned = rollback_owned_environment(biodome_path, home, vm_name, marker_path)?
+        if cleaned != 0 {
+            return cleaned
+        }
+    } else if host_state.present {
+        fail Failure { message: "refusing to use sandbox '${vm_name}': host sandbox exists without an ownership marker" }
+    }
+
+    let pinned = match std.sys.Env.var("BIODOME_TEMPLATE") {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+    let template_dir = if pinned.len() > 0 {
+        validate_pinned_template(pinned, plan, project_root)?
+    } else {
+        let outcome = prepare_pipeline(plan_path, project_root, output_dir, plan, plan_key)?
+        if outcome.code != 0 {
+            return outcome.code
+        }
+        if outcome.template.len() == 0 {
+            report_message("prepared template path is empty")
+            return 1
+        }
+        outcome.template
+    }
+    let snapshot_path = join_path(template_dir, "snapshot")
+    let starting_marker = build_marker_json(
+        plan,
+        project_root,
+        identity,
+        vm_name,
+        template_dir,
+        snapshot_path,
+        "starting",
+    )?
+    let forked = fork_from_locked_template(
+        biodome_path,
+        vm_name,
+        template_dir,
+        plan,
+        project_root,
+        marker_path,
+        starting_marker,
+        true,
+        true,
+        home,
+    )?
+    if forked.code != 0 {
+        report_failure("biodome vm fork", forked)
+        let rollback = rollback_owned_environment(biodome_path, home, vm_name, marker_path)?
+        if rollback != 0 {
+            return rollback
+        }
+        return forked.code
+    }
+
+    let started = start_process_set(biodome_path, vm_name, plan, persistent_all_process_names(plan))
+    if !started.0 {
+        let rollback = rollback_owned_environment(biodome_path, home, vm_name, marker_path)?
+        if rollback != 0 {
+            return rollback
+        }
+        return started.1
+    }
+
+    let ready_marker = build_marker_json(
+        plan,
+        project_root,
+        identity,
+        vm_name,
+        template_dir,
+        snapshot_path,
+        "ready",
+    )?
+    let wrote_marker = try {
+        write_private_text(marker_path, ready_marker, "sandbox ownership marker")?
+        true
+    } catch {
+        Failure { message } => {
+            report_message(message)
+            false
+        },
+    }
+    if !wrote_marker {
+        let rollback = rollback_owned_environment(biodome_path, home, vm_name, marker_path)?
+        if rollback != 0 {
+            return rollback
+        }
+        return 1
+    }
+    0
+}
+
+priv fn cmd_status(plan_raw: str, project_raw: str, output_raw: str) -> u8 needs {
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.os.Libc,
+} fails { Failure } {
+    let invocation = load_invocation(plan_raw, project_raw, output_raw)?
+    let project_root = invocation.1
+    let plan = invocation.3
+    let identity = persistent_identity(plan, project_root)?
+    let vm_name = persistent_vm_name(identity)
+    let home_opt = locate_microvm_home(false)?
+
+    let owned = false
+    let present = false
+    let running = false
+    let phase = ""
+    let template_path = ""
+    let snapshot_path = ""
+    let pid: u64 = 0
+    let ready_ms: u64 = 0
+    let image = ""
+    let created_at = ""
+
+    if home_opt is .Some(home) {
+        let dirs = ensure_state_paths(home)?
+        let marker_path = join_path(dirs.0, "${identity}.json")
+        let lock_path = join_path(dirs.1, "${identity}.lock")
+        let lock_fd = acquire_project_lock(lock_path, false)?
+        defer std.sys.Fs.close_quiet(move lock_fd)
+        let marker_opt = load_owned_marker(marker_path, identity, plan, project_root, vm_name)?
+        let host_state = inspect_host_state(home, vm_name)?
+        present = host_state.present
+        if marker_opt is .Some(marker) {
+            owned = true
+            phase = marker.phase.clone()
+            template_path = marker.template.clone()
+            snapshot_path = marker.snapshot.clone()
+            if host_state.meta is .Some(meta) {
+                if !host_meta_matches(meta, marker, vm_name) {
+                    fail Failure { message: "host sandbox metadata does not match the ownership marker for '${vm_name}'" }
+                }
+                pid = meta.pid
+                ready_ms = meta.ready_ms
+                image = meta.image.clone()
+                created_at = meta.created_at.clone()
+                if marker.phase == "ready" && !host_state.corrupt && process_alive(meta.pid) {
+                    running = true
+                }
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(768)
+    out.push_str("{\"project\":")
+    push_json_string(mut out, plan.project)
+    out.push_str(",\"target\":")
+    push_json_string(mut out, plan.target)
+    out.push_str(",\"profile\":")
+    push_json_string(mut out, plan.profile)
+    out.push_str(",\"project_root\":")
+    push_json_string(mut out, project_root)
+    out.push_str(",\"name\":")
+    push_json_string(mut out, vm_name)
+    out.push_str(",\"sandbox\":")
+    push_json_string(mut out, vm_name)
+    out.push_str(",\"vm\":")
+    push_json_string(mut out, vm_name)
+    out.push_str(",\"status\":")
+    push_json_string(mut out, if running { "running" } else { "stopped" })
+    out.push_str(",\"running\":")
+    out.push_str(if running { "true" } else { "false" })
+    out.push_str(",\"healthy\":")
+    out.push_str(if running { "true" } else { "false" })
+    out.push_str(",\"present\":")
+    out.push_str(if present { "true" } else { "false" })
+    out.push_str(",\"owned\":")
+    out.push_str(if owned { "true" } else { "false" })
+    out.push_str(",\"phase\":")
+    push_json_string(mut out, phase)
+    out.push_str(",\"pid\":")
+    out.push_u64(pid)
+    out.push_str(",\"ready_ms\":")
+    out.push_u64(ready_ms)
+    out.push_str(",\"image\":")
+    push_json_string(mut out, image)
+    out.push_str(",\"created_at\":")
+    push_json_string(mut out, created_at)
+    out.push_str(",\"template\":")
+    push_json_string(mut out, template_path)
+    out.push_str(",\"snapshot\":")
+    push_json_string(mut out, snapshot_path)
+    out.push_str("}\n")
+    let line = try {
+        out.to_str()?
+    } catch {
+        std.Malformed { at: _ } => fail Failure { message: "internal status encoding error" },
+    }
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(line))?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Failure { message: "cannot write status output" },
+    }
+    0
+}
+
+priv fn cmd_down(plan_raw: str, project_raw: str, output_raw: str) -> u8 needs {
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.os.Libc,
+} fails { Failure } {
+    let invocation = load_invocation(plan_raw, project_raw, output_raw)?
+    let project_root = invocation.1
+    let plan = invocation.3
+    let identity = persistent_identity(plan, project_root)?
+    let vm_name = persistent_vm_name(identity)
+    let home_opt = locate_microvm_home(false)?
+    if home_opt is .None {
+        return 0
+    }
+    let home = match home_opt {
+        .Some(v) => v,
+        .None => return 0,
+    }
+    let dirs = ensure_state_paths(home)?
+    let marker_path = join_path(dirs.0, "${identity}.json")
+    let lock_path = join_path(dirs.1, "${identity}.lock")
+    let lock_fd = acquire_project_lock(lock_path, true)?
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    let marker_opt = load_owned_marker(marker_path, identity, plan, project_root, vm_name)?
+    let host_state = inspect_host_state(home, vm_name)?
+    if marker_opt is .None {
+        if host_state.present {
+            fail Failure { message: "refusing to remove sandbox '${vm_name}': ownership marker is missing" }
+        }
+        return 0
+    }
+    let marker = match marker_opt {
+        .Some(v) => v,
+        .None => return 0,
+    }
+    if host_state.present {
+        if host_state.meta is .Some(meta) {
+            if !host_meta_matches(meta, marker, vm_name) {
+                fail Failure { message: "refusing to remove sandbox '${vm_name}': host metadata does not match the ownership marker" }
+            }
+        }
+    }
+    let biodome_path = if host_state.present {
+        sibling_path("biodome")?
+    } else {
+        ""
+    }
+    rollback_owned_environment(biodome_path, home, vm_name, marker_path)?
+}
+
+priv fn parse_forward_host_port(raw: str) -> u64 fails { Failure } {
+    if raw.len() == 0 || raw.len() > 10u64 {
+        fail Failure { message: "HOST_PORT must be an integer between 1024 and 65535" }
+    }
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' {
+            fail Failure { message: "HOST_PORT must be an integer between 1024 and 65535" }
+        }
+        let digit: u64 = (b - '0').to_u64()
+        if value > (std.u64.MAX - digit) / 10u64 {
+            fail Failure { message: "HOST_PORT must be an integer between 1024 and 65535" }
+        }
+        value = value * 10u64 + digit
+        if value > 65535u64 {
+            fail Failure { message: "HOST_PORT must be an integer between 1024 and 65535" }
+        }
+        i += 1
+    }
+    if value < 1024u64 || value > 65535u64 {
+        fail Failure { message: "HOST_PORT must be an integer between 1024 and 65535" }
+    }
+    value
+}
+
+priv fn forward_process_is_reserved(proc: ProcessSpec) -> bool {
+    if process_is_service(proc) {
+        return true
+    }
+    if proc.name == "postgres" || proc.name == "redis" {
+        return true
+    }
+    if proc.command.len() == 0 {
+        return false
+    }
+    let exe = proc.command[0]
+    if exe == "postgres" || exe == "redis" {
+        return true
+    }
+    exe.ends_with("/postgres") || exe.ends_with("/redis")
+}
+
+priv fn resolve_forward_socket(
+    plan: Plan,
+    project_root: str,
+    identity: str,
+    home: str,
+) -> str needs {
+    std.os.Libc,
+    std.sys.Fs,
+    std.sys.Process,
+} fails { Failure } {
+    let dirs = ensure_state_paths(home)?
+    let vm_name = persistent_vm_name(identity)
+    let marker_path = join_path(dirs.0, "${identity}.json")
+    let lock_path = join_path(dirs.1, "${identity}.lock")
+    let lock_fd = acquire_project_lock(lock_path, false)?
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    let marker_opt = load_owned_marker(marker_path, identity, plan, project_root, vm_name)?
+    if marker_opt is .None {
+        fail Failure { message: "persistent environment '${vm_name}' is not running" }
+    }
+    let marker = match marker_opt {
+        .Some(v) => v,
+        .None => fail Failure { message: "persistent environment '${vm_name}' is not running" },
+    }
+    let host_state = inspect_host_state(home, vm_name)?
+    if !host_state.present || host_state.corrupt || host_state.meta is .None || marker.phase != "ready" {
+        fail Failure { message: "persistent environment '${vm_name}' is not running" }
+    }
+    let meta = match host_state.meta {
+        .Some(v) => v,
+        .None => fail Failure { message: "persistent environment '${vm_name}' is not running" },
+    }
+    if !host_meta_matches(meta, marker, vm_name) || !process_alive(meta.pid) {
+        fail Failure { message: "persistent environment '${vm_name}' is not running" }
+    }
+    if meta.vsock.len() == 0 || !meta.vsock.starts_with("/") {
+        fail Failure { message: "sandbox host metadata does not contain a valid vsock socket path" }
+    }
+    meta.vsock.clone()
+}
+
+priv fn cmd_forward(
+    plan_raw: str,
+    project_raw: str,
+    output_raw: str,
+    process_name: str,
+    host_port_raw: Option<str>,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.Env,
+    std.os.Libc,
+    std.sys.ProcSys,
+} fails { Failure } {
+    let invocation = load_invocation(plan_raw, project_raw, output_raw)?
+    let project_root = invocation.1
+    let plan = invocation.3
+    let idx = match find_process_index(plan.processes, process_name) {
+        .Some(i) => i,
+        .None => fail Failure { message: "unknown process '${process_name}'" },
+    }
+    let proc = plan.processes[idx]
+    if forward_process_is_reserved(proc) {
+        fail Failure { message: "process '${process_name}' cannot be forwarded" }
+    }
+    let guest_port = proc.port
+    if guest_port < 1u64 || guest_port > 65535u64 {
+        fail Failure { message: "process '${process_name}' has an invalid guest port" }
+    }
+    if guest_port >= 5000u64 && guest_port <= 5002u64 {
+        fail Failure { message: "guest port ${guest_port} is reserved" }
+    }
+    let host_port = match host_port_raw {
+        .Some(raw) => parse_forward_host_port(raw)?,
+        .None => {
+            if guest_port < 1024u64 || guest_port > 65535u64 {
+                fail Failure { message: "default host port ${guest_port} is outside 1024-65535; pass HOST_PORT explicitly" }
+            }
+            guest_port
+        },
+    }
+    let home_opt = locate_microvm_home(false)?
+    if home_opt is .None {
+        fail Failure { message: "persistent environment for '${plan.project}' is not running" }
+    }
+    let home = match home_opt {
+        .Some(v) => v,
+        .None => fail Failure { message: "persistent environment for '${plan.project}' is not running" },
+    }
+    let identity = persistent_identity(plan, project_root)?
+    let socket_path = resolve_forward_socket(plan, project_root, identity, home)?
+    let forward_path = sibling_path("biodome-forward")?
+    let argv: Vec<str> = [
+        forward_path.clone(),
+        socket_path,
+        u64_text(guest_port),
+        u64_text(host_port),
+    ]
+    let no_overrides: Vec<(str, str)> = []
+    let envp = env_with_overrides(no_overrides)
+    let code = try {
+        std.sys.ProcSys.execve(forward_path, argv, envp)?
+        0u8
+    } catch {
+        std.os.Errno { code } => fail Failure { message: "cannot execute biodome-forward: errno ${code}" },
+    }
+    code
+}
+
+priv fn cmd_exec(
+    plan_raw: str,
+    project_raw: str,
+    output_raw: str,
+    command: Vec<str>,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.os.Libc,
+} fails { Failure } {
+    let invocation = load_invocation(plan_raw, project_raw, output_raw)?
+    let project_root = invocation.1
+    let plan = invocation.3
+    let identity = persistent_identity(plan, project_root)?
+    let vm_name = persistent_vm_name(identity)
+    let home_opt = locate_microvm_home(false)?
+    if home_opt is .None {
+        fail Failure { message: "persistent environment '${vm_name}' is not running" }
+    }
+    let home = match home_opt {
+        .Some(v) => v,
+        .None => fail Failure { message: "persistent environment '${vm_name}' is not running" },
+    }
+    let dirs = ensure_state_paths(home)?
+    let marker_path = join_path(dirs.0, "${identity}.json")
+    let lock_path = join_path(dirs.1, "${identity}.lock")
+    let lock_fd = acquire_project_lock(lock_path, false)?
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    let marker_opt = load_owned_marker(marker_path, identity, plan, project_root, vm_name)?
+    if marker_opt is .None {
+        fail Failure { message: "persistent environment '${vm_name}' is not running" }
+    }
+    let marker = match marker_opt {
+        .Some(v) => v,
+        .None => fail Failure { message: "persistent environment '${vm_name}' is not running" },
+    }
+    let host_state = inspect_host_state(home, vm_name)?
+    if !host_state.present || host_state.corrupt || host_state.meta is .None || marker.phase != "ready" {
+        fail Failure { message: "persistent environment '${vm_name}' is not running" }
+    }
+    let meta = match host_state.meta {
+        .Some(v) => v,
+        .None => fail Failure { message: "persistent environment '${vm_name}' is not running" },
+    }
+    if !host_meta_matches(meta, marker, vm_name) || !process_alive(meta.pid) {
+        fail Failure { message: "persistent environment '${vm_name}' is not running" }
+    }
+    let biodome_path = sibling_path("biodome")?
+    let args: Vec<str> = []
+    push_vm_exec_prefix(mut args, vm_name, copy_env_profile(plan), plan.timeout_ms)
+    for arg in command {
+        args.push(arg.clone())
+    }
+    run_inherit(biodome_path, args)
+}
+
+priv fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Clock,
+    std.os.Libc,
+    std.sys.ProcSys,
+} fails { Failure } {
+    if args.len() == 1 && (args[0] == "help" || args[0] == "--help" || args[0] == "-h") {
+        try {
+            std.sys.Stdio.write_out(std.bytes.of_str(usage()))?
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => return 1,
+        }
+        return 0
+    }
+    if args.len() < 1 {
+        fail Failure { message: usage() }
+    }
+    let verb = args[0]
+    if verb == "exec" {
+        if args.len() < 6 || args[4] != "--" {
+            fail Failure { message: "exec requires -- COMMAND...\n${usage()}" }
+        }
+        let command: Vec<str> = []
+        let i: u64 = 5
+        while i < args.len() {
+            command.push(args[i].clone())
+            i += 1
+        }
+        if command.len() == 0 || command[0].len() == 0 {
+            fail Failure { message: "exec requires a non-empty command\n${usage()}" }
+        }
+        return cmd_exec(args[1], args[2], args[3], command)?
+    }
+    if verb == "forward" {
+        if (args.len() != 6 && args.len() != 7) || args[4] != "--" {
+            fail Failure { message: "forward requires -- PROCESS [HOST_PORT]\n${usage()}" }
+        }
+        if args[5].len() == 0 {
+            fail Failure { message: "forward requires a process name\n${usage()}" }
+        }
+        let host_port: Option<str> = if args.len() == 7 {
+            .Some(args[6].clone())
+        } else {
+            .None
+        }
+        return cmd_forward(args[1], args[2], args[3], args[5], host_port)?
+    }
+    if args.len() != 4 {
+        fail Failure { message: usage() }
+    }
+    if verb == "build" {
+        return cmd_build(args[1], args[2], args[3])?
+    }
+    if verb == "prepare" {
+        return cmd_prepare(args[1], args[2], args[3])?
+    }
+    if verb == "run" {
+        return cmd_run(args[1], args[2], args[3])?
+    }
+    if verb == "up" {
+        return cmd_up(args[1], args[2], args[3])?
+    }
+    if verb == "status" {
+        return cmd_status(args[1], args[2], args[3])?
+    }
+    if verb == "down" {
+        return cmd_down(args[1], args[2], args[3])?
+    }
+    fail Failure { message: "unknown verb '${verb}'\n${usage()}" }
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.FsSys,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.os.Libc,
+    std.sys.ProcSys,
+} {
+    let args = std.os.args()
+    try {
+        run(args)?
+    } catch {
+        Failure { message } => {
+            std.sys.Stdio.eprintln("error: ${message}")
+            1
+        },
+    }
+}

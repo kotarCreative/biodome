@@ -7,10 +7,10 @@ not browser UI coverage or a production deployment.
 From this directory, using a built Biodome CLI:
 
 ```bash
-node ../../dist/cli/index.js profiles
-node ../../dist/cli/index.js plan local qa --profile local --json
-node ../../dist/cli/index.js run local qa --profile local --output results/local.json --stream
-node ../../dist/cli/index.js run local qa --profile mock-errors --output results/errors.json --stream
+node ../../packages/cli/dist/cli/index.js profiles
+node ../../packages/cli/dist/cli/index.js plan local qa --profile local --json
+node ../../packages/cli/dist/cli/index.js run local qa --profile local --output results/local.json --stream
+node ../../packages/cli/dist/cli/index.js run local qa --profile mock-errors --output results/errors.json --stream
 ```
 
 Both runs use the same action. The `local` profile loads `frontend` + `local-api`;
@@ -23,9 +23,9 @@ No host ports are published, allowing both profiles to run at once. They retain
 their environments (`cleanup: "never"`) for investigation:
 
 ```bash
-node ../../dist/cli/index.js shell local --profile mock-errors
-node ../../dist/cli/index.js down local --profile local
-node ../../dist/cli/index.js down local --profile mock-errors
+node ../../packages/cli/dist/cli/index.js shell local --profile mock-errors
+node ../../packages/cli/dist/cli/index.js down local --profile local
+node ../../packages/cli/dist/cli/index.js down local --profile mock-errors
 ```
 
 For a deliberately failing theory, supply `--input '{"expectedState":"ready"}'`

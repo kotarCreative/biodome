@@ -1,0 +1,1315 @@
+// Native Blood 0.0.19 foreground TCP ingress forwarder for Firecracker VMs.
+//
+// Usage: biodome-forward SOCKET_PATH GUEST_PORT HOST_PORT
+//
+// HOST_PORT may be 0 to let the kernel choose an ephemeral port. A trusted
+// foreground invocation (without the explicit --managed CLI argument) always
+// binds 127.0.0.1 and never writes a mapping file, even if
+// BIODOME_FORWARD_BIND or BIODOME_FORWARD_READY_FILE is present in the
+// ambient environment. Only when the internal biodome-network
+// orchestration passes the explicit positional --managed CLI argument are
+// those two environment settings honored: an explicit IPv4 literal (or
+// "localhost") for the bind address and an atomic mode-0600 ready mapping
+// file.
+//
+// Configures the guest agent for one ingress port and relays loopback TCP
+// connections to new Firecracker vsock connections. The original vsock socket
+// inode is pinned with an O_PATH descriptor so a replaced VM can never be
+// reached. One nonblocking poll loop serves all connections with bounded
+// per-direction buffers and half-close propagation; no child processes exist.
+
+namespace forward
+
+const POLLIN: i16 = 1i16
+const POLLOUT: i16 = 4i16
+const POLLERR: i16 = 8i16
+const POLLHUP: i16 = 16i16
+const POLLNVAL: i16 = 32i16
+
+const MSG_NOSIGNAL: i32 = 16384i32
+const SHUT_WR: i32 = 1i32
+
+const F_GETFL: i32 = 3i32
+const F_SETFL: i32 = 4i32
+const O_NONBLOCK: i32 = 2048i32
+const O_PATH: i32 = 2097152i32
+const O_NOFOLLOW: i32 = 131072i32
+const O_CLOEXEC: i32 = 524288i32
+const O_WRONLY: i32 = 1i32
+const O_CREAT: i32 = 64i32
+const O_TRUNC: i32 = 512i32
+const S_IFMT: u32 = 61440u32
+const S_IFSOCK: u32 = 49152u32
+const ACCEPT_FLAGS: i32 = 2048i32 | 524288i32
+const IPPROTO_TCP: i32 = 6i32
+const TCP_NODELAY: i32 = 1i32
+const BUFFER_LIMIT: u64 = 65536u64
+const RECV_CHUNK: u64 = 16384u64
+const HANDSHAKE_LIMIT: u64 = 1024u64
+const HANDSHAKE_TIMEOUT_NS: u64 = 5_000_000_000u64
+const CONFIG_TIMEOUT_NS: u64 = 10_000_000_000u64
+const CHECK_INTERVAL_NS: u64 = 200_000_000u64
+const POLL_INTERVAL_MS: i32 = 100i32
+const MAX_CONNS_HARD: u64 = 1024u64
+const MAX_UNIX_PATH: u64 = 107u64
+const AGENT_PORT: u64 = 5000u64
+
+struct Failure {
+    message: str
+}
+
+struct PinnedSocket {
+    fd: i32
+    dev: u64
+    ino: u64
+}
+
+struct ListenResult {
+    fd: i32
+    port: u64
+}
+
+struct Conn {
+    client_fd: i32
+    vsock_fd: i32
+    connecting: bool
+    handshake_out: std.bytes.Bytes
+    handshake_in: std.bytes.Bytes
+    c2v: std.bytes.Bytes
+    v2c: std.bytes.Bytes
+    c2v_eof: bool
+    v2c_eof: bool
+    c2v_shutdown: bool
+    v2c_shutdown: bool
+    deadline_ns: u64
+    dead: bool
+}
+
+@repr(C) struct PollFd {
+    fd: i32
+    events: i16
+    revents: i16
+}
+
+@repr(C) struct StatBuf {
+    dev: u64
+    ino: u64
+    nlink: u64
+    mode: u32
+    uid: u32
+    gid: u32
+    pad0: u32
+    rdev: u64
+    size: i64
+    blksize: i64
+    blocks: i64
+    atime_sec: i64
+    atime_nsec: i64
+    mtime_sec: i64
+    mtime_nsec: i64
+    ctime_sec: i64
+    ctime_nsec: i64
+    reserved: [i64; 3]
+}
+
+@repr(C) struct Int32 {
+    value: i32
+}
+
+@repr(C) struct Uint32 {
+    value: u32
+}
+
+@repr(C) struct SockAddrIn {
+    family: u16
+    port: u16
+    addr: u32
+    zero: [u8; 8]
+}
+
+@repr(C) struct Timespec {
+    sec: i64
+    nsec: i64
+}
+
+extern service Posix {
+    fn accept4(fd: i32, addr: u64, len: u64, flags: i32) -> i32 fails { std.os.Errno } = "accept4"
+    fn clock_gettime(clk: i32, mut ts: Timespec) -> i32 = "clock_gettime"
+    fn close(fd: i32) -> i32 = "close"
+    fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
+    fn fstat(fd: i32, mut st: StatBuf) -> i32 fails { std.os.Errno } = "fstat"
+    fn getsockname(fd: i32, mut addr: SockAddrIn, mut len: Uint32) -> i32 fails { std.os.Errno } = "getsockname"
+    fn lstat(@ptr path: [u8], mut st: StatBuf) -> i32 fails { std.os.Errno } = "lstat"
+    fn open(@ptr path: [u8], flags: i32, mode: u32) -> i32 fails { std.os.Errno } = "open"
+    fn poll(@ptr mut fds: [PollFd], nfds: u64, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn recv(fd: i32, mut buf: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv"
+    fn rename(@ptr old_path: [u8], @ptr new_path: [u8]) -> i32 fails { std.os.Errno } = "rename"
+    fn send(fd: i32, buf: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send"
+    fn setsockopt(fd: i32, level: i32, name: i32, opt: Int32, len: u32) -> i32 = "setsockopt"
+    fn shutdown(fd: i32, how: i32) -> i32 fails { std.os.Errno } = "shutdown"
+    fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write"
+}
+
+// ---------------------------------------------------------------- small helpers
+
+priv fn now_ns() -> u64 needs { Posix } {
+    let ts = Timespec { sec: 0i64, nsec: 0i64 }
+    let _ = Posix.clock_gettime(1i32, mut ts)
+    let sec = if ts.sec > 0i64 { ts.sec.to_u64() } else { 0u64 }
+    let nsec = if ts.nsec > 0i64 { ts.nsec.to_u64() } else { 0u64 }
+    sec * 1_000_000_000u64 + nsec
+}
+
+priv fn remaining_poll_ms(now: u64, deadline: u64) -> i32 {
+    if deadline <= now {
+        return 0i32
+    }
+    let rem = deadline - now
+    let ms = (rem + 999_999u64) / 1_000_000u64
+    if ms > 2_147_483_647u64 {
+        2_147_483_647i32
+    } else {
+        ms.to_i32()
+    }
+}
+
+priv fn new_stat() -> StatBuf {
+    StatBuf {
+        dev: 0u64,
+        ino: 0u64,
+        nlink: 0u64,
+        mode: 0u32,
+        uid: 0u32,
+        gid: 0u32,
+        pad0: 0u32,
+        rdev: 0u64,
+        size: 0i64,
+        blksize: 0i64,
+        blocks: 0i64,
+        atime_sec: 0i64,
+        atime_nsec: 0i64,
+        mtime_sec: 0i64,
+        mtime_nsec: 0i64,
+        ctime_sec: 0i64,
+        ctime_nsec: 0i64,
+        reserved: [0i64, 0i64, 0i64],
+    }
+}
+
+priv fn cpath(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    b.push_str(s)
+    b.push_byte(0u8)
+    b
+}
+
+priv fn close_fd(fd: i32) needs { Posix } {
+    if fd >= 0 {
+        let _ = Posix.close(fd)
+    }
+}
+
+priv fn is_socket_mode(mode: u32) -> bool {
+    (mode & S_IFMT) == S_IFSOCK
+}
+
+priv fn lstat_path(path: str, mut st: StatBuf) -> bool needs { Posix } {
+    let p = cpath(path)
+    let ok = try {
+        let _ = Posix.lstat(p.view_of(), mut st)?
+        true
+    } catch {
+        std.os.Errno { code: _ } => false,
+    }
+    ok
+}
+
+priv fn fstat_fd(fd: i32, mut st: StatBuf) -> bool needs { Posix } {
+    let ok = try {
+        let _ = Posix.fstat(fd, mut st)?
+        true
+    } catch {
+        std.os.Errno { code: _ } => false,
+    }
+    ok
+}
+
+priv fn open_path(path: str, flags: i32) -> i32 needs { Posix } {
+    let p = cpath(path)
+    let fd: i32 = try {
+        Posix.open(p.view_of(), flags, 0u32)?
+    } catch {
+        std.os.Errno { code: _ } => -1i32,
+    }
+    fd
+}
+
+priv fn set_nonblocking(fd: i32) -> bool needs { Posix } {
+    let flags: i32 = try {
+        Posix.fcntl(fd, F_GETFL, 0i32)?
+    } catch {
+        std.os.Errno { code: _ } => return false,
+    }
+    if (flags & O_NONBLOCK) != 0i32 {
+        return true
+    }
+    let ok = try {
+        let _ = Posix.fcntl(fd, F_SETFL, flags | O_NONBLOCK)?
+        true
+    } catch {
+        std.os.Errno { code: _ } => false,
+    }
+    ok
+}
+
+priv fn find_byte(data: [u8], needle: u8) -> i64 {
+    let i: u64 = 0
+    while i < data.len() {
+        if data[i] == needle {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1i64
+}
+
+priv fn parse_port_number(text: str, label: str) -> u64 fails { Failure } {
+    if text.len() == 0 || text.len() > 5u64 {
+        fail Failure { message: "${label} must be a decimal port number" }
+    }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            fail Failure { message: "${label} must be a decimal port number" }
+        }
+        v = v * 10u64 + (b - '0').to_u64()
+        i += 1
+    }
+    if v > 65535u64 {
+        fail Failure { message: "${label} must be at most 65535" }
+    }
+    v
+}
+
+priv fn validate_socket_path(path: str) fails { Failure } {
+    if path.len() == 0 {
+        fail Failure { message: "socket path must not be empty" }
+    }
+    if path.len() > MAX_UNIX_PATH {
+        fail Failure { message: "socket path is too long for a Unix socket" }
+    }
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == 0u8 {
+            fail Failure { message: "socket path must not contain a NUL byte" }
+        }
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------- socket pinning
+
+priv fn pin_socket(path: str) -> PinnedSocket needs { Posix } fails { Failure } {
+    let before = new_stat()
+    if !lstat_path(path, mut before) {
+        fail Failure { message: "cannot lstat vsock socket: ${path}" }
+    }
+    if !is_socket_mode(before.mode) {
+        fail Failure { message: "vsock path is not a Unix socket: ${path}" }
+    }
+
+    let pinned_fd = open_path(path, O_PATH | O_NOFOLLOW | O_CLOEXEC)
+    if pinned_fd < 0 {
+        fail Failure { message: "cannot pin vsock socket: ${path}" }
+    }
+
+    let pinned_stat = new_stat()
+    if !fstat_fd(pinned_fd, mut pinned_stat) {
+        close_fd(pinned_fd)
+        fail Failure { message: "cannot fstat vsock socket: ${path}" }
+    }
+    if !is_socket_mode(pinned_stat.mode) ||
+        pinned_stat.dev != before.dev ||
+        pinned_stat.ino != before.ino {
+        close_fd(pinned_fd)
+        fail Failure { message: "vsock socket changed while opening: ${path}" }
+    }
+
+    let after = new_stat()
+    if !lstat_path(path, mut after) ||
+        !is_socket_mode(after.mode) ||
+        after.dev != pinned_stat.dev ||
+        after.ino != pinned_stat.ino {
+        close_fd(pinned_fd)
+        fail Failure { message: "vsock socket changed while verifying: ${path}" }
+    }
+
+    PinnedSocket { fd: pinned_fd, dev: pinned_stat.dev, ino: pinned_stat.ino }
+}
+
+priv fn identity_matches(path: str, pin: PinnedSocket) -> bool needs { Posix } {
+    let st = new_stat()
+    if !lstat_path(path, mut st) {
+        return false
+    }
+    if !is_socket_mode(st.mode) {
+        return false
+    }
+    st.dev == pin.dev && st.ino == pin.ino
+}
+
+priv fn proc_has_listener(text: str, path: str) -> bool {
+    if path.len() == 0 {
+        return false
+    }
+    let lines = text.lines()
+    for line in lines {
+        if line.len() >= path.len() + 1u64 && line.ends_with(path) {
+            let off = line.len() - path.len()
+            if line.byte(off - 1u64) == ' ' && line.contains(" 00010000 0001 ") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn connect_pinned(pin: PinnedSocket) -> i32 needs { std.os.Libc } {
+    let path = "/proc/self/fd/${pin.fd}"
+    let fd_opt: Option<std.os.Fd> = try {
+        .Some(std.os.unix_connect(path)?)
+    } catch {
+        std.os.Errno { code: _ } => .None,
+    }
+    match fd_opt {
+        .Some(fd) => std.os.into_raw(move fd),
+        .None => -1i32,
+    }
+}
+
+priv fn probe_pinned(pin: PinnedSocket) -> bool needs { Posix, std.os.Libc } {
+    let fd = connect_pinned(pin)
+    if fd < 0 {
+        return false
+    }
+    close_fd(fd)
+    true
+}
+
+priv fn vm_alive(path: str, pin: PinnedSocket) -> bool needs { Posix, std.os.Libc, std.sys.Fs } {
+    if !identity_matches(path, pin) {
+        return false
+    }
+    let resolved_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_link("/proc/self/fd/${pin.fd}")?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+    }
+    let unix_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text("/proc/net/unix")?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => .None,
+        std.Malformed { at: _ } => .None,
+    }
+    match unix_opt {
+        .Some(text) => {
+            if proc_has_listener(text, path) {
+                return true
+            }
+            if resolved_opt is .Some(resolved) {
+                if proc_has_listener(text, resolved) {
+                    return true
+                }
+            }
+            probe_pinned(pin)
+        },
+        .None => probe_pinned(pin),
+    }
+}
+
+// ---------------------------------------------------------------- guest protocol
+
+priv fn wait_fd(fd: i32, events: i16, deadline: u64) -> bool needs { Posix } {
+    while true {
+        let now = now_ns()
+        if now >= deadline {
+            return false
+        }
+        let ms = remaining_poll_ms(now, deadline)
+        let pfds: Vec<PollFd> = [PollFd { fd: fd, events: events, revents: 0i16 }]
+        let outcome: i32 = try {
+            Posix.poll(mut pfds, 1u64, ms)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR {
+                    -1i32
+                } else {
+                    -2i32
+                }
+            },
+        }
+        if outcome == -1 {
+            continue
+        }
+        if outcome < 0 {
+            return false
+        }
+        if outcome > 0 {
+            let rev = pfds[0].revents
+            if (rev & POLLNVAL) != 0i16 {
+                return false
+            }
+            if (rev & events) != 0i16 ||
+                (rev & (POLLERR | POLLHUP)) != 0i16 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn send_all_timeout(fd: i32, data: [u8], deadline: u64) -> bool needs { Posix } {
+    let off: u64 = 0
+    while off < data.len() {
+        if !wait_fd(fd, POLLOUT, deadline) {
+            return false
+        }
+        let outcome: i64 = try {
+            Posix.send(fd, data[off..data.len()], MSG_NOSIGNAL)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR {
+                    -2i64
+                } else if code == std.os.EAGAIN {
+                    -3i64
+                } else {
+                    -1i64
+                }
+            },
+        }
+        if outcome == -2 || outcome == -3 {
+            continue
+        }
+        if outcome <= 0 {
+            return false
+        }
+        off += outcome.to_u64()
+    }
+    true
+}
+
+priv fn read_line_timeout(fd: i32, deadline: u64, max_bytes: u64) -> Option<str> needs { Posix } {
+    let acc = std.bytes.Bytes.with_capacity(256u64)
+    while true {
+        let view = acc.view_of()
+        let nl = find_byte(view, '\n')
+        if nl >= 0 {
+            let mut_end = nl.to_u64()
+            if mut_end > 0u64 && view[mut_end - 1u64] == '\r' {
+                mut_end -= 1u64
+            }
+            let line = std.bytes.Bytes.with_capacity(mut_end)
+            line.push_bytes(view[0..mut_end])
+            let text_opt: Option<str> = try {
+                .Some(std.text.from_utf8_slice(line.view_of())?)
+            } catch {
+                std.Malformed { at: _ } => .None,
+            }
+            return text_opt
+        }
+        if acc.len() > max_bytes {
+            return .None
+        }
+        if !wait_fd(fd, POLLIN, deadline) {
+            return .None
+        }
+        let cap = if max_bytes + 1u64 - acc.len() < RECV_CHUNK {
+            max_bytes + 1u64 - acc.len()
+        } else {
+            RECV_CHUNK
+        }
+        if cap == 0u64 {
+            return .None
+        }
+        let chunk = std.bytes.Bytes.zeroed(cap)
+        let buf = chunk.slice_mut(0u64, cap)
+        let outcome: i64 = try {
+            Posix.recv(fd, mut buf, 0i32)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR {
+                    -2i64
+                } else if code == std.os.EAGAIN {
+                    -3i64
+                } else {
+                    -1i64
+                }
+            },
+        }
+        if outcome == -2 || outcome == -3 {
+            continue
+        }
+        if outcome <= 0 {
+            return .None
+        }
+        acc.push_bytes(chunk.view_of()[0..outcome.to_u64()])
+    }
+    .None
+}
+
+priv fn parse_configure_response(line: [u8]) -> bool {
+    let cur = std.json.Cursor.new(line)
+    let result: Option<bool> = try {
+        let exit_code = cur.i64_or("exit", -1i64)?
+        let err = cur.str_or("err", "")?
+        .Some(exit_code == 0i64 && err.len() == 0u64)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    result ?? false
+}
+
+priv fn configure_ingress(pin: PinnedSocket, guest_port: u64) -> bool needs { Posix, std.os.Libc } {
+    let fd = connect_pinned(pin)
+    if fd < 0 {
+        return false
+    }
+    defer close_fd(fd)
+
+    let deadline = now_ns() + CONFIG_TIMEOUT_NS
+    let connect_line = std.bytes.Bytes.with_capacity(32u64)
+    connect_line.push_str("CONNECT ")
+    connect_line.push_u64(AGENT_PORT)
+    connect_line.push_byte('\n')
+    if !send_all_timeout(fd, connect_line.view_of(), deadline) {
+        return false
+    }
+    let hello = match read_line_timeout(fd, deadline, 4096u64) {
+        .Some(line) => line,
+        .None => return false,
+    }
+    if !hello.starts_with("OK ") {
+        return false
+    }
+
+    let request = std.bytes.Bytes.with_capacity(96u64)
+    request.push_str("{\"id\":1,\"op\":\"configure\",\"ingress_ports\":[")
+    request.push_u64(guest_port)
+    request.push_str("],\"egress\":false}\n")
+    if !send_all_timeout(fd, request.view_of(), deadline) {
+        return false
+    }
+    let response_text = match read_line_timeout(fd, deadline, 65536u64) {
+        .Some(line) => line,
+        .None => return false,
+    }
+    let response_bytes = std.bytes.Bytes.with_capacity(response_text.len())
+    response_bytes.push_str(response_text)
+    parse_configure_response(response_bytes.view_of())
+}
+
+// ---------------------------------------------------------------- relay helpers
+
+priv fn mark_dead(mut c: Conn) needs { Posix } {
+    if c.dead {
+        return
+    }
+    if c.client_fd >= 0 {
+        close_fd(c.client_fd)
+        c.client_fd = -1
+    }
+    if c.vsock_fd >= 0 {
+        close_fd(c.vsock_fd)
+        c.vsock_fd = -1
+    }
+    c.dead = true
+}
+
+priv fn pop_conn(mut xs: Vec<Conn>) -> Option<Conn> {
+    try {
+        .Some(xs.pop()?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn remove_dead(mut xs: Vec<Conn>) {
+    let i: u64 = 0
+    while i < xs.len() {
+        if xs[i].dead {
+            let last = pop_conn(mut xs)
+            if last is .Some(moved) {
+                if i < xs.len() {
+                    xs[i] = moved
+                }
+            }
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn close_all_conns(mut xs: Vec<Conn>) needs { Posix } {
+    let i: u64 = 0
+    while i < xs.len() {
+        mark_dead(mut xs[i])
+        i += 1
+    }
+}
+
+priv fn recv_more(fd: i32, mut buf: std.bytes.Bytes, limit: u64) -> i32 needs { Posix } {
+    if buf.len() >= limit {
+        return 0i32
+    }
+    let room = limit - buf.len()
+    let cap = if room < RECV_CHUNK { room } else { RECV_CHUNK }
+    let chunk = std.bytes.Bytes.zeroed(cap)
+    let view = chunk.slice_mut(0u64, cap)
+    let outcome: i64 = try {
+        Posix.recv(fd, mut view, 0i32)?
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.EINTR {
+                -3i64
+            } else if code == std.os.EAGAIN {
+                -2i64
+            } else {
+                -1i64
+            }
+        },
+    }
+    if outcome == -3 || outcome == -2 {
+        return 0i32
+    }
+    if outcome == -1 {
+        return -2i32
+    }
+    if outcome == 0 {
+        return -1i32
+    }
+    buf.push_bytes(chunk.view_of()[0..outcome.to_u64()])
+    1i32
+}
+
+priv fn flush_buf(fd: i32, mut buf: std.bytes.Bytes) -> i32 needs { Posix } {
+    while buf.len() > 0 {
+        let view = buf.view_of()
+        let outcome: i64 = try {
+            Posix.send(fd, view, MSG_NOSIGNAL)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR {
+                    -2i64
+                } else if code == std.os.EAGAIN {
+                    -3i64
+                } else {
+                    -1i64
+                }
+            },
+        }
+        if outcome == -2 {
+            continue
+        }
+        if outcome == -3 {
+            return 0i32
+        }
+        if outcome <= 0 {
+            return -1i32
+        }
+        buf.consume(outcome.to_u64())
+    }
+    1i32
+}
+
+priv fn finalize_shutdown(mut c: Conn) needs { Posix } {
+    if c.c2v_eof && c.c2v.len() == 0u64 && !c.c2v_shutdown {
+        let _ = try {
+            Posix.shutdown(c.vsock_fd, SHUT_WR)?
+        } catch {
+            std.os.Errno { code: _ } => -1i32,
+        }
+        c.c2v_shutdown = true
+    }
+    if c.v2c_eof && c.v2c.len() == 0u64 && !c.v2c_shutdown {
+        let _ = try {
+            Posix.shutdown(c.client_fd, SHUT_WR)?
+        } catch {
+            std.os.Errno { code: _ } => -1i32,
+        }
+        c.v2c_shutdown = true
+    }
+    if c.c2v_shutdown && c.v2c_shutdown {
+        mark_dead(mut c)
+    }
+}
+
+priv fn handle_handshake(mut c: Conn) needs { Posix } {
+    if c.dead {
+        return
+    }
+    if c.handshake_out.len() > 0u64 {
+        let sent = flush_buf(c.vsock_fd, mut c.handshake_out)
+        if sent < 0 {
+            mark_dead(mut c)
+            return
+        }
+        if c.handshake_out.len() > 0u64 {
+            return
+        }
+    }
+
+    while true {
+        if c.handshake_in.len() > HANDSHAKE_LIMIT {
+            mark_dead(mut c)
+            return
+        }
+        let got = recv_more(c.vsock_fd, mut c.handshake_in, HANDSHAKE_LIMIT + 1u64)
+        if got == -1 || got == -2 {
+            mark_dead(mut c)
+            return
+        }
+        if got == 0 {
+            return
+        }
+        let total = c.handshake_in.len()
+        let view = c.handshake_in.view_of()
+        let nl = find_byte(view, '\n')
+        if nl >= 0 {
+            let end = nl.to_u64()
+            if end < 3u64 ||
+                view[0] != 'O' || view[1] != 'K' || view[2] != ' ' {
+                mark_dead(mut c)
+                return
+            }
+            if end + 1u64 < total {
+                let leftover = std.bytes.Bytes.new()
+                leftover.push_bytes(c.handshake_in.view_of()[(end + 1u64)..total])
+                if c.v2c.len() + leftover.len() <= BUFFER_LIMIT {
+                    c.v2c.push_bytes(leftover.view_of())
+                }
+            }
+            c.handshake_out.clear()
+            c.handshake_in.clear()
+            c.connecting = false
+            return
+        }
+        if total > HANDSHAKE_LIMIT {
+            mark_dead(mut c)
+            return
+        }
+    }
+}
+
+priv fn handle_connected(mut c: Conn, client_revents: i16, vsock_revents: i16) needs { Posix } {
+    if c.dead {
+        return
+    }
+    if client_revents != 0i16 {
+        if (client_revents & POLLNVAL) != 0i16 {
+            mark_dead(mut c)
+            return
+        }
+        if !c.c2v_eof && c.c2v.len() < BUFFER_LIMIT {
+            while c.c2v.len() < BUFFER_LIMIT {
+                let got = recv_more(c.client_fd, mut c.c2v, BUFFER_LIMIT)
+                if got == 1 {
+                    continue
+                }
+                if got == -1 {
+                    c.c2v_eof = true
+                } else if got == -2 {
+                    mark_dead(mut c)
+                    return
+                }
+                break
+            }
+        }
+        if c.v2c.len() > 0u64 {
+            let sent = flush_buf(c.client_fd, mut c.v2c)
+            if sent < 0 {
+                mark_dead(mut c)
+                return
+            }
+        }
+    }
+
+    if c.dead {
+        return
+    }
+    if vsock_revents != 0i16 {
+        if (vsock_revents & POLLNVAL) != 0i16 {
+            mark_dead(mut c)
+            return
+        }
+        if !c.v2c_eof && c.v2c.len() < BUFFER_LIMIT {
+            while c.v2c.len() < BUFFER_LIMIT {
+                let got = recv_more(c.vsock_fd, mut c.v2c, BUFFER_LIMIT)
+                if got == 1 {
+                    continue
+                }
+                if got == -1 {
+                    c.v2c_eof = true
+                } else if got == -2 {
+                    mark_dead(mut c)
+                    return
+                }
+                break
+            }
+        }
+        if c.c2v.len() > 0u64 {
+            let sent = flush_buf(c.vsock_fd, mut c.c2v)
+            if sent < 0 {
+                mark_dead(mut c)
+                return
+            }
+        }
+    }
+
+    finalize_shutdown(mut c)
+}
+
+priv fn handle_events(mut c: Conn, client_revents: i16, vsock_revents: i16) needs { Posix } {
+    if c.dead {
+        return
+    }
+    if c.connecting {
+        if now_ns() > c.deadline_ns {
+            mark_dead(mut c)
+            return
+        }
+        handle_handshake(mut c)
+    } else {
+        handle_connected(mut c, client_revents, vsock_revents)
+    }
+}
+
+priv fn accept_ready(
+    mut conns: Vec<Conn>,
+    listener_fd: i32,
+    pin: PinnedSocket,
+    guest_port: u64,
+    max_conns: u64,
+) needs { Posix, std.os.Libc } {
+    let handled: u64 = 0
+    while handled < 64u64 {
+        let accepted: i32 = try {
+            Posix.accept4(listener_fd, 0u64, 0u64, ACCEPT_FLAGS)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR {
+                    -2i32
+                } else {
+                    -1i32
+                }
+            },
+        }
+        if accepted == -2 {
+            continue
+        }
+        if accepted < 0 {
+            break
+        }
+        let client_fd = accepted
+        if conns.len() >= max_conns {
+            close_fd(client_fd)
+            break
+        }
+        let vsock_fd = connect_pinned(pin)
+        if vsock_fd < 0 {
+            close_fd(client_fd)
+            handled += 1u64
+            continue
+        }
+        if !set_nonblocking(vsock_fd) {
+            close_fd(vsock_fd)
+            close_fd(client_fd)
+            handled += 1u64
+            continue
+        }
+        let nodelay = Int32 { value: 1i32 }
+        let _ = Posix.setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, nodelay, 4u32)
+
+        let handshake_out = std.bytes.Bytes.with_capacity(32u64)
+        handshake_out.push_str("CONNECT ")
+        handshake_out.push_u64(guest_port)
+        handshake_out.push_byte('\n')
+        conns.push(Conn {
+            client_fd: client_fd,
+            vsock_fd: vsock_fd,
+            connecting: true,
+            handshake_out: handshake_out,
+            handshake_in: std.bytes.Bytes.new(),
+            c2v: std.bytes.Bytes.new(),
+            v2c: std.bytes.Bytes.new(),
+            c2v_eof: false,
+            v2c_eof: false,
+            c2v_shutdown: false,
+            v2c_shutdown: false,
+            deadline_ns: now_ns() + HANDSHAKE_TIMEOUT_NS,
+            dead: false,
+        })
+        handled += 1u64
+    }
+}
+
+// ---------------------------------------------------------------- loop and entry
+
+priv fn bound_port(fd: i32) -> u64 needs { Posix } {
+    let addr = SockAddrIn {
+        family: 0u16,
+        port: 0u16,
+        addr: 0u32,
+        zero: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+    }
+    let len = Uint32 { value: 16u32 }
+    let rc = try {
+        Posix.getsockname(fd, mut addr, mut len)?
+    } catch {
+        std.os.Errno { code: _ } => -1i32,
+    }
+    if rc != 0i32 {
+        return 0u64
+    }
+    let host = ((addr.port & 255u16) << 8u16) | ((addr.port >> 8u16) & 255u16)
+    host.to_u64()
+}
+
+priv fn parse_ipv4(text: str) -> Option<u32> {
+    let value: u32 = 0
+    let part: u32 = 0
+    let digits: u64 = 0
+    let parts: u64 = 0
+    let i: u64 = 0
+    while i <= text.len() {
+        if i == text.len() || text.byte(i) == '.' {
+            if digits == 0u64 || parts >= 4u64 {
+                return .None
+            }
+            value = (value << 8u32) | part
+            parts += 1u64
+            part = 0u32
+            digits = 0u64
+        } else {
+            let b = text.byte(i)
+            if b < '0' || b > '9' {
+                return .None
+            }
+            part = part * 10u32 + (b - '0').to_u32()
+            digits += 1u64
+            if digits > 3u64 || part > 255u32 {
+                return .None
+            }
+        }
+        i += 1u64
+    }
+    if parts != 4u64 {
+        return .None
+    }
+    .Some(value)
+}
+
+priv fn listen_bound(host_port: u64, bind: str) -> ListenResult needs { Posix, std.os.Libc } fails { Failure } {
+    let addr: u32 = 0x7f00_0001u32
+    let bind_text = if bind.len() == 0u64 { "127.0.0.1" } else { bind }
+    if bind_text == "localhost" {
+        addr = 0x7f00_0001u32
+    } else {
+        match parse_ipv4(bind_text) {
+            .Some(parsed) => addr = parsed,
+            .None => fail Failure { message: "unsupported bind address '${bind_text}' (expected IPv4 literal)" },
+        }
+    }
+    let fd = try {
+        std.os.tcp_listen(addr, host_port.to_u16(), 128i32)?
+    } catch {
+        std.os.Errno { code } => {
+            fail Failure { message: "cannot bind ${bind_text}:${host_port}: ${std.os.Errno { code: code }.message()}" }
+        },
+    }
+    let raw = std.os.into_raw(move fd)
+    let actual = if host_port == 0u64 {
+        bound_port(raw)
+    } else {
+        host_port
+    }
+    if actual < 1u64 || actual > 65535u64 {
+        close_fd(raw)
+        fail Failure { message: "could not determine bound loopback port" }
+    }
+    if !set_nonblocking(raw) {
+        close_fd(raw)
+        fail Failure { message: "cannot make listener nonblocking" }
+    }
+    ListenResult { fd: raw, port: actual }
+}
+
+priv fn write_ready_mapping(path: str, guest_port: u64, host_port: u64, bind: str) -> bool needs { Posix } {
+    if path.len() == 0u64 {
+        return true
+    }
+    let temp_path = "${path}.tmp"
+    let tp = cpath(temp_path)
+    let flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC
+    let fd: i32 = try {
+        Posix.open(tp.view_of(), flags, 0o600u32)?
+    } catch {
+        std.os.Errno { code: _ } => -1i32,
+    }
+    if fd < 0i32 {
+        return false
+    }
+    let data = std.bytes.Bytes.with_capacity(128u64)
+    data.push_str("{\"guest_port\":")
+    data.push_u64(guest_port)
+    data.push_str(",\"host_port\":")
+    data.push_u64(host_port)
+    data.push_str(",\"bind\":\"")
+    data.push_str(if bind.len() == 0u64 { "127.0.0.1" } else { bind })
+    data.push_str("\"}\n")
+    let view = data.view_of()
+    let off: u64 = 0u64
+    let ok = true
+    while off < view.len() {
+        let outcome: i64 = try {
+            Posix.write(fd, view[off..view.len()])?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR {
+                    -2i64
+                } else {
+                    -1i64
+                }
+            },
+        }
+        if outcome == -2i64 {
+            continue
+        }
+        if outcome <= 0i64 {
+            ok = false
+            break
+        }
+        off += outcome.to_u64()
+    }
+    let _ = Posix.close(fd)
+    if !ok {
+        return false
+    }
+    let final_path = cpath(path)
+    let renamed = try {
+        Posix.rename(tp.view_of(), final_path.view_of())?
+    } catch {
+        std.os.Errno { code: _ } => -1i32,
+    }
+    renamed == 0i32
+}
+
+priv fn relay_loop(
+    socket_path: str,
+    guest_port: u64,
+    pin: PinnedSocket,
+    listener_fd: i32,
+    max_conns: u64,
+) -> u8 needs { Posix, std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    let conns: Vec<Conn> = Vec.new<Conn>()
+    let last_check: u64 = 0u64
+    while true {
+        let now = now_ns()
+        if last_check == 0u64 || now - last_check >= CHECK_INTERVAL_NS {
+            last_check = now
+            if !vm_alive(socket_path, pin) {
+                std.sys.Stdio.eprintln("biodome-forward: vsock socket removed, replaced, or VM gone")
+                close_all_conns(mut conns)
+                close_fd(listener_fd)
+                close_fd(pin.fd)
+                return 1u8
+            }
+        }
+
+        let i: u64 = 0
+        while i < conns.len() {
+            if conns[i].connecting && now > conns[i].deadline_ns {
+                mark_dead(mut conns[i])
+            }
+            i += 1
+        }
+        remove_dead(mut conns)
+
+        let pfds: Vec<PollFd> = Vec.with_capacity(1u64 + 2u64 * conns.len())
+        pfds.push(PollFd { fd: listener_fd, events: POLLIN, revents: 0i16 })
+        let k: u64 = 0
+        while k < conns.len() {
+            if conns[k].connecting {
+                pfds.push(PollFd { fd: -1i32, events: 0i16, revents: 0i16 })
+                let vev: i16 = if conns[k].handshake_out.len() > 0u64 {
+                    POLLIN | POLLOUT
+                } else {
+                    POLLIN
+                }
+                pfds.push(PollFd { fd: conns[k].vsock_fd, events: vev, revents: 0i16 })
+            } else {
+                let cev: i16 = 0i16
+                if !conns[k].c2v_eof && conns[k].c2v.len() < BUFFER_LIMIT {
+                    cev = cev | POLLIN
+                }
+                if conns[k].v2c.len() > 0u64 {
+                    cev = cev | POLLOUT
+                }
+                let vev: i16 = 0i16
+                if !conns[k].v2c_eof && conns[k].v2c.len() < BUFFER_LIMIT {
+                    vev = vev | POLLIN
+                }
+                if conns[k].c2v.len() > 0u64 {
+                    vev = vev | POLLOUT
+                }
+                pfds.push(PollFd { fd: conns[k].client_fd, events: cev, revents: 0i16 })
+                pfds.push(PollFd { fd: conns[k].vsock_fd, events: vev, revents: 0i16 })
+            }
+            k += 1
+        }
+
+        let pfd_count = pfds.len()
+        let ready: i32 = try {
+            Posix.poll(mut pfds, pfd_count, POLL_INTERVAL_MS)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR {
+                    0i32
+                } else {
+                    -1i32
+                }
+            },
+        }
+        if ready < 0 {
+            std.sys.Stdio.eprintln("biodome-forward: poll failed")
+            close_all_conns(mut conns)
+            close_fd(listener_fd)
+            close_fd(pin.fd)
+            return 1u8
+        }
+
+        let polled = conns.len()
+        if ready > 0 {
+            if (pfds[0].revents & POLLIN) != 0i16 {
+                accept_ready(mut conns, listener_fd, pin, guest_port, max_conns)
+            }
+            let j: u64 = 0
+            while j < polled {
+                let client_revents = pfds[1u64 + 2u64 * j].revents
+                let vsock_revents = pfds[2u64 + 2u64 * j].revents
+                if client_revents != 0i16 || vsock_revents != 0i16 {
+                    handle_events(mut conns[j], client_revents, vsock_revents)
+                }
+                j += 1
+            }
+        }
+
+        let after = now_ns()
+        let t: u64 = 0
+        while t < conns.len() {
+            if conns[t].connecting && after > conns[t].deadline_ns {
+                mark_dead(mut conns[t])
+            }
+            t += 1
+        }
+        remove_dead(mut conns)
+    }
+    1u8
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { Posix, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let managed = false
+    let positional: Vec<str> = []
+    for arg in args {
+        if arg == "--managed" {
+            if managed {
+                fail Failure { message: "duplicate --managed option" }
+            }
+            managed = true
+        } else {
+            positional.push(arg.clone())
+        }
+    }
+    if positional.len() != 3u64 {
+        fail Failure { message: "usage: biodome-forward [--managed] SOCKET_PATH GUEST_PORT HOST_PORT" }
+    }
+    let socket_path = positional[0].clone()
+    validate_socket_path(socket_path)?
+    let guest_port = parse_port_number(positional[1], "guest port")?
+    let host_port = parse_port_number(positional[2], "host port")?
+    if guest_port < 1u64 || guest_port > 65535u64 {
+        fail Failure { message: "guest port must be in 1..65535" }
+    }
+    if guest_port == 5000u64 || guest_port == 5001u64 || guest_port == 5002u64 {
+        fail Failure { message: "guest port 5000-5002 is reserved for the guest control/egress services" }
+    }
+    if host_port != 0u64 && (host_port < 1024u64 || host_port > 65535u64) {
+        fail Failure { message: "host port must be 0 or in 1024..65535" }
+    }
+    let ready_path = if managed {
+        match std.sys.Env.var("BIODOME_FORWARD_READY_FILE") {
+            .Some(v) => v,
+            .None => "".clone(),
+        }
+    } else {
+        "".clone()
+    }
+    let bind = if managed {
+        match std.sys.Env.var("BIODOME_FORWARD_BIND") {
+            .Some(v) => v,
+            .None => "".clone(),
+        }
+    } else {
+        "".clone()
+    }
+    let bind_text = if bind.len() == 0u64 { "127.0.0.1" } else { bind }
+
+    let pinned = pin_socket(socket_path)?
+    let listener = listen_bound(host_port, bind_text)?
+    if !configure_ingress(pinned, guest_port) {
+        close_fd(listener.fd)
+        close_fd(pinned.fd)
+        fail Failure { message: "guest agent configure failed for ingress port ${guest_port}" }
+    }
+    if !vm_alive(socket_path, pinned) {
+        close_fd(listener.fd)
+        close_fd(pinned.fd)
+        fail Failure { message: "vsock socket changed during setup" }
+    }
+    if !write_ready_mapping(ready_path, guest_port, listener.port, bind_text) {
+        close_fd(listener.fd)
+        close_fd(pinned.fd)
+        fail Failure { message: "cannot publish ready mapping: ${ready_path}" }
+    }
+
+    let soft = std.os.nofile_soft_limit()
+    let available_fds = if soft > 64u64 { soft - 32u64 } else { 32u64 }
+    let by_fds = available_fds / 2u64
+    let max_conns = if by_fds < MAX_CONNS_HARD { by_fds } else { MAX_CONNS_HARD }
+    let max_conns = if max_conns < 1u64 { 1u64 } else { max_conns }
+    std.sys.Stdio.eprintln("biodome-forward ready ${bind_text}:${listener.port} guest:${guest_port}")
+    relay_loop(socket_path, guest_port, pinned, listener.fd, max_conns)
+}
+
+pub fn main() -> u8 needs {
+    std.os.Libc,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Process,
+} {
+    std.sys.Process.ignore_sigpipe()
+    let args = std.os.args()
+    provide { std.Unsafe, Posix } {
+        let code: u8 = try {
+            run(args)?
+        } catch {
+            Failure { message } => {
+                std.sys.Stdio.eprintln("error: ${message}")
+                1u8
+            },
+        }
+        code
+    }
+}

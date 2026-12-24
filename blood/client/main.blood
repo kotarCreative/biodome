@@ -1,0 +1,2278 @@
+// Native Blood 0.0.19 host RPC client for the Biodome Firecracker guest agent.
+//
+// The guest agent speaks newline-delimited JSON over virtio-vsock, exposed on
+// the host as a Firecracker Unix-domain socket proxy. Dialing the proxy uses
+// the Firecracker handshake: send "CONNECT 5000\n" and read one line starting
+// with "OK ". Every RPC is one JSON request line and one JSON response line.
+// Binary fields (stdout, stderr, tar) are standard base64 strings.
+
+namespace client
+
+const AGENT_PORT: str = "5000"
+const DEFAULT_EXEC_TIMEOUT_MS: u64 = 1800000
+const DEFAULT_PING_TIMEOUT_MS: u64 = 5000
+const DEFAULT_READY_TIMEOUT_MS: u64 = 10000
+const DEFAULT_READY_INTERVAL_MS: u64 = 3
+const DEFAULT_RPC_TIMEOUT_MS: u64 = 300000
+const MAX_RESPONSE_LINE_BYTES: u64 = 134217728
+const MAX_HANDSHAKE_LINE_BYTES: u64 = 65536
+const MAX_TAR_BYTES: u64 = 67108864
+const MAX_TAR_B64_BYTES: u64 = 100000000
+const MAX_TAR_RECORDS: u64 = 100000
+const MAX_TAR_ENTRIES: u64 = 100000
+const MAX_TAR_PATH_BYTES: u64 = 4096
+const MAX_TAR_LINK_BYTES: u64 = 4096
+const MAX_PAX_BYTES: u64 = 1048576
+const POLLNVAL: i16 = 32
+
+struct Failure {
+    message: str
+}
+
+struct EnvVar {
+    key: str
+    value: str
+}
+
+struct HostEnvRef {
+    key: str
+    source: str
+}
+
+struct ExecOptions {
+    cwd: str
+    user: str
+    env: Vec<EnvVar>
+    env_from_host: Vec<HostEnvRef>
+    timeout_ms: u64
+}
+
+struct ExcludePattern {
+    segments: Vec<str>
+    dir_only: bool
+    has_slash: bool
+}
+
+struct Response {
+    id: i64
+    exit: i64
+    err: str
+    stdout: str
+    stderr: str
+    tar: str
+}
+
+fn errno_text(code: i32) -> str {
+    std.os.Errno { code: code }.message()
+}
+
+fn fail_io(what: str, err: std.sys.IoError) -> Failure {
+    Failure { message: "${what}: ${err.kind.message()} (${err.path})" }
+}
+
+fn clamp_timeout_ms(ms: u64) -> u64 {
+    if ms > 1_000_000_000u64 {
+        1_000_000_000u64
+    } else {
+        ms
+    }
+}
+
+fn ms_to_ns(ms: u64) -> u64 {
+    clamp_timeout_ms(ms) * 1_000_000u64
+}
+
+fn remaining_ms(deadline_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns {
+        return 0u64
+    }
+    let rem = deadline_ns - now
+    (rem + 999_999u64) / 1_000_000u64
+}
+
+fn wait_readable(fd: std.os.Fd, deadline_ns: u64, what: str) -> () needs { std.os.Libc, std.sys.Clock } fails { Failure } {
+    loop {
+        let ms = remaining_ms(deadline_ns)
+        if ms == 0u64 {
+            fail Failure { message: "${what}: timed out waiting for guest response" }
+        }
+        let wait_ms: i32 = if ms > 2_147_483_647u64 {
+            2_147_483_647i32
+        } else {
+            ms.to_i32()
+        }
+        let batch = std.os.poll_batch(fd.borrow().raw_fd(), std.os.POLLIN)
+        let ready = try {
+            std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), wait_ms)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR {
+                    -1
+                } else {
+                    fail Failure { message: "${what}: poll: ${errno_text(code)}" }
+                }
+            },
+        }
+        if ready > 0 {
+            if (batch.items[0].revents & POLLNVAL) != 0 {
+                fail Failure { message: "${what}: invalid socket descriptor" }
+            }
+            return
+        }
+    }
+}
+
+fn read_line(fd: std.os.Fd, timeout_ms: u64, max_bytes: u64, what: str) -> std.bytes.Bytes needs { std.os.Libc, std.sys.Clock } fails { Failure } {
+    let deadline = std.sys.Clock.now() + ms_to_ns(timeout_ms)
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let chunk: [u8; 8192] = [0u8; 8192]
+    while true {
+        wait_readable(fd, deadline, what)?
+        let got: u64 = loop {
+            let outcome: Option<u64> = try {
+                .Some(std.os.read(fd, mut chunk)?)
+            } catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EINTR {
+                        .None
+                    } else {
+                        fail Failure { message: "${what}: read: ${errno_text(code)}" }
+                    }
+                },
+            }
+            if outcome is .Some(n) {
+                break n
+            }
+        }
+        if got == 0u64 {
+            fail Failure { message: "${what}: guest closed connection before response" }
+        }
+        if got > max_bytes {
+            fail Failure { message: "${what}: guest response exceeds ${max_bytes}-byte limit" }
+        }
+        if out.len() > max_bytes - got {
+            fail Failure { message: "${what}: guest response exceeds ${max_bytes}-byte limit" }
+        }
+        let start = out.len()
+        out.push_bytes(chunk[0..got])
+        let view = out.view_of()
+        let nl = view.find_byte(start, view.len(), '\n')
+        if nl < out.len() {
+            out.resize(nl, 0u8)
+            if out.len() > 0u64 && out.view_of()[out.len() - 1u64] == '\r' {
+                out.resize(out.len() - 1u64, 0u8)
+            }
+            return out
+        }
+    }
+    fail Failure { message: "${what}: unreachable" }
+}
+
+fn write_all_fd(fd: std.os.Fd, data: [u8], what: str) -> () needs { std.os.Libc } fails { Failure } {
+    try {
+        std.os.send_all(fd, data)?
+    } catch {
+        std.os.Errno { code } => {
+            fail Failure { message: "${what}: write: ${errno_text(code)}" }
+        },
+    }
+}
+
+fn parse_response(raw: std.bytes.Bytes, what: str) -> Response fails { Failure } {
+    let bytes = raw.view_of()
+    let cur = std.json.Cursor.new(bytes)
+    let parsed = try {
+        let id: i64 = cur.i64_or("id", 0i64)?
+        let exit_code: i64 = cur.i64_or("exit", 0i64)?
+        let err: str = cur.str_or("err", "")?
+        let stdout: str = cur.str_or("stdout", "")?
+        let stderr: str = cur.str_or("stderr", "")?
+        let tar: str = cur.str_or("tar", "")?
+        Response { id: id, exit: exit_code, err: err, stdout: stdout, stderr: stderr, tar: tar }
+    } catch {
+        std.json.Bad { .. } => {
+            fail Failure { message: "${what}: malformed guest response" }
+        },
+    }
+    parsed
+}
+
+fn rpc(path: str, request: std.bytes.Bytes, timeout_ms: u64, what: str) -> Response needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Failure } {
+    let fd: std.os.Fd = try {
+        std.os.unix_connect(path)?
+    } catch {
+        std.os.Errno { code } => {
+            fail Failure { message: "${what}: cannot connect to $path: ${errno_text(code)}" }
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+
+    write_all_fd(fd, "CONNECT ${AGENT_PORT}\n", what)?
+    let hello = read_line(fd, 2000u64, MAX_HANDSHAKE_LINE_BYTES, what)?
+    let hello_text = try {
+        hello.to_str()?
+    } catch {
+        std.Malformed { .. } => {
+            fail Failure { message: "${what}: malformed vsock handshake" }
+        },
+    }
+    if !hello_text.starts_with("OK ") {
+        fail Failure { message: "${what}: vsock handshake rejected: ${hello_text.trim()}" }
+    }
+
+    write_all_fd(fd, request.view_of(), what)?
+    let line = read_line(fd, clamp_timeout_ms(timeout_ms), MAX_RESPONSE_LINE_BYTES, what)?
+    parse_response(line, what)?
+}
+
+// ------------------------------------------------------------------ JSON writers
+
+fn push_json_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            push_hex_byte(mut out, (b >> 4u8) & 15u8)
+            push_hex_byte(mut out, b & 15u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_byte('"')
+}
+
+fn push_hex_byte(mut out: std.bytes.Bytes, d: u8) {
+    if d < 10u8 {
+        out.push_byte('0' + d)
+    } else {
+        out.push_byte('a' + d - 10u8)
+    }
+}
+
+fn push_json_string_array(mut out: std.bytes.Bytes, items: Vec<str>) {
+    out.push_byte('[')
+    let first = true
+    for item in items {
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        push_json_string(mut out, item)
+    }
+    out.push_byte(']')
+}
+
+fn push_json_env(mut out: std.bytes.Bytes, env: Vec<EnvVar>) {
+    out.push_byte('{')
+    let first = true
+    for kv in env {
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        push_json_string(mut out, kv.key)
+        out.push_byte(':')
+        push_json_string(mut out, kv.value)
+    }
+    out.push_byte('}')
+}
+
+fn resolve_exec_env(env: Vec<EnvVar>, host_refs: Vec<HostEnvRef>) -> Vec<EnvVar> needs { std.sys.Env } fails { Failure } {
+    let resolved = Vec.new<EnvVar>()
+    for kv in env {
+        resolved.push(EnvVar { key: kv.key.clone(), value: kv.value.clone() })
+    }
+    for ref in host_refs {
+        let value = match std.sys.Env.var(ref.source) {
+            .Some(v) => v,
+            .None => fail Failure { message: "environment variable '${ref.source}' is not set on the host" },
+        }
+        if value.len() == 0u64 {
+            fail Failure { message: "environment variable '${ref.source}' is empty on the host" }
+        }
+        resolved.push(EnvVar { key: ref.key.clone(), value: value })
+    }
+    resolved
+}
+
+fn build_exec_request(argv: Vec<str>, opts: ExecOptions) -> std.bytes.Bytes needs { std.sys.Env } fails { Failure } {
+    let resolved_env = resolve_exec_env(opts.env, opts.env_from_host)?
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    // Match the Go host client: "op" is omitted for exec (the guest default).
+    out.push_str("{\"id\":1,\"cmd\":")
+    push_json_string_array(mut out, argv)
+    out.push_str(",\"timeout_ms\":")
+    out.push_u64(opts.timeout_ms)
+    if opts.cwd.len() > 0u64 {
+        out.push_str(",\"cwd\":")
+        push_json_string(mut out, opts.cwd)
+    }
+    if opts.user.len() > 0u64 {
+        out.push_str(",\"user\":")
+        push_json_string(mut out, opts.user)
+    }
+    if resolved_env.len() > 0u64 {
+        out.push_str(",\"env\":")
+        push_json_env(mut out, resolved_env)
+    }
+    out.push_str("}\n")
+    out
+}
+
+fn build_put_request(dest: str, chown: str, uid: Option<u64>, gid: Option<u64>, tar_b64: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256u64 + tar_b64.len())
+    out.push_str("{\"id\":1,\"op\":\"put\",\"dest\":")
+    push_json_string(mut out, dest)
+    if chown.len() > 0u64 {
+        out.push_str(",\"chown\":")
+        push_json_string(mut out, chown)
+    }
+    match uid {
+        .Some(v) => {
+            out.push_str(",\"uid\":")
+            out.push_u64(v)
+        },
+        .None => {},
+    }
+    match gid {
+        .Some(v) => {
+            out.push_str(",\"gid\":")
+            out.push_u64(v)
+        },
+        .None => {},
+    }
+    out.push_str(",\"tar\":")
+    push_json_string(mut out, tar_b64)
+    out.push_str("}\n")
+    out
+}
+
+fn build_get_request(cwd: str, paths: Vec<str>, uid: Option<u64>, gid: Option<u64>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"id\":1,\"op\":\"get\",\"cwd\":")
+    push_json_string(mut out, cwd)
+    out.push_str(",\"paths\":")
+    push_json_string_array(mut out, paths)
+    match uid {
+        .Some(v) => {
+            out.push_str(",\"uid\":")
+            out.push_u64(v)
+        },
+        .None => {},
+    }
+    match gid {
+        .Some(v) => {
+            out.push_str(",\"gid\":")
+            out.push_u64(v)
+        },
+        .None => {},
+    }
+    out.push_str("}\n")
+    out
+}
+
+fn build_probe_request(port: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_str("{\"id\":1,\"op\":\"probe\",\"port\":")
+    out.push_u64(port)
+    out.push_str("}\n")
+    out
+}
+
+// ------------------------------------------------------------------ tar support
+
+fn join_path(base: str, rel: str) -> str {
+    if rel.len() == 0u64 {
+        base.clone()
+    } else if base.ends_with("/") {
+        "${base}${rel}"
+    } else {
+        "${base}/${rel}"
+    }
+}
+
+fn tar_put_str(mut hdr: [u8; 512], off: u64, max_len: u64, s: str) -> () {
+    let n = if s.len() > max_len { max_len } else { s.len() }
+    let i: u64 = 0u64
+    while i < n {
+        hdr[off + i] = s.byte(i)
+        i += 1u64
+    }
+}
+
+fn tar_put_octal(mut hdr: [u8; 512], off: u64, width: u64, value: u64) -> () {
+    let i: u64 = 0u64
+    while i < width {
+        hdr[off + i] = 0x30u8
+        i += 1u64
+    }
+    hdr[off + width - 1u64] = 0u8
+    let v = value
+    let pos = width - 1u64
+    while v > 0u64 && pos > 0u64 {
+        pos -= 1u64
+        hdr[off + pos] = 0x30u8 + (v % 8u64).to_u8()
+        v = v / 8u64
+    }
+}
+
+fn tar_make_header(name: str, mode: u64, size: u64, typeflag: u8, linkname: str, mtime: u64) -> [u8; 512] {
+    let hdr: [u8; 512] = [0u8; 512]
+    tar_put_str(mut hdr, 0u64, 100u64, name)
+    tar_put_octal(mut hdr, 100u64, 8u64, mode)
+    tar_put_octal(mut hdr, 108u64, 8u64, 0u64)
+    tar_put_octal(mut hdr, 116u64, 8u64, 0u64)
+    tar_put_octal(mut hdr, 124u64, 12u64, size)
+    tar_put_octal(mut hdr, 136u64, 12u64, mtime)
+    hdr[148u64] = 0x20u8
+    let j: u64 = 149u64
+    while j < 156u64 {
+        hdr[j] = 0x20u8
+        j += 1u64
+    }
+    hdr[156u64] = typeflag
+    tar_put_str(mut hdr, 157u64, 100u64, linkname)
+    tar_put_str(mut hdr, 257u64, 6u64, "ustar")
+    hdr[263u64] = 0x30u8
+    hdr[264u64] = 0x30u8
+    tar_put_str(mut hdr, 265u64, 32u64, "root")
+    tar_put_str(mut hdr, 297u64, 32u64, "root")
+    tar_put_octal(mut hdr, 329u64, 8u64, 0u64)
+    tar_put_octal(mut hdr, 337u64, 8u64, 0u64)
+
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 512u64 {
+        if i >= 148u64 && i < 156u64 {
+            sum = sum + 32u64
+        } else {
+            sum = sum + hdr[i].to_u64()
+        }
+        i += 1u64
+    }
+    // Checksum field: six octal digits, NUL, space (offsets 148..156).
+    let k: u64 = 0u64
+    while k < 6u64 {
+        hdr[153u64 - k] = 0x30u8 + (sum % 8u64).to_u8()
+        sum = sum / 8u64
+        k += 1u64
+    }
+    hdr[154u64] = 0u8
+    hdr[155u64] = 0x20u8
+    hdr
+}
+
+fn tar_emit(mut out: std.bytes.Bytes, hdr: [u8; 512]) {
+    out.push_bytes(hdr)
+}
+
+fn tar_pad(mut out: std.bytes.Bytes, size: u64) {
+    let rem = size % 512u64
+    if rem != 0u64 {
+        let pad = 512u64 - rem
+        let i: u64 = 0u64
+        while i < pad {
+            out.push_byte(0u8)
+            i += 1u64
+        }
+    }
+}
+
+fn tar_write_long(mut out: std.bytes.Bytes, text: str, typeflag: u8) {
+    let size = text.len() + 1u64
+    let hdr = tar_make_header("././@LongLink", 0o644u64, size, typeflag, "", 0u64)
+    tar_emit(mut out, hdr)
+    out.push_str(text)
+    out.push_byte(0u8)
+    tar_pad(mut out, size)
+}
+
+fn tar_write_header(mut out: std.bytes.Bytes, name: str, mode: u64, size: u64, typeflag: u8, linkname: str, mtime: u64) {
+    if name.len() > 100u64 {
+        tar_write_long(mut out, name, 'L')
+    }
+    if linkname.len() > 100u64 {
+        tar_write_long(mut out, linkname, 'K')
+    }
+    let hdr = tar_make_header(name, mode, size, typeflag, linkname, mtime)
+    tar_emit(mut out, hdr)
+}
+
+fn bracket_char(pat: str, at: u64) -> (u8, u64) fails { Failure } {
+    if at >= pat.len() {
+        fail Failure { message: "invalid --exclude pattern: malformed character class" }
+    }
+    let b = pat.byte(at)
+    if b == '-' || b == ']' {
+        fail Failure { message: "invalid --exclude pattern: malformed character class" }
+    }
+    if b == '\\' {
+        if at + 1u64 >= pat.len() {
+            fail Failure { message: "invalid --exclude pattern: trailing escape" }
+        }
+        return (pat.byte(at + 1u64), at + 2u64)
+    }
+    (b, at + 1u64)
+}
+
+fn validate_glob_segment(seg: str) -> () fails { Failure } {
+    let i: u64 = 0u64
+    while i < seg.len() {
+        let b = seg.byte(i)
+        if b == '\\' {
+            if i + 1u64 >= seg.len() {
+                fail Failure { message: "invalid --exclude pattern: trailing escape" }
+            }
+            i += 2u64
+        } else if b == '[' {
+            i += 1u64
+            if i < seg.len() && seg.byte(i) == '^' {
+                i += 1u64
+            }
+            let ranges: u64 = 0u64
+            loop {
+                if i < seg.len() && seg.byte(i) == ']' && ranges > 0u64 {
+                    i += 1u64
+                    break
+                }
+                let lo = bracket_char(seg, i)?
+                i = lo.1
+                if i < seg.len() && seg.byte(i) == '-' {
+                    let hi = bracket_char(seg, i + 1u64)?
+                    i = hi.1
+                }
+                ranges += 1u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+fn validate_exclude_pattern(raw: str) -> ExcludePattern fails { Failure } {
+    if raw.len() == 0u64 {
+        fail Failure { message: "--exclude requires a non-empty pattern" }
+    }
+    let ni: u64 = 0u64
+    while ni < raw.len() {
+        if raw.byte(ni) == 0u8 {
+            fail Failure { message: "invalid --exclude pattern: contains NUL" }
+        }
+        ni += 1u64
+    }
+    if raw.byte(0u64) == '/' {
+        fail Failure { message: "invalid --exclude pattern: absolute path '$raw'" }
+    }
+    // Reject any raw '..' segment before normalization, matching Go's
+    // parser even when path.Clean would otherwise collapse it.
+    for raw_seg in raw.split("/") {
+        if raw_seg == ".." {
+            fail Failure { message: "invalid --exclude pattern: parent component in '$raw'" }
+        }
+    }
+    let dir_only = raw.ends_with("/")
+    let segments: Vec<str> = Vec.new<str>()
+    // path.Clean equivalent for a relative pattern without '..': collapse
+    // duplicate slashes and discard '.' segments (for example "logs/./keep.txt"
+    // and "a//b").
+    for seg in raw.split("/") {
+        if seg.len() == 0u64 || seg == "." {
+            continue
+        }
+        validate_glob_segment(seg)?
+        segments.push(seg.clone())
+    }
+    if segments.len() == 0u64 {
+        fail Failure { message: "invalid --exclude pattern: empty or '.' pattern" }
+    }
+    let has_slash = segments.len() > 1u64
+    ExcludePattern { segments: segments, dir_only: dir_only, has_slash: has_slash }
+}
+
+fn match_bracket(pat: str, at: u64, ch: u8) -> (bool, u64) {
+    let i = at + 1u64
+    let neg = false
+    if i < pat.len() && pat.byte(i) == '^' {
+        neg = true
+        i += 1u64
+    }
+    let matched = false
+    let ranges: u64 = 0u64
+    while i < pat.len() {
+        if pat.byte(i) == ']' && ranges > 0u64 {
+            i += 1u64
+            break
+        }
+        let lo = parse_bracket_char(pat, i)
+        i = lo.1
+        let hi = lo.0
+        if i < pat.len() && pat.byte(i) == '-' {
+            let hi_pair = parse_bracket_char(pat, i + 1u64)
+            hi = hi_pair.0
+            i = hi_pair.1
+        }
+        if ch >= lo.0 && ch <= hi {
+            matched = true
+        }
+        ranges += 1u64
+    }
+    let result = if neg { !matched } else { matched }
+    (result, i)
+}
+
+fn parse_bracket_char(pat: str, at: u64) -> (u8, u64) {
+    if at < pat.len() && pat.byte(at) == '\\' && at + 1u64 < pat.len() {
+        return (pat.byte(at + 1u64), at + 2u64)
+    }
+    if at < pat.len() {
+        return (pat.byte(at), at + 1u64)
+    }
+    (0u8, at)
+}
+
+fn match_glob_token(pat: str, at: u64, ch: u8) -> (bool, u64) {
+    let b = pat.byte(at)
+    if b == '?' {
+        return (true, at + 1u64)
+    }
+    if b == '[' {
+        return match_bracket(pat, at, ch)
+    }
+    if b == '\\' && at + 1u64 < pat.len() {
+        return (pat.byte(at + 1u64) == ch, at + 2u64)
+    }
+    (b == ch, at + 1u64)
+}
+
+fn match_glob_segment(pat: str, name: str) -> bool {
+    let p: u64 = 0u64
+    let t: u64 = 0u64
+    let star: i64 = -1i64
+    let mark: u64 = 0u64
+    while t < name.len() {
+        if p < pat.len() && pat.byte(p) == '*' {
+            star = p.to_i64()
+            mark = t
+            p += 1u64
+        } else if p < pat.len() {
+            let tok = match_glob_token(pat, p, name.byte(t))
+            if tok.0 {
+                p = tok.1
+                t += 1u64
+            } else if star >= 0i64 {
+                let sp = star.to_u64()
+                mark += 1u64
+                t = mark
+                p = sp + 1u64
+            } else {
+                return false
+            }
+        } else if star >= 0i64 {
+            let sp = star.to_u64()
+            mark += 1u64
+            t = mark
+            p = sp + 1u64
+        } else {
+            return false
+        }
+    }
+    while p < pat.len() && pat.byte(p) == '*' {
+        p += 1u64
+    }
+    p == pat.len()
+}
+
+fn exclude_matches(pat: ExcludePattern, rel: str, is_dir: bool) -> bool {
+    if pat.dir_only && !is_dir {
+        return false
+    }
+    let rel_parts = rel.split("/")
+    if !pat.has_slash {
+        if rel_parts.len() == 0u64 {
+            return false
+        }
+        let leaf = rel_parts[rel_parts.len() - 1u64]
+        if pat.segments.len() != 1u64 {
+            return false
+        }
+        return match_glob_segment(pat.segments[0], leaf)
+    }
+    let pcount = pat.segments.len()
+    let qcount = rel_parts.len()
+    let cols = qcount + 1u64
+    let total = (pcount + 1u64) * cols
+    let dp: Vec<bool> = Vec.with_capacity(total)
+    let init: u64 = 0u64
+    while init < total {
+        dp.push(false)
+        init += 1u64
+    }
+    dp[0u64] = true
+    let i: u64 = 0u64
+    while i <= pcount {
+        let j: u64 = 0u64
+        while j <= qcount {
+            if dp[i * cols + j] {
+                if i < pcount {
+                    if pat.segments[i] == "**" {
+                        dp[(i + 1u64) * cols + j] = true
+                        if j < qcount {
+                            dp[i * cols + (j + 1u64)] = true
+                        }
+                    } else if j < qcount {
+                        if match_glob_segment(pat.segments[i], rel_parts[j]) {
+                            dp[(i + 1u64) * cols + (j + 1u64)] = true
+                        }
+                    }
+                }
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    dp[pcount * cols + qcount]
+}
+
+fn entry_excluded(excludes: Vec<ExcludePattern>, rel: str, is_dir: bool) -> bool {
+    for pat in excludes {
+        if exclude_matches(pat, rel, is_dir) {
+            return true
+        }
+    }
+    false
+}
+
+fn build_tar_dir(root: str, excludes: Vec<ExcludePattern>) -> std.bytes.Bytes needs { std.sys.Fs } fails { Failure } {
+    let root_stat = try {
+        std.sys.Fs.stat(root)?
+    } catch {
+        std.sys.IoError { kind, path } => fail Failure { message: "push: stat $path: ${kind.message()}" },
+    }
+    if !(root_stat.kind is std.sys.FileKind.Dir) {
+        fail Failure { message: "push: '$root' is not a directory" }
+    }
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let dirs: Vec<str> = Vec.new<str>()
+    dirs.push("".clone())
+    let idx: u64 = 0u64
+    while idx < dirs.len() {
+        let rel = dirs[idx].clone()
+        idx += 1u64
+        let abs_dir = if rel.len() == 0u64 { root.clone() } else { join_path(root, rel) }
+        let entries = try {
+            std.sys.Fs.list(abs_dir)?
+        } catch {
+            std.sys.IoError { kind, path } => fail Failure { message: "push: list $path: ${kind.message()}" },
+        }
+        for entry in entries {
+            let child_rel = if rel.len() == 0u64 {
+                entry.name.clone()
+            } else {
+                "${rel}/${entry.name}"
+            }
+            let abs = join_path(root, child_rel)
+            let st = try {
+                std.sys.Fs.stat(abs)?
+            } catch {
+                std.sys.IoError { kind, path } => fail Failure { message: "push: stat $path: ${kind.message()}" },
+            }
+            let is_dir = st.kind is std.sys.FileKind.Dir
+            if !entry_excluded(excludes, child_rel, is_dir) {
+                let default_mode: u64 = if is_dir { 0o755u64 } else { 0o644u64 }
+                let mode: u64 = if st.mode != 0u16 {
+                    (st.mode & 0o777u16).to_u64()
+                } else {
+                    default_mode
+                }
+                let mtime: u64 = if st.modified.ns > 0i64 {
+                    (st.modified.ns / 1_000_000_000i64).to_u64()
+                } else {
+                    0u64
+                }
+                if is_dir {
+                    tar_write_header(mut out, "${child_rel}/", mode, 0u64, '5', "", mtime)
+                    dirs.push(child_rel.clone())
+                } else if st.kind is std.sys.FileKind.File {
+                    let data = try {
+                        std.sys.Fs.read(abs)?
+                    } catch {
+                        std.sys.IoError { kind, path } => fail Failure { message: "push: read $path: ${kind.message()}" },
+                    }
+                    let size = data.len()
+                    tar_write_header(mut out, child_rel, mode, size, '0', "", mtime)
+                    out.push_bytes(data)
+                    tar_pad(mut out, size)
+                } else if st.kind is std.sys.FileKind.Symlink {
+                    let target = try {
+                        std.sys.Fs.read_link(abs)?
+                    } catch {
+                        std.sys.IoError { kind, path } => fail Failure { message: "push: readlink $path: ${kind.message()}" },
+                    }
+                    tar_write_header(mut out, child_rel, 0o777u64, 0u64, '2', target, mtime)
+                }
+            }
+        }
+    }
+    let i: u64 = 0u64
+    while i < 1024u64 {
+        out.push_byte(0u8)
+        i += 1u64
+    }
+    out
+}
+
+fn tar_field_str(data: [u8], at: u64, max_len: u64) -> str fails { Failure } {
+    let out = std.bytes.Bytes.with_capacity(max_len)
+    let i: u64 = 0u64
+    while i < max_len && at + i < data.len() && data[at + i] != 0u8 {
+        out.push_byte(data[at + i])
+        i += 1u64
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => fail Failure { message: "pull: tar header contains invalid UTF-8" },
+    }
+}
+
+fn tar_parse_octal(data: [u8], at: u64, width: u64) -> u64 fails { Failure } {
+    if at + width > data.len() {
+        fail Failure { message: "pull: truncated tar header" }
+    }
+    let value: u64 = 0u64
+    let started = false
+    let i: u64 = 0u64
+    while i < width {
+        let b = data[at + i]
+        if b >= '0' && b <= '7' {
+            value = value * 8u64 + (b - '0').to_u64()
+            started = true
+        } else if b == 0u8 || b == ' ' {
+            if started {
+                return value
+            }
+        } else {
+            fail Failure { message: "pull: malformed tar number field" }
+        }
+        i += 1u64
+    }
+    if started {
+        value
+    } else {
+        0u64
+    }
+}
+
+fn parent_dir(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == '/' {
+            if i == 0u64 {
+                return "/".clone()
+            }
+            return path[0..i].clone()
+        }
+    }
+    ".".clone()
+}
+
+fn clean_tar_rel(name: str) -> str fails { Failure } {
+    if name.len() == 0u64 {
+        fail Failure { message: "pull: empty tar entry name" }
+    }
+    if name.len() > MAX_TAR_PATH_BYTES {
+        fail Failure { message: "pull: tar entry path exceeds ${MAX_TAR_PATH_BYTES} bytes" }
+    }
+    let i: u64 = 0u64
+    while i < name.len() {
+        if name.byte(i) == 0u8 {
+            fail Failure { message: "pull: tar entry name contains NUL" }
+        }
+        i += 1u64
+    }
+    if name.byte(0u64) == '/' {
+        fail Failure { message: "pull: rejecting absolute tar entry path '$name'" }
+    }
+    let parts = name.split("/")
+    let kept: Vec<str> = Vec.new<str>()
+    for part in parts {
+        if part.len() > 0u64 && part != "." {
+            if part == ".." {
+                fail Failure { message: "pull: rejecting parent path in tar entry '$name'" }
+            }
+            kept.push(part.clone())
+        }
+    }
+    std.text.join(kept, "/")
+}
+
+fn validate_symlink_target(rel: str, target: str) fails { Failure } {
+    if target.len() == 0u64 {
+        fail Failure { message: "pull: rejecting empty symlink target for '$rel'" }
+    }
+    if target.len() > MAX_TAR_LINK_BYTES {
+        fail Failure { message: "pull: symlink target exceeds ${MAX_TAR_LINK_BYTES} bytes" }
+    }
+    let i: u64 = 0u64
+    while i < target.len() {
+        if target.byte(i) == 0u8 {
+            fail Failure { message: "pull: symlink target contains NUL" }
+        }
+        i += 1u64
+    }
+    if target.byte(0u64) == '/' {
+        fail Failure { message: "pull: rejecting absolute symlink target '$target' for '$rel'" }
+    }
+    let rel_parts = rel.split("/")
+    let depth: u64 = if rel_parts.len() > 0u64 { rel_parts.len() - 1u64 } else { 0u64 }
+    let target_parts = target.split("/")
+    let has_component = false
+    for part in target_parts {
+        if part.len() > 0u64 && part != "." {
+            if part == ".." {
+                if depth == 0u64 {
+                    fail Failure { message: "pull: symlink '$rel' escapes archive root (target '$target')" }
+                }
+                depth -= 1u64
+            } else {
+                has_component = true
+                depth += 1u64
+            }
+        }
+    }
+    if !has_component {
+        fail Failure { message: "pull: rejecting unsafe symlink target '$target' for '$rel'" }
+    }
+}
+
+fn lstat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Failure } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { kind, path } => fail Failure { message: "pull: stat $path: ${kind.message()}" },
+    }
+    if !exists {
+        return .None
+    }
+    let st = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind, path } => fail Failure { message: "pull: stat $path: ${kind.message()}" },
+    }
+    .Some(st)
+}
+
+fn ensure_safe_dir_path(path: str, create: bool, what: str) -> () needs { std.sys.Fs } fails { Failure } {
+    if path.len() == 0u64 || path == "." {
+        return
+    }
+    let absolute = path.byte(0u64) == '/'
+    let parts = path.split("/")
+    let prefix = if absolute { "/".clone() } else { "".clone() }
+    for part in parts {
+        if part.len() > 0u64 && part != "." {
+            if part == ".." {
+                fail Failure { message: "${what}: rejecting parent path component" }
+            }
+            if prefix.len() == 0u64 {
+                prefix = part.clone()
+            } else if prefix == "/" {
+                prefix = "/${part}"
+            } else {
+                prefix = "${prefix}/${part}"
+            }
+            let st = lstat_opt(prefix)?
+            if st is .Some(s) {
+                if !(s.kind is std.sys.FileKind.Dir) {
+                    fail Failure { message: "${what}: '$prefix' is not a directory (symlinks and non-directories are rejected)" }
+                }
+            } else if create {
+                try {
+                    std.sys.Fs.create_dir(prefix)?
+                } catch {
+                    std.sys.IoError { kind, path } => fail Failure { message: "${what}: mkdir $path: ${kind.message()}" },
+                }
+            }
+        }
+    }
+}
+
+fn check_dest_entry(dest: str, rel: str, src_kind: std.sys.FileKind) -> () needs { std.sys.Fs } fails { Failure } {
+    let parts = rel.split("/")
+    let prefix = dest.clone()
+    let idx: u64 = 0u64
+    while idx < parts.len() {
+        let part = parts[idx]
+        prefix = join_path(prefix, part)
+        let st = lstat_opt(prefix)?
+        if idx + 1u64 < parts.len() {
+            if st is .Some(s) {
+                if !(s.kind is std.sys.FileKind.Dir) {
+                    fail Failure { message: "pull: destination path '$prefix' is not a directory (symlinks are rejected)" }
+                }
+            } else {
+                break
+            }
+        } else {
+            if st is .Some(s) {
+                if s.kind is std.sys.FileKind.Symlink {
+                    fail Failure { message: "pull: refusing to overwrite existing symlink '$prefix'" }
+                }
+                if src_kind is std.sys.FileKind.Dir {
+                    if !(s.kind is std.sys.FileKind.Dir) {
+                        fail Failure { message: "pull: refusing to overwrite non-directory '$prefix' with a directory" }
+                    }
+                } else if src_kind is std.sys.FileKind.File {
+                    if !(s.kind is std.sys.FileKind.File) {
+                        fail Failure { message: "pull: refusing to overwrite non-regular destination '$prefix'" }
+                    }
+                } else if src_kind is std.sys.FileKind.Symlink {
+                    fail Failure { message: "pull: refusing to overwrite existing path '$prefix' with a symlink" }
+                } else {
+                    fail Failure { message: "pull: unsupported staged entry type at '$prefix'" }
+                }
+            }
+        }
+        idx += 1u64
+    }
+}
+
+fn write_new_extracted_file(path: str, data: [u8], mode: u32) needs { std.sys.Fs } fails { Failure } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.CreateNew)?
+    } catch {
+        std.sys.IoError { kind, path } => fail Failure { message: "pull: create staging file $path: ${kind.message()}" },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.write_all(fd, data)?
+    } catch {
+        std.sys.IoError { kind, path } => fail Failure { message: "pull: write staging file $path: ${kind.message()}" },
+    }
+    if mode != 0u32 {
+        try {
+            std.sys.set_file_mode(fd, mode)?
+        } catch {
+            std.sys.IoError { kind, path } => fail Failure { message: "pull: chmod staging file $path: ${kind.message()}" },
+        }
+    }
+}
+
+fn safe_regular_file_in_staging(staging: str, rel: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let parts = rel.split("/")
+    let current = staging.clone()
+    let idx: u64 = 0u64
+    while idx < parts.len() {
+        current = join_path(current, parts[idx])
+        let st = lstat_opt(current)?
+        if idx + 1u64 < parts.len() {
+            if st is .Some(s) {
+                if !(s.kind is std.sys.FileKind.Dir) {
+                    fail Failure { message: "pull: hardlink source path '$rel' traverses a non-directory or symlink" }
+                }
+            } else {
+                fail Failure { message: "pull: hardlink source '$rel' is missing" }
+            }
+        } else {
+            if st is .Some(s) {
+                if !(s.kind is std.sys.FileKind.File) {
+                    fail Failure { message: "pull: hardlink source '$rel' is not a regular file" }
+                }
+            } else {
+                fail Failure { message: "pull: hardlink source '$rel' is missing" }
+            }
+        }
+        idx += 1u64
+    }
+    current
+}
+
+fn tar_slice_str(data: [u8], at: u64, len: u64) -> str fails { Failure } {
+    let out = std.bytes.Bytes.with_capacity(len)
+    out.push_bytes(data[at..(at + len)])
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => fail Failure { message: "pull: tar path contains invalid UTF-8" },
+    }
+}
+
+fn tar_parse_pax(data: [u8], at: u64, size: u64) -> (str, str) fails { Failure } {
+    let path = ""
+    let link = ""
+    let pos = at
+    let end = at + size
+    while pos < end {
+        let sp = pos
+        while sp < end && data[sp] != ' ' && data[sp] >= '0' && data[sp] <= '9' {
+            sp += 1u64
+        }
+        if sp == pos || sp >= end {
+            break
+        }
+        if sp - pos > 20u64 {
+            fail Failure { message: "pull: malformed PAX record length" }
+        }
+        let rec_len: u64 = 0u64
+        let k = pos
+        while k < sp {
+            rec_len = rec_len * 10u64 + (data[k] - '0').to_u64()
+            if rec_len > MAX_PAX_BYTES {
+                fail Failure { message: "pull: PAX record length exceeds limit" }
+            }
+            k += 1u64
+        }
+        if rec_len == 0u64 || rec_len > end - pos {
+            break
+        }
+        let rec_end = pos + rec_len
+        let eq = sp + 1u64
+        while eq < rec_end && data[eq] != '=' {
+            eq += 1u64
+        }
+        if eq < rec_end {
+            let key = tar_slice_str(data, sp + 1u64, eq - (sp + 1u64))?
+            let value_end = rec_end
+            if value_end > 0u64 && data[value_end - 1u64] == '\n' {
+                value_end -= 1u64
+            }
+            if value_end >= eq + 1u64 {
+                let value_len = value_end - (eq + 1u64)
+                if key == "path" {
+                    if value_len > MAX_TAR_PATH_BYTES {
+                        fail Failure { message: "pull: PAX path exceeds ${MAX_TAR_PATH_BYTES} bytes" }
+                    }
+                    path = tar_slice_str(data, eq + 1u64, value_len)?
+                } else if key == "linkpath" {
+                    if value_len > MAX_TAR_LINK_BYTES {
+                        fail Failure { message: "pull: PAX linkpath exceeds ${MAX_TAR_LINK_BYTES} bytes" }
+                    }
+                    link = tar_slice_str(data, eq + 1u64, value_len)?
+                }
+            }
+        }
+        pos = rec_end
+    }
+    (path, link)
+}
+
+fn extract_tar_to_staging(data: std.Vec<u8>, staging: str) needs { std.sys.Fs } fails { Failure } {
+    let bytes: [u8] = data
+    if bytes.len() > MAX_TAR_BYTES {
+        fail Failure { message: "pull: tar archive exceeds ${MAX_TAR_BYTES} bytes" }
+    }
+    let offset: u64 = 0u64
+    let records: u64 = 0u64
+    let next_name = ""
+    let next_link = ""
+    while offset + 512u64 <= bytes.len() {
+        let zero = true
+        let i: u64 = 0u64
+        while i < 512u64 {
+            if bytes[offset + i] != 0u8 {
+                zero = false
+                break
+            }
+            i += 1u64
+        }
+        if zero {
+            if next_name.len() > 0u64 || next_link.len() > 0u64 {
+                fail Failure { message: "pull: dangling tar metadata before end of archive" }
+            }
+            return
+        }
+        records += 1u64
+        if records > MAX_TAR_RECORDS {
+            fail Failure { message: "pull: tar archive exceeds ${MAX_TAR_RECORDS} records" }
+        }
+        let stored_checksum = tar_parse_octal(bytes, offset + 148u64, 8u64)?
+        let computed: u64 = 0u64
+        let j: u64 = 0u64
+        while j < 512u64 {
+            if j >= 148u64 && j < 156u64 {
+                computed = computed + 32u64
+            } else {
+                computed = computed + bytes[offset + j].to_u64()
+            }
+            j += 1u64
+        }
+        if stored_checksum != computed {
+            fail Failure { message: "pull: tar header checksum mismatch" }
+        }
+        let raw_name = tar_field_str(bytes, offset, 100u64)?
+        let raw_link = tar_field_str(bytes, offset + 157u64, 100u64)?
+        let mode_raw = tar_parse_octal(bytes, offset + 100u64, 8u64)?
+        let size = tar_parse_octal(bytes, offset + 124u64, 12u64)?
+        let typeflag = bytes[offset + 156u64]
+        let data_start = offset + 512u64
+        if size > MAX_TAR_BYTES {
+            fail Failure { message: "pull: tar entry size exceeds limit" }
+        }
+        if size > bytes.len() - data_start {
+            fail Failure { message: "pull: truncated tar entry data" }
+        }
+        let padded = ((size + 511u64) / 512u64) * 512u64
+        if padded > bytes.len() - data_start {
+            fail Failure { message: "pull: truncated tar entry padding" }
+        }
+        if typeflag == 'L' {
+            if size > MAX_TAR_PATH_BYTES + 1u64 {
+                fail Failure { message: "pull: GNU long name exceeds ${MAX_TAR_PATH_BYTES} bytes" }
+            }
+            next_name = tar_field_str(bytes, data_start, size)?
+            if next_name.len() > MAX_TAR_PATH_BYTES {
+                fail Failure { message: "pull: GNU long name exceeds ${MAX_TAR_PATH_BYTES} bytes" }
+            }
+            offset = data_start + padded
+        } else if typeflag == 'K' {
+            if size > MAX_TAR_LINK_BYTES + 1u64 {
+                fail Failure { message: "pull: GNU long link exceeds ${MAX_TAR_LINK_BYTES} bytes" }
+            }
+            next_link = tar_field_str(bytes, data_start, size)?
+            if next_link.len() > MAX_TAR_LINK_BYTES {
+                fail Failure { message: "pull: GNU long link exceeds ${MAX_TAR_LINK_BYTES} bytes" }
+            }
+            offset = data_start + padded
+        } else if typeflag == 'x' {
+            if size > MAX_PAX_BYTES {
+                fail Failure { message: "pull: PAX header exceeds limit" }
+            }
+            let pax = tar_parse_pax(bytes, data_start, size)?
+            if pax.0.len() > 0u64 {
+                next_name = pax.0
+            }
+            if pax.1.len() > 0u64 {
+                next_link = pax.1
+            }
+            offset = data_start + padded
+        } else if typeflag == 'g' {
+            if size > MAX_PAX_BYTES {
+                fail Failure { message: "pull: global PAX header exceeds limit" }
+            }
+            offset = data_start + padded
+        } else {
+            let name = if next_name.len() > 0u64 { next_name.clone() } else { raw_name }
+            let link = if next_link.len() > 0u64 { next_link.clone() } else { raw_link }
+            next_name = ""
+            next_link = ""
+            if name.len() > MAX_TAR_PATH_BYTES {
+                fail Failure { message: "pull: tar entry path exceeds ${MAX_TAR_PATH_BYTES} bytes" }
+            }
+            if link.len() > MAX_TAR_LINK_BYTES {
+                fail Failure { message: "pull: tar link exceeds ${MAX_TAR_LINK_BYTES} bytes" }
+            }
+            let rel = clean_tar_rel(name)?
+            let mode: u32 = if mode_raw == 0u64 { 0u32 } else { (mode_raw & 0o777u64).to_u32() }
+            if rel.len() == 0u64 {
+                if !(typeflag == '5') {
+                    fail Failure { message: "pull: empty tar entry name for non-directory" }
+                }
+            } else {
+                let target = join_path(staging, rel)
+                if typeflag == '5' {
+                    ensure_safe_dir_path(parent_dir(target), true, "pull staging")?
+                    let existing = lstat_opt(target)?
+                    if existing is .Some(s) {
+                        if !(s.kind is std.sys.FileKind.Dir) {
+                            fail Failure { message: "pull: tar directory conflicts with staged entry '$rel'" }
+                        }
+                    } else {
+                        try {
+                            std.sys.Fs.create_dir(target)?
+                        } catch {
+                            std.sys.IoError { kind, path } => fail Failure { message: "pull: mkdir staging $path: ${kind.message()}" },
+                        }
+                    }
+                } else if typeflag == '0' || typeflag == 0u8 {
+                    ensure_safe_dir_path(parent_dir(target), true, "pull staging")?
+                    write_new_extracted_file(target, bytes[data_start..(data_start + size)], mode)?
+                } else if typeflag == '2' {
+                    validate_symlink_target(rel, link)?
+                    ensure_safe_dir_path(parent_dir(target), true, "pull staging")?
+                    let existing = lstat_opt(target)?
+                    if existing is .Some(_) {
+                        fail Failure { message: "pull: tar symlink conflicts with staged entry '$rel'" }
+                    }
+                    try {
+                        std.sys.Fs.symlink(link, target)?
+                    } catch {
+                        std.sys.IoError { kind, path } => fail Failure { message: "pull: symlink staging $path: ${kind.message()}" },
+                    }
+                } else if typeflag == '1' {
+                    let link_rel = clean_tar_rel(link)?
+                    if link_rel.len() == 0u64 {
+                        fail Failure { message: "pull: empty hardlink target for '$rel'" }
+                    }
+                    let source = safe_regular_file_in_staging(staging, link_rel)?
+                    let copied = try {
+                        std.sys.Fs.read(source)?
+                    } catch {
+                        std.sys.IoError { kind, path } => fail Failure { message: "pull: read hardlink source $path: ${kind.message()}" },
+                    }
+                    ensure_safe_dir_path(parent_dir(target), true, "pull staging")?
+                    write_new_extracted_file(target, copied, mode)?
+                } else {
+                    fail Failure { message: "pull: unsupported tar entry type ${typeflag}" }
+                }
+            }
+            offset = data_start + padded
+        }
+    }
+    fail Failure { message: "pull: tar archive is missing end-of-archive marker" }
+}
+
+fn collect_staging_entries(staging: str) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    let out: Vec<str> = Vec.new<str>()
+    let queue: Vec<str> = Vec.new<str>()
+    queue.push("".clone())
+    let idx: u64 = 0u64
+    while idx < queue.len() {
+        let rel_dir = queue[idx].clone()
+        idx += 1u64
+        let abs_dir = if rel_dir.len() == 0u64 { staging.clone() } else { join_path(staging, rel_dir) }
+        let entries = try {
+            std.sys.Fs.list(abs_dir)?
+        } catch {
+            std.sys.IoError { kind, path } => fail Failure { message: "pull: list staging $path: ${kind.message()}" },
+        }
+        for entry in entries {
+            let rel = if rel_dir.len() == 0u64 {
+                entry.name.clone()
+            } else {
+                "${rel_dir}/${entry.name}"
+            }
+            if rel.len() > MAX_TAR_PATH_BYTES {
+                fail Failure { message: "pull: staged path exceeds ${MAX_TAR_PATH_BYTES} bytes" }
+            }
+            let path = join_path(staging, rel)
+            let st_opt = lstat_opt(path)?
+            if st_opt is .Some(s) {
+                if s.kind is std.sys.FileKind.Dir {
+                    queue.push(rel.clone())
+                } else if s.kind is std.sys.FileKind.File || s.kind is std.sys.FileKind.Symlink {
+                    ()
+                } else {
+                    fail Failure { message: "pull: refusing unsupported staged entry '$rel'" }
+                }
+            } else {
+                fail Failure { message: "pull: staged entry vanished '$rel'" }
+            }
+            out.push(rel.clone())
+            if out.len() > MAX_TAR_ENTRIES {
+                fail Failure { message: "pull: archive exceeds ${MAX_TAR_ENTRIES} entries" }
+            }
+        }
+    }
+    out
+}
+
+fn cleanup_tree_quiet(path: str) needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => (),
+    }
+}
+
+fn try_set_dir_mode(path: str, mode: u32) needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, mode)?
+        ()
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => (),
+    }
+}
+
+fn create_private_staging(parent: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let seed = std.sys.Fs.temp_seed("pull")
+    let attempt: u64 = 0u64
+    while attempt < 64u64 {
+        let name = ".biodome-client-pull-${seed.0}-${seed.1}-${attempt}"
+        let path = join_path(parent, name)
+        let created = try {
+            std.sys.Fs.create_dir_mode(path, 0o700u32)?
+            true
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if kind is std.sys.IoKind.Exists {
+                    false
+                } else {
+                    fail Failure { message: "pull: create staging $path: ${kind.message()}" }
+                }
+            },
+        }
+        if created {
+            return path
+        }
+        attempt += 1u64
+    }
+    fail Failure { message: "pull: cannot create private staging directory under $parent" }
+}
+
+fn extract_tar(data: std.Vec<u8>, local_dir: str) needs { std.sys.Fs } fails { Failure } {
+    if data.len() > MAX_TAR_BYTES {
+        fail Failure { message: "pull: tar archive exceeds ${MAX_TAR_BYTES} bytes" }
+    }
+    let dest = std.path.normalize(local_dir)
+    if dest.len() == 0u64 {
+        fail Failure { message: "pull: destination path is empty" }
+    }
+    if dest == "/" {
+        fail Failure { message: "pull: refusing to extract into '/'" }
+    }
+    if dest == ".." || dest.starts_with("../") || dest.contains("/../") || dest.ends_with("/..") {
+        fail Failure { message: "pull: refusing destination with parent component" }
+    }
+    ensure_safe_dir_path(dest, false, "pull destination")?
+    let dest_stat = lstat_opt(dest)?
+    let dest_exists = if dest_stat is .Some(s) {
+        if !(s.kind is std.sys.FileKind.Dir) {
+            fail Failure { message: "pull: destination '$dest' is not a directory" }
+        }
+        true
+    } else {
+        false
+    }
+    let parent = parent_dir(dest)
+    ensure_safe_dir_path(parent, true, "pull destination")?
+    let staging = create_private_staging(parent)?
+    defer cleanup_tree_quiet(staging)
+    extract_tar_to_staging(data, staging)?
+    let entries = collect_staging_entries(staging)?
+    if !dest_exists {
+        let appeared = lstat_opt(dest)?
+        if appeared is .Some(_) {
+            fail Failure { message: "pull: destination appeared during extraction: $dest" }
+        }
+        try_set_dir_mode(staging, 0o755u32)
+        try {
+            std.sys.Fs.rename(staging, dest)?
+        } catch {
+            std.sys.IoError { kind, path } => fail Failure { message: "pull: install $path: ${kind.message()}" },
+        }
+        return
+    }
+    // Preflight every staged entry against the existing destination before
+    // modifying anything there. This rejects symlink parents/targets and
+    // type conflicts without touching unrelated files.
+    for rel in entries {
+        let source = join_path(staging, rel)
+        let st_opt = lstat_opt(source)?
+        let src_kind: std.sys.FileKind = if st_opt is .Some(s) {
+            s.kind
+        } else {
+            fail Failure { message: "pull: staged entry vanished '$rel'" }
+        }
+        check_dest_entry(dest, rel, src_kind)?
+    }
+    for rel in entries {
+        let source = join_path(staging, rel)
+        let st_opt = lstat_opt(source)?
+        let st: std.sys.Stat = if st_opt is .Some(s) {
+            s
+        } else {
+            fail Failure { message: "pull: staged entry vanished '$rel'" }
+        }
+        let target = join_path(dest, rel)
+        ensure_safe_dir_path(parent_dir(target), true, "pull destination")?
+        if st.kind is std.sys.FileKind.Dir {
+            let t = lstat_opt(target)?
+            if t is .Some(ts) {
+                if !(ts.kind is std.sys.FileKind.Dir) {
+                    fail Failure { message: "pull: refusing to replace non-directory '$target'" }
+                }
+            } else {
+                try {
+                    std.sys.Fs.create_dir(target)?
+                } catch {
+                    std.sys.IoError { kind, path } => fail Failure { message: "pull: mkdir destination $path: ${kind.message()}" },
+                }
+            }
+        } else if st.kind is std.sys.FileKind.File {
+            let t = lstat_opt(target)?
+            if t is .Some(ts) {
+                if !(ts.kind is std.sys.FileKind.File) {
+                    fail Failure { message: "pull: refusing to replace non-regular destination '$target'" }
+                }
+            }
+            try {
+                std.sys.Fs.rename(source, target)?
+            } catch {
+                std.sys.IoError { kind, path } => fail Failure { message: "pull: install $path: ${kind.message()}" },
+            }
+        } else if st.kind is std.sys.FileKind.Symlink {
+            let t = lstat_opt(target)?
+            if t is .Some(_) {
+                fail Failure { message: "pull: refusing to overwrite existing path '$target' with a symlink" }
+            }
+            try {
+                std.sys.Fs.rename(source, target)?
+            } catch {
+                std.sys.IoError { kind, path } => fail Failure { message: "pull: install $path: ${kind.message()}" },
+            }
+        } else {
+            fail Failure { message: "pull: refusing unsupported staged entry '$rel'" }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ helpers
+
+fn decode_b64(s: str, what: str) -> Vec<u8> fails { Failure } {
+    try {
+        std.enc.base64_decode_vec(s, std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => {
+            fail Failure { message: "${what}: invalid base64 field in guest response" }
+        },
+    }
+}
+
+fn write_stdout_bytes(bytes: [u8]) -> () needs { std.sys.Stdio } fails { Failure } {
+    try {
+        std.sys.Stdio.write_out(bytes)?
+    } catch {
+        std.sys.IoError { kind, path } => fail Failure { message: "cannot write standard output: ${kind.message()} (${path})" },
+    }
+}
+
+fn write_stderr_bytes(bytes: [u8]) -> () needs { std.sys.Stdio } fails { Failure } {
+    try {
+        std.sys.Stdio.write_err_bytes(bytes)?
+    } catch {
+        std.sys.IoError { kind, path } => fail Failure { message: "cannot write standard error: ${kind.message()} (${path})" },
+    }
+}
+
+fn parse_u64_arg(raw: str, flag: str) -> u64 fails { Failure } {
+    try {
+        std.num.parse_u64(raw.trim())?
+    } catch {
+        std.Malformed { .. } => fail Failure { message: "${flag} requires a non-negative integer" },
+        std.Overflow { .. } => fail Failure { message: "${flag} value is too large" },
+    }
+}
+
+fn validate_env_name(name: str) -> bool {
+    if name.len() == 0u64 {
+        return false
+    }
+    let first = name.byte(0u64)
+    let first_ok = first == '_' ||
+        (first >= 'a' && first <= 'z') ||
+        (first >= 'A' && first <= 'Z')
+    if !first_ok {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < name.len() {
+        let b = name.byte(i)
+        let ok = b == '_' ||
+            (b >= 'a' && b <= 'z') ||
+            (b >= 'A' && b <= 'Z') ||
+            (b >= '0' && b <= '9')
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn validate_env_from_host_name(name: str) -> bool {
+    if name.len() == 0u64 {
+        return false
+    }
+    let first = name.byte(0u64)
+    let first_ok = first == '_' || (first >= 'A' && first <= 'Z')
+    if !first_ok {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < name.len() {
+        let b = name.byte(i)
+        let ok = b == '_' ||
+            (b >= 'A' && b <= 'Z') ||
+            (b >= '0' && b <= '9')
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn env_key_defined(keys: Vec<str>, key: str) -> bool {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if keys[i] == key {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn parse_env_pair(raw: str) -> (str, str) fails { Failure } {
+    let at = try {
+        raw.find("=")?
+    } catch {
+        std.NotFound { .. } => fail Failure { message: "--env requires KEY=VALUE" },
+    }
+    if at == 0u64 {
+        fail Failure { message: "--env requires a non-empty variable name" }
+    }
+    let key = raw[0..at]
+    let value = raw[(at + 1u64)..]
+    if !validate_env_name(key) {
+        fail Failure { message: "invalid environment variable name '${key}'" }
+    }
+    (key.clone(), value.clone())
+}
+
+fn parse_env_ref(raw: str) -> HostEnvRef fails { Failure } {
+    let at = try {
+        raw.find("=")?
+    } catch {
+        std.NotFound { .. } => {
+            if !validate_env_from_host_name(raw) {
+                fail Failure { message: "invalid --env-from-host variable name (expected uppercase letters, digits, and underscore)" }
+            }
+            return HostEnvRef { key: raw.clone(), source: raw.clone() }
+        },
+    }
+    let guest_key = raw[0..at]
+    let host_key = raw[(at + 1u64)..]
+    if !validate_env_name(guest_key) || !validate_env_name(host_key) {
+        fail Failure { message: "invalid --env-from-host alias (expected GUEST_KEY=HOST_KEY)" }
+    }
+    HostEnvRef { key: guest_key.clone(), source: host_key.clone() }
+}
+
+fn resolve_socket(name: str, override_path: str) -> str needs { std.sys.Env } fails { Failure } {
+    if override_path.len() > 0u64 {
+        return override_path.clone()
+    }
+    if name.len() == 0u64 {
+        fail Failure { message: "sandbox name must not be empty" }
+    }
+    if name == "." || name == ".." || name.contains("/") {
+        fail Failure { message: "invalid sandbox name '$name'" }
+    }
+    let microvm_home = match std.sys.Env.var("MICROVM_HOME") {
+        .Some(v) => if v.len() > 0u64 { v } else { "" },
+        .None => "",
+    }
+    let base = if microvm_home.len() > 0u64 {
+        microvm_home.clone()
+    } else {
+        match std.sys.Env.var("HOME") {
+            .Some(h) => {
+                if h.len() == 0u64 {
+                    fail Failure { message: "HOME is not set; set MICROVM_HOME to an absolute private path" }
+                }
+                if h.ends_with("/") {
+                    "${h}.local/state/microvm"
+                } else {
+                    "${h}/.local/state/microvm"
+                }
+            },
+            .None => fail Failure { message: "HOME is not set; set MICROVM_HOME to an absolute private path" },
+        }
+    }
+    "${base}/sandboxes/${name}/vsock.sock"
+}
+
+// ------------------------------------------------------------------ operations
+
+fn exec_request(socket: str, argv: Vec<str>, opts: ExecOptions) -> Response needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Failure } {
+    let request = build_exec_request(argv, opts)?
+    let timeout = if opts.timeout_ms > 1_000_000_000u64 {
+        1_000_000_000u64 + 5000u64
+    } else {
+        opts.timeout_ms + 5000u64
+    }
+    rpc(socket, request, timeout, "exec")?
+}
+
+fn probe_once(socket: str, port: u64) -> () needs { std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Failure } {
+    let request = build_probe_request(port)
+    let resp = rpc(socket, request, 2000u64, "probe")?
+    if resp.err.len() > 0u64 && resp.exit == -1i64 {
+        fail Failure { message: "probe: guest error: ${resp.err}" }
+    }
+    if resp.exit != 0i64 {
+        fail Failure { message: "guest TCP port ${port} is not ready" }
+    }
+}
+
+fn ping_once(socket: str, timeout_ms: u64) -> () needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Failure } {
+    let opts = ExecOptions {
+        cwd: "",
+        user: "",
+        env: Vec.new<EnvVar>(),
+        env_from_host: Vec.new<HostEnvRef>(),
+        timeout_ms: clamp_timeout_ms(timeout_ms),
+    }
+    let resp = exec_request(socket, ["true"], opts)?
+    if resp.err.len() > 0u64 {
+        fail Failure { message: "guest error: ${resp.err}" }
+    }
+    if resp.exit != 0i64 {
+        fail Failure { message: "guest ping exited with status ${resp.exit}" }
+    }
+}
+
+fn wait_ready(socket: str, timeout_ms: u64, interval_ms: u64) -> () needs { std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.Clock } fails { Failure } {
+    let timeout = clamp_timeout_ms(timeout_ms)
+    let start = std.sys.Clock.now()
+    let deadline = start + ms_to_ns(timeout)
+    let interval = if interval_ms == 0u64 { 1u64 } else { interval_ms }
+    loop (attempts: u64 = 0u64, last_error: str = "") {
+        let attempt_timeout = {
+            let left = remaining_ms(deadline)
+            if left == 0u64 {
+                1000u64
+            } else if left < 5000u64 {
+                left
+            } else {
+                5000u64
+            }
+        }
+        let outcome = try {
+            ping_once(socket, attempt_timeout)?
+            true
+        } catch {
+            Failure { message } => {
+                last_error = message.clone()
+                false
+            },
+        }
+        let count = attempts + 1u64
+        if outcome {
+            return
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            fail Failure { message: "guest agent for $socket did not answer within ${timeout}ms: ${last_error}" }
+        }
+        let sleep_ms = {
+            let left_ms = remaining_ms(deadline)
+            if left_ms < interval {
+                left_ms
+            } else {
+                interval
+            }
+        }
+        if sleep_ms > 0u64 {
+            std.sys.Clock.sleep(std.time.Duration { ns: sleep_ms.to_i64() * 1_000_000i64 })
+        }
+        continue(count, last_error)
+    }
+}
+
+fn emit_exec_result(resp: Response) -> u8 needs { std.sys.Stdio } fails { Failure } {
+    if resp.err.len() > 0u64 && resp.exit == -1i64 {
+        fail Failure { message: "guest error: ${resp.err}" }
+    }
+    let out = decode_b64(resp.stdout, "exec")?
+    let errb = decode_b64(resp.stderr, "exec")?
+    if out.len() > 0u64 {
+        write_stdout_bytes(out)?
+    }
+    if errb.len() > 0u64 {
+        write_stderr_bytes(errb)?
+    }
+    if resp.exit < 0i64 || resp.exit > 255i64 {
+        1u8
+    } else {
+        resp.exit.to_u8()
+    }
+}
+
+// ------------------------------------------------------------------ command line
+
+fn usage() -> str {
+    "usage:
+  biodome-client ping NAME [--socket PATH] [--timeout-ms N]
+  biodome-client ready NAME [--socket PATH] [--timeout-ms N] [--interval-ms N]
+  biodome-client probe NAME [--socket PATH] --port N
+  biodome-client exec NAME [--socket PATH] [--cwd DIR] [--user U] [--env K=V] [--env-from-host KEY|GUEST_KEY=HOST_KEY]... [--timeout-ms N] [-- CMD [ARG...] | CMD [ARG...]]
+  biodome-client push NAME LOCALDIR [--socket PATH] [--dest DIR] [--chown USER] [--uid N] [--gid N] [--exclude PATTERN]...
+  biodome-client pull NAME REMOTE_PATH LOCALDIR [--socket PATH] [--cwd DIR] [--uid N] [--gid N]
+"
+}
+
+fn cmd_ping(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { Failure } {
+    let name = ""
+    let socket_override = ""
+    let timeout_ms = DEFAULT_PING_TIMEOUT_MS
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--socket" {
+            if i + 1u64 >= args.len() {
+                fail Failure { message: "--socket requires a value" }
+            }
+            socket_override = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--timeout-ms" {
+            if i + 1u64 >= args.len() {
+                fail Failure { message: "--timeout-ms requires a value" }
+            }
+            timeout_ms = parse_u64_arg(args[i + 1u64], "--timeout-ms")?
+            i += 2u64
+        } else if arg.starts_with("-") {
+            fail Failure { message: "unknown option '$arg'" }
+        } else if name.len() == 0u64 {
+            name = arg.clone()
+            i += 1u64
+        } else {
+            fail Failure { message: "unexpected argument '$arg'" }
+        }
+    }
+    if name.len() == 0u64 {
+        fail Failure { message: "ping requires NAME" }
+    }
+    let socket = resolve_socket(name, socket_override)?
+    ping_once(socket, timeout_ms)?
+    write_stdout_bytes(std.bytes.of_str("pong\n"))?
+    0u8
+}
+
+fn cmd_ready(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { Failure } {
+    let name = ""
+    let socket_override = ""
+    let timeout_ms = DEFAULT_READY_TIMEOUT_MS
+    let interval_ms = DEFAULT_READY_INTERVAL_MS
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--socket" {
+            if i + 1u64 >= args.len() {
+                fail Failure { message: "--socket requires a value" }
+            }
+            socket_override = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--timeout-ms" {
+            if i + 1u64 >= args.len() {
+                fail Failure { message: "--timeout-ms requires a value" }
+            }
+            timeout_ms = parse_u64_arg(args[i + 1u64], "--timeout-ms")?
+            i += 2u64
+        } else if arg == "--interval-ms" {
+            if i + 1u64 >= args.len() {
+                fail Failure { message: "--interval-ms requires a value" }
+            }
+            interval_ms = parse_u64_arg(args[i + 1u64], "--interval-ms")?
+            i += 2u64
+        } else if arg.starts_with("-") {
+            fail Failure { message: "unknown option '$arg'" }
+        } else if name.len() == 0u64 {
+            name = arg.clone()
+            i += 1u64
+        } else {
+            fail Failure { message: "unexpected argument '$arg'" }
+        }
+    }
+    if name.len() == 0u64 {
+        fail Failure { message: "ready requires NAME" }
+    }
+    let socket = resolve_socket(name, socket_override)?
+    wait_ready(socket, timeout_ms, interval_ms)?
+    write_stdout_bytes(std.bytes.of_str("ready\n"))?
+    0u8
+}
+
+fn cmd_probe(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { Failure } {
+    let name = ""
+    let socket_override = ""
+    let port: Option<u64> = .None
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--socket" {
+            if i + 1u64 >= args.len() {
+                fail Failure { message: "--socket requires a value" }
+            }
+            socket_override = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--port" {
+            if i + 1u64 >= args.len() {
+                fail Failure { message: "--port requires a value" }
+            }
+            let n = parse_u64_arg(args[i + 1u64], "--port")?
+            if n < 1u64 || n > 65535u64 {
+                fail Failure { message: "--port must be between 1 and 65535" }
+            }
+            port = .Some(n)
+            i += 2u64
+        } else if arg.starts_with("--port=") {
+            let n = parse_u64_arg(arg[7u64..].trim(), "--port")?
+            if n < 1u64 || n > 65535u64 {
+                fail Failure { message: "--port must be between 1 and 65535" }
+            }
+            port = .Some(n)
+            i += 1u64
+        } else if arg.starts_with("-") {
+            fail Failure { message: "unknown option '$arg'" }
+        } else if name.len() == 0u64 {
+            name = arg.clone()
+            i += 1u64
+        } else {
+            fail Failure { message: "unexpected argument '$arg'" }
+        }
+    }
+    if name.len() == 0u64 {
+        fail Failure { message: "probe requires NAME" }
+    }
+    let p = match port {
+        .Some(v) => v,
+        .None => fail Failure { message: "probe requires --port N" },
+    }
+    let socket = resolve_socket(name, socket_override)?
+    probe_once(socket, p)?
+    0u8
+}
+
+fn cmd_exec(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { Failure } {
+    let name = ""
+    let socket_override = ""
+    let cwd = ""
+    let user = ""
+    let env: Vec<EnvVar> = Vec.new<EnvVar>()
+    let env_from_host: Vec<HostEnvRef> = Vec.new<HostEnvRef>()
+    let env_keys: Vec<str> = Vec.new<str>()
+    let timeout_ms = DEFAULT_EXEC_TIMEOUT_MS
+    let argv: Vec<str> = Vec.new<str>()
+    let have_command = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--" {
+            i += 1u64
+            while i < args.len() {
+                argv.push(args[i].clone())
+                i += 1u64
+            }
+            have_command = true
+            break
+        } else if arg == "--socket" {
+            if i + 1u64 >= args.len() {
+                fail Failure { message: "--socket requires a value" }
+            }
+            socket_override = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--cwd" {
+            if i + 1u64 >= args.len() {
+                fail Failure { message: "--cwd requires a value" }
+            }
+            cwd = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--user" {
+            if i + 1u64 >= args.len() {
+                fail Failure { message: "--user requires a value" }
+            }
+            user = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--env" {
+            if i + 1u64 >= args.len() {
+                fail Failure { message: "--env requires KEY=VALUE" }
+            }
+            let pair = parse_env_pair(args[i + 1u64])?
+            if env_key_defined(env_keys, pair.0) {
+                fail Failure { message: "duplicate environment variable key '${pair.0}'" }
+            }
+            env_keys.push(pair.0.clone())
+            env.push(EnvVar { key: pair.0, value: pair.1 })
+            i += 2u64
+        } else if arg == "--env-from-host" {
+            if i + 1u64 >= args.len() {
+                fail Failure { message: "--env-from-host requires KEY or GUEST_KEY=HOST_KEY" }
+            }
+            let ref = parse_env_ref(args[i + 1u64])?
+            if env_key_defined(env_keys, ref.key) {
+                fail Failure { message: "duplicate environment variable key '${ref.key}'" }
+            }
+            env_keys.push(ref.key.clone())
+            env_from_host.push(ref)
+            i += 2u64
+        } else if arg == "--timeout-ms" {
+            if i + 1u64 >= args.len() {
+                fail Failure { message: "--timeout-ms requires a value" }
+            }
+            timeout_ms = parse_u64_arg(args[i + 1u64], "--timeout-ms")?
+            i += 2u64
+        } else if arg.starts_with("-") {
+            fail Failure { message: "unknown option '$arg' (options before -- must be client options; use -- before guest argv)" }
+        } else if name.len() == 0u64 {
+            name = arg.clone()
+            i += 1u64
+        } else {
+            // Go CLI compatibility: command args may follow NAME positionally.
+            while i < args.len() {
+                argv.push(args[i].clone())
+                i += 1u64
+            }
+            have_command = true
+            break
+        }
+    }
+    if name.len() == 0u64 {
+        fail Failure { message: "exec requires NAME" }
+    }
+    if !have_command || argv.len() == 0u64 {
+        fail Failure { message: "exec requires -- CMD [ARG...]" }
+    }
+    let socket = resolve_socket(name, socket_override)?
+    let opts = ExecOptions { cwd: cwd, user: user, env: env, env_from_host: env_from_host, timeout_ms: timeout_ms }
+    let resp = exec_request(socket, argv, opts)?
+    emit_exec_result(resp)?
+}
+
+fn cmd_push(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { Failure } {
+    let name = ""
+    let local_dir = ""
+    let dest = "/workspace"
+    let chown = ""
+    let uid: Option<u64> = .None
+    let gid: Option<u64> = .None
+    let socket_override = ""
+    let excludes: Vec<ExcludePattern> = Vec.new<ExcludePattern>()
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--socket" {
+            if i + 1u64 >= args.len() {
+                fail Failure { message: "--socket requires a value" }
+            }
+            socket_override = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--dest" {
+            if i + 1u64 >= args.len() {
+                fail Failure { message: "--dest requires a value" }
+            }
+            dest = args[i + 1u64].clone()
+            if dest.len() == 0u64 {
+                fail Failure { message: "--dest must not be empty" }
+            }
+            i += 2u64
+        } else if arg == "--chown" {
+            if i + 1u64 >= args.len() {
+                fail Failure { message: "--chown requires a value" }
+            }
+            chown = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--uid" {
+            if i + 1u64 >= args.len() {
+                fail Failure { message: "--uid requires a value" }
+            }
+            uid = .Some(parse_u64_arg(args[i + 1u64], "--uid")?)
+            i += 2u64
+        } else if arg == "--gid" {
+            if i + 1u64 >= args.len() {
+                fail Failure { message: "--gid requires a value" }
+            }
+            gid = .Some(parse_u64_arg(args[i + 1u64], "--gid")?)
+            i += 2u64
+        } else if arg == "--exclude" {
+            if i + 1u64 >= args.len() {
+                fail Failure { message: "--exclude requires a pattern" }
+            }
+            excludes.push(validate_exclude_pattern(args[i + 1u64])?)
+            i += 2u64
+        } else if arg.starts_with("-") {
+            fail Failure { message: "unknown option '$arg'" }
+        } else if name.len() == 0u64 {
+            name = arg.clone()
+            i += 1u64
+        } else if local_dir.len() == 0u64 {
+            local_dir = arg.clone()
+            i += 1u64
+        } else {
+            fail Failure { message: "unexpected argument '$arg'" }
+        }
+    }
+    if name.len() == 0u64 || local_dir.len() == 0u64 {
+        fail Failure { message: "push requires NAME LOCALDIR" }
+    }
+    let socket = resolve_socket(name, socket_override)?
+    let tar = build_tar_dir(local_dir, excludes)?
+    let b64 = std.enc.base64_str(tar.view_of(), std.enc.Base64.Standard)
+    let request = build_put_request(dest, chown, uid, gid, b64)
+    let resp = rpc(socket, request, DEFAULT_RPC_TIMEOUT_MS, "push")?
+    if resp.err.len() > 0u64 {
+        fail Failure { message: "push: guest error: ${resp.err}" }
+    }
+    if resp.exit != 0i64 {
+        fail Failure { message: "push: guest returned exit ${resp.exit}" }
+    }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"pushed\":")
+    push_json_string(mut out, local_dir)
+    out.push_str(",\"dest\":")
+    push_json_string(mut out, dest)
+    out.push_str("}\n")
+    write_stdout_bytes(out.view_of())?
+    0u8
+}
+
+fn cmd_pull(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { Failure } {
+    let name = ""
+    let remote = ""
+    let local_dir = ""
+    let cwd = "/workspace"
+    let uid: Option<u64> = .None
+    let gid: Option<u64> = .None
+    let socket_override = ""
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--socket" {
+            if i + 1u64 >= args.len() {
+                fail Failure { message: "--socket requires a value" }
+            }
+            socket_override = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--cwd" {
+            if i + 1u64 >= args.len() {
+                fail Failure { message: "--cwd requires a value" }
+            }
+            cwd = args[i + 1u64].clone()
+            i += 2u64
+        } else if arg == "--uid" {
+            if i + 1u64 >= args.len() {
+                fail Failure { message: "--uid requires a value" }
+            }
+            uid = .Some(parse_u64_arg(args[i + 1u64], "--uid")?)
+            i += 2u64
+        } else if arg == "--gid" {
+            if i + 1u64 >= args.len() {
+                fail Failure { message: "--gid requires a value" }
+            }
+            gid = .Some(parse_u64_arg(args[i + 1u64], "--gid")?)
+            i += 2u64
+        } else if arg.starts_with("-") {
+            fail Failure { message: "unknown option '$arg'" }
+        } else if name.len() == 0u64 {
+            name = arg.clone()
+            i += 1u64
+        } else if remote.len() == 0u64 {
+            remote = arg.clone()
+            i += 1u64
+        } else if local_dir.len() == 0u64 {
+            local_dir = arg.clone()
+            i += 1u64
+        } else {
+            fail Failure { message: "unexpected argument '$arg'" }
+        }
+    }
+    if name.len() == 0u64 || remote.len() == 0u64 || local_dir.len() == 0u64 {
+        fail Failure { message: "pull requires NAME REMOTE_PATH LOCALDIR" }
+    }
+    let socket = resolve_socket(name, socket_override)?
+    // The guest protocol resolves each packed path relative to cwd. Accept a
+    // path written as CWD/... (including the common /workspace/... form) by
+    // making it relative; an absolute path otherwise resolves under cwd just
+    // like the Go runtime's guest.Get call.
+    let remote_req = remote.clone()
+    if cwd.len() > 0u64 {
+        if remote_req == cwd {
+            remote_req = ".".clone()
+        } else {
+            let prefix = if cwd.ends_with("/") { cwd.clone() } else { "${cwd}/" }
+            if remote_req.starts_with(prefix) {
+                remote_req = remote_req[prefix.len()..].clone()
+            }
+        }
+    }
+    while remote_req.len() > 0u64 && remote_req.byte(0u64) == '/' {
+        remote_req = remote_req[1u64..].clone()
+    }
+    let paths: Vec<str> = Vec.new<str>()
+    paths.push(remote_req)
+    let request = build_get_request(cwd, paths, uid, gid)
+    let resp = rpc(socket, request, DEFAULT_RPC_TIMEOUT_MS, "pull")?
+    if resp.err.len() > 0u64 {
+        fail Failure { message: "pull: guest error: ${resp.err}" }
+    }
+    if resp.exit != 0i64 {
+        fail Failure { message: "pull: guest returned exit ${resp.exit}" }
+    }
+    if resp.tar.len() > MAX_TAR_B64_BYTES {
+        fail Failure { message: "pull: guest tar payload exceeds size limit" }
+    }
+    let tar = decode_b64(resp.tar, "pull")?
+    extract_tar(tar, local_dir)?
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"pulled\":")
+    push_json_string(mut out, remote)
+    out.push_str(",\"local\":")
+    push_json_string(mut out, local_dir)
+    out.push_str("}\n")
+    write_stdout_bytes(out.view_of())?
+    0u8
+}
+
+fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } fails { Failure } {
+    if args.len() == 0u64 {
+        fail Failure { message: usage() }
+    }
+    let command = args[0]
+    if command == "help" || command == "--help" || command == "-h" {
+        write_stdout_bytes(std.bytes.of_str(usage()))?
+        return 0u8
+    }
+    if command == "ping" {
+        return cmd_ping(args)?
+    }
+    if command == "ready" {
+        return cmd_ready(args)?
+    }
+    if command == "probe" {
+        return cmd_probe(args)?
+    }
+    if command == "exec" {
+        return cmd_exec(args)?
+    }
+    if command == "push" {
+        return cmd_push(args)?
+    }
+    if command == "pull" {
+        return cmd_pull(args)?
+    }
+    fail Failure { message: "unknown command '$command'\n${usage()}" }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let args = std.os.args()
+    try {
+        run(args)?
+    } catch {
+        Failure { message } => {
+            std.sys.Stdio.eprintln("error: $message")
+            1u8
+        },
+    }
+}

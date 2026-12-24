@@ -1,0 +1,2545 @@
+// Native Blood host runtime for Firecracker microVMs.
+//
+// Implements the host-side lifecycle subset compatible with the Go microvm CLI:
+//   microvm create NAME [--mem MiB] [--vcpu N]
+//   microvm snapshot NAME [--out DIR]
+//   microvm fork NAME --snapshot DIR
+//   microvm rm NAME
+//   microvm ls [--json]
+//
+// Firecracker is an external process controlled over its HTTP API on a per-VM
+// Unix socket. Sandbox state lives under $MICROVM_HOME/sandboxes/NAME and the
+// guest agent socket is always $MICROVM_HOME/sandboxes/NAME/vsock.sock.
+
+namespace microvm
+
+// Linux syscalls used for race-free process teardown without spawning extra
+// helpers. Linux syscall numbers are shared by x86-64 and arm64.
+//   424 = pidfd_send_signal, 434 = pidfd_open
+pub extern service LinuxSys {
+    fn syscall6(number: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 fails { std.os.Errno } = "syscall"
+}
+
+struct Fail {
+    message: str
+}
+
+struct Config {
+    home: str
+    sandboxes: str
+    assets: str
+    assets_default: bool
+    firecracker: str
+    kernel: str
+    rootfs: str
+}
+
+struct IngressInfo {
+    guest_port: u64
+    host_port: u64
+    bind: str
+}
+
+struct Meta {
+    name: str
+    pid: u64
+    vsock: str
+    api: str
+    mem_mib: u64
+    vcpus: u64
+    image: str
+    rootfs: str
+    snapshot: str
+    ready_ms: u64
+    created_at: str
+    ingress: Vec<IngressInfo>
+}
+
+struct SandboxInfo {
+    name: str
+    status: str
+    pid: u64
+    mem_mib: u64
+    vcpus: u64
+    ready_ms: u64
+    image: str
+    created_at: str
+    ingress: Vec<IngressInfo>
+}
+
+struct CreateResult {
+    name: str
+    ready_ms: u64
+    pid: u64
+}
+
+struct ForkResult {
+    name: str
+    ready_ms: u64
+    pid: u64
+}
+
+struct SnapshotResult {
+    name: str
+    snapshot: str
+    snapshot_ms: u64
+}
+
+// ---------------------------------------------------------------- small helpers
+
+priv fn join(a: str, b: str) -> str {
+    std.path.join(a, b)
+}
+
+priv fn vmdir(cfg: Config, name: str) -> str {
+    std.path.join(cfg.sandboxes, name)
+}
+
+priv fn usage() -> str {
+    "microvm - Firecracker sandbox runtime (Blood 0.0.19)\n\nusage:\n  microvm create NAME [--mem MiB] [--vcpu N]\n  microvm snapshot NAME [--out DIR]\n  microvm fork NAME --snapshot DIR\n  microvm rm NAME\n  microvm ls [--json]\n  microvm version\n"
+}
+
+priv fn parse_u64_arg(raw: str, label: str) -> u64 fails { Fail } {
+    if raw.len() == 0 {
+        fail Fail { message: "${label} requires a positive integer" }
+    }
+    let value: u64 = 0
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < '0' || b > '9' {
+            fail Fail { message: "${label} must be a positive integer" }
+        }
+        let d: u64 = (b - '0').to_u64()
+        if value > (std.u64.MAX - d) / 10 {
+            fail Fail { message: "${label} is too large" }
+        }
+        value = value * 10 + d
+    }
+    if value == 0 {
+        fail Fail { message: "${label} must be greater than zero" }
+    }
+    value
+}
+
+priv fn valid_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > 64 {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if i == 0 {
+            if !alnum {
+                return false
+            }
+        } else if !(alnum || b == '_' || b == '-' || b == '.') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_name(name: str) fails { Fail } {
+    if !valid_name(name) {
+        fail Fail { message: "invalid sandbox name: use 1-64 characters [A-Za-z0-9._-] starting with a letter or digit" }
+    }
+}
+
+priv fn basename(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let i = end
+    while i > 0 && path.byte(i - 1) != '/' {
+        i -= 1
+    }
+    if i == 0 {
+        path[0..end].clone()
+    } else {
+        path[i..end].clone()
+    }
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_managed_template_snapshot(snap: str) -> bool {
+    if basename(snap) != "snapshot" {
+        return false
+    }
+    let name = basename(dirname(snap))
+    if name.len() != 36 || !name.starts_with("tpl-") {
+        return false
+    }
+    for i in 4..36 {
+        if !is_hex_digit(name.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn same_file_id(a: std.sys.CStat, b: std.sys.CStat) -> bool {
+    std.sys.stat_dev(a) == std.sys.stat_dev(b) && std.sys.stat_ino(a) == std.sys.stat_ino(b)
+}
+
+priv fn check_owned_dir_stat(st: std.sys.CStat, label: str) fails { Fail } {
+    let mode = std.sys.stat_mode(st)
+    if (mode & 0o170000) != 0o040000 {
+        fail Fail { message: "${label} is not a directory (refusing symlinks and special files)" }
+    }
+    if std.sys.stat_uid(st) != current_euid()? {
+        fail Fail { message: "${label} is not owned by the current user" }
+    }
+    if (mode & 0o022) != 0 {
+        fail Fail { message: "${label} must not be group/world writable" }
+    }
+    if (mode & 0o700) != 0o700 {
+        fail Fail { message: "${label} must be owner-readable/writable/searchable" }
+    }
+}
+
+priv fn valid_image_component(name: str) -> bool {
+    if name.len() == 0 || name == "." || name == ".." || name.starts_with(".") {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '/' || b == '\\' || b == 0 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn image_dir_for_snapshot(cfg: Config, snap: str) -> Option<str> {
+    if basename(snap) != "snapshot" {
+        return .None
+    }
+    let image_dir = dirname(snap)
+    let images_root = std.path.join(cfg.home, "images")
+    if dirname(image_dir) != images_root {
+        return .None
+    }
+    if !valid_image_component(basename(image_dir)) {
+        return .None
+    }
+    .Some(image_dir)
+}
+
+priv fn ensure_owned_dir(path: str, label: str) needs { std.os.Libc, std.sys.Fs } fails { Fail } {
+    match path_lstat(path, label)? {
+        .Some(st) => check_owned_dir_stat(st, label)?,
+        .None => {
+            let raced = try {
+                std.sys.Fs.create_dir_mode(path, 0o700)?
+                false
+            } catch {
+                std.sys.IoError { kind, path: _ } => {
+                    if kind is .Exists {
+                        true
+                    } else {
+                        fail Fail { message: "cannot create ${label}: ${path}" }
+                    }
+                },
+            }
+            match path_lstat(path, label)? {
+                .Some(st) => check_owned_dir_stat(st, label)?,
+                .None => {
+                    if raced {
+                        fail Fail { message: "cannot create ${label}: ${path}" }
+                    } else {
+                        fail Fail { message: "${label} disappeared after creation: ${path}" }
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn lock_image_dir(image_dir: str) -> std.os.Fd needs { std.os.Libc, std.sys.Fs } fails { Fail } {
+    let before = match path_lstat(image_dir, "image directory")? {
+        .Some(st) => {
+            check_owned_dir_stat(st, "image directory")?
+            st
+        },
+        .None => fail Fail { message: "image directory is missing: ${image_dir}" },
+    }
+    let open_flags: i32 = std.os.O_RDONLY | 0o200000 | 0o400000 | std.os.O_CLOEXEC
+    let fd = try {
+        std.os.open(image_dir, open_flags, 0u32)?
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT || code == std.os.ENOTDIR {
+                fail Fail { message: "image directory is missing or not a directory: ${image_dir}" }
+            } else if code == std.os.ELOOP {
+                fail Fail { message: "image directory was replaced by a symlink: ${image_dir}" }
+            } else {
+                fail Fail { message: "cannot open image directory ${image_dir} (errno ${code})" }
+            }
+        },
+    }
+    errdefer std.os.close_quiet(move fd)
+    let opened = try {
+        fd.borrow().fstat()?
+    } catch {
+        std.os.Errno { code } => fail Fail { message: "cannot inspect image directory ${image_dir} (errno ${code})" },
+    }
+    check_owned_dir_stat(opened, "image directory")?
+    if !same_file_id(before, opened) {
+        fail Fail { message: "image directory was replaced while opening: ${image_dir}" }
+    }
+    try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.SharedNonBlocking)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            if kind is .WouldBlock {
+                fail Fail { message: "image is busy: ${image_dir}" }
+            }
+            fail Fail { message: "cannot lock image directory ${image_dir}: ${kind.message()}" }
+        },
+    }
+    let after = match path_lstat(image_dir, "image directory")? {
+        .Some(st) => st,
+        .None => fail Fail { message: "image directory disappeared while locking: ${image_dir}" },
+    }
+    if !same_file_id(opened, after) {
+        fail Fail { message: "image directory was replaced while locking: ${image_dir}" }
+    }
+    fd
+}
+
+priv fn lock_regular_file_shared(path: str, label: str) -> std.os.Fd needs { std.os.Libc, std.sys.Fs } fails { Fail } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Fail { message: "cannot open ${label} ${p}: ${kind.message()}" },
+    }
+    errdefer std.os.close_quiet(move fd)
+    let opened = try {
+        fd.borrow().fstat()?
+    } catch {
+        std.os.Errno { code } => fail Fail { message: "cannot inspect ${label} ${path} (errno ${code})" },
+    }
+    let mode = std.sys.stat_mode(opened)
+    if (mode & 0o170000) != 0o100000 {
+        fail Fail { message: "${label} is not a regular file: ${path}" }
+    }
+    if std.sys.stat_uid(opened) != current_euid()? {
+        fail Fail { message: "${label} is not owned by the current user: ${path}" }
+    }
+    let before = match path_lstat(path, label)? {
+        .Some(st) => st,
+        .None => fail Fail { message: "${label} disappeared while opening: ${path}" },
+    }
+    if !same_file_id(opened, before) {
+        fail Fail { message: "${label} was replaced while opening: ${path}" }
+    }
+    try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.SharedNonBlocking)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            if kind is .WouldBlock {
+                fail Fail { message: "${label} is busy: ${path}" }
+            }
+            fail Fail { message: "cannot lock ${label} ${path}: ${kind.message()}" }
+        },
+    }
+    let after = match path_lstat(path, label)? {
+        .Some(st) => st,
+        .None => fail Fail { message: "${label} disappeared while locking: ${path}" },
+    }
+    if !same_file_id(opened, after) {
+        fail Fail { message: "${label} was replaced while locking: ${path}" }
+    }
+    fd
+}
+
+priv fn sha256_hex(text: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(text))
+    std.enc.hex_32(digest)
+}
+
+priv fn read_image_dims_file(path: str, label: str) -> Option<(u64, u64)> needs { std.os.Libc, std.sys.Fs } fails { Fail } {
+    match path_lstat(path, label)? {
+        .Some(st) => {
+            let mode = std.sys.stat_mode(st)
+            if (mode & 0o170000) != 0o100000 || std.sys.stat_uid(st) != current_euid()? {
+                return .None
+            }
+        },
+        .None => return .None,
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return .None,
+        std.Malformed { at: _ } => return .None,
+    }
+    let raw = std.bytes.of_str(text)
+    let view = raw.view_of()
+    try {
+        let mem = std.json.Cursor.new(view).u64_or("mem_mib", 0)?
+        let vcpus = std.json.Cursor.new(view).u64_or("vcpus", 0)?
+        if mem > 0 && vcpus > 0 {
+            .Some((mem, vcpus))
+        } else {
+            .None
+        }
+    } catch {
+        std.json.Bad { at: _, field: _, expected: _, found: _ } => .None,
+    }
+}
+
+priv fn fork_image_fields(cfg: Config, snap: str) -> (str, u64, u64) needs { std.os.Libc, std.sys.Fs } fails { Fail } {
+    match image_dir_for_snapshot(cfg, snap) {
+        .Some(image_dir) => {
+            let image_name = basename(image_dir)
+            let first_dims = read_image_dims_file(std.path.join(image_dir, "identity.json"), "image identity")?
+            let dims = match first_dims {
+                .Some(v) => Option.Some(v),
+                .None => read_image_dims_file(std.path.join(image_dir, "image.json"), "image metadata")?,
+            }
+            match dims {
+                .Some(v) => (image_name, v.0, v.1),
+                .None => (image_name, 0, 0),
+            }
+        },
+        .None => ("", 0, 0),
+    }
+}
+
+priv fn dirname(path: str) -> str {
+    if path.len() == 0 {
+        return "."
+    }
+    let i = path.len()
+    while i > 0 {
+        let idx = i - 1
+        if path.byte(idx) == '/' {
+            if idx == 0 {
+                return "/"
+            }
+            return path[0..idx].clone()
+        }
+        i -= 1
+    }
+    "."
+}
+
+priv fn bytes_to_str(b: std.bytes.Bytes, label: str) -> str fails { Fail } {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { at: _ } => fail Fail { message: "internal UTF-8 error (${label})" },
+    }
+}
+
+priv fn has_byte(data: [u8], target: u8) -> bool {
+    for i in 0..data.len() {
+        if data[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_bytes(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0 {
+        return true
+    }
+    if hay.len() < needle.len() {
+        return false
+    }
+    let last = hay.len() - needle.len()
+    for start in 0..=last {
+        let matched = true
+        for j in 0..needle.len() {
+            if hay[start + j] != needle[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_bytes(hay: [u8], needle: [u8]) -> Option<u64> {
+    if needle.len() == 0 || hay.len() < needle.len() {
+        return .None
+    }
+    let last = hay.len() - needle.len()
+    for start in 0..=last {
+        let matched = true
+        for j in 0..needle.len() {
+            if hay[start + j] != needle[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return .Some(start)
+        }
+    }
+    .None
+}
+
+priv fn parse_decimal(raw: str, label: str) -> u64 fails { Fail } {
+    let trimmed = raw.trim()
+    if trimmed.len() == 0 {
+        fail Fail { message: "invalid ${label}" }
+    }
+    let value: u64 = 0
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < '0' || b > '9' {
+            fail Fail { message: "invalid ${label}" }
+        }
+        let d: u64 = (b - '0').to_u64()
+        if value > (std.u64.MAX - d) / 10 {
+            fail Fail { message: "${label} is too large" }
+        }
+        value = value * 10 + d
+    }
+    value
+}
+
+priv fn starts_with_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        let a = s.byte(i)
+        let b = prefix.byte(i)
+        if a >= 'A' && a <= 'Z' {
+            a = a + 32
+        }
+        if b >= 'A' && b <= 'Z' {
+            b = b + 32
+        }
+        if a != b {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------- paths and safety
+
+priv fn abs_path(raw: str, label: str) -> str needs { std.sys.FsSys } fails { Fail } {
+    if raw.len() == 0 {
+        fail Fail { message: "${label} must not be empty" }
+    }
+    if raw.len() > 4096 {
+        fail Fail { message: "${label} is too long" }
+    }
+    for i in 0..raw.len() {
+        if raw.byte(i) == 0 {
+            fail Fail { message: "${label} contains a NUL byte" }
+        }
+    }
+    let base = if raw.starts_with("/") {
+        raw.clone()
+    } else {
+        let cwd = try {
+            std.sys.cwd()?
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => fail Fail { message: "cannot determine current directory for ${label}" },
+        }
+        let joined = cwd.clone()
+        joined.push("/")
+        joined.push(raw)
+        joined
+    }
+    let out = ""
+    for part in base.split("/") {
+        if part == ".." {
+            fail Fail { message: "${label} must not contain '..' path components" }
+        } else if part.len() > 0 && part != "." {
+            out.push("/")
+            out.push(part)
+        }
+    }
+    if out.len() == 0 {
+        out.push("/")
+    }
+    out
+}
+
+priv fn path_is_dir_quiet(path: str) -> bool needs { std.os.Libc } {
+    try {
+        let st = std.os.lstat(path)?
+        (std.sys.stat_mode(st) & 0o170000) == 0o040000
+    } catch {
+        std.os.Errno { code: _ } => false,
+    }
+}
+
+priv fn path_is_nonempty_file_quiet(path: str) -> bool needs { std.os.Libc } {
+    try {
+        let st = std.os.lstat(path)?
+        let mode = std.sys.stat_mode(st)
+        (mode & 0o170000) == 0o100000 && std.sys.stat_size(st) > 0
+    } catch {
+        std.os.Errno { code: _ } => false,
+    }
+}
+
+priv fn path_lstat(path: str, label: str) -> Option<std.sys.CStat> needs { std.os.Libc } fails { Fail } {
+    try {
+        let st = std.os.lstat(path)?
+        .Some(st)
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT || code == std.os.ENOTDIR {
+                .None
+            } else {
+                fail Fail { message: "cannot inspect ${label}: errno ${code}" }
+            }
+        },
+    }
+}
+
+priv fn current_euid() -> u32 fails { Fail } {
+    match std.os.current_euid() {
+        .Some(v) => v,
+        .None => fail Fail { message: "cannot determine effective user id" },
+    }
+}
+
+priv fn check_private_dir_stat(st: std.sys.CStat, label: str) fails { Fail } {
+    let mode = std.sys.stat_mode(st)
+    let uid = std.sys.stat_uid(st)
+    let euid = current_euid()?
+    let kind = mode & 0o170000
+    if kind != 0o040000 {
+        fail Fail { message: "${label} is not a directory (refusing symlinks and special files)" }
+    }
+    if uid != euid {
+        fail Fail { message: "${label} is not owned by the current user" }
+    }
+    if (mode & 0o077) != 0 {
+        fail Fail { message: "${label} must not be group/world accessible (expected mode 0700)" }
+    }
+    if (mode & 0o700) != 0o700 {
+        fail Fail { message: "${label} must be owner-readable/writable/searchable (expected mode 0700)" }
+    }
+}
+
+priv fn validate_private_dir(path: str, label: str) needs { std.os.Libc } fails { Fail } {
+    match path_lstat(path, label)? {
+        .Some(st) => check_private_dir_stat(st, label)?,
+        .None => fail Fail { message: "${label} does not exist: ${path}" },
+    }
+}
+
+priv fn ensure_private_dir(path: str, label: str) needs { std.os.Libc, std.sys.Fs } fails { Fail } {
+    match path_lstat(path, label)? {
+        .Some(st) => check_private_dir_stat(st, label)?,
+        .None => {
+            let raced = try {
+                std.sys.Fs.create_dir_mode(path, 0o700)?
+                false
+            } catch {
+                std.sys.IoError { kind, path: _ } => {
+                    if kind is .Exists {
+                        true
+                    } else {
+                        fail Fail { message: "cannot create ${label}: ${path}" }
+                    }
+                },
+            }
+            match path_lstat(path, label)? {
+                .Some(st) => check_private_dir_stat(st, label)?,
+                .None => {
+                    if raced {
+                        fail Fail { message: "cannot create ${label}: ${path}" }
+                    } else {
+                        fail Fail { message: "${label} disappeared after creation: ${path}" }
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn create_private_dir_new(path: str, label: str) needs { std.os.Libc, std.sys.Fs } fails { Fail } {
+    match path_lstat(path, label)? {
+        .Some(_) => fail Fail { message: "${label} already exists: ${path}" },
+        .None => {},
+    }
+    try {
+        std.sys.Fs.create_dir_mode(path, 0o700)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Fail { message: "cannot create ${label}: ${path}" },
+    }
+    validate_private_dir(path, label)?
+}
+
+priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {},
+    }
+}
+
+priv fn check_socket_path(path: str, label: str) fails { Fail } {
+    if path.len() > std.os.UNIX_PATH_MAX {
+        fail Fail { message: "${label} path is too long for a Unix socket (${path.len()} > ${std.os.UNIX_PATH_MAX}); use a shorter MICROVM_HOME" }
+    }
+}
+
+// ---------------------------------------------------------------- files and config
+
+priv fn read_text_file(path: str, label: str) -> str needs { std.sys.Fs } fails { Fail } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Fail { message: "cannot read ${label}: ${path}" },
+        std.Malformed { at: _ } => fail Fail { message: "${label} is not valid UTF-8: ${path}" },
+    }
+}
+
+priv fn write_text_atomic(path: str, text: str, label: str) needs { std.sys.Fs } fails { Fail } {
+    let raw = std.bytes.of_str(text)
+    let view = raw.view_of()
+    try {
+        std.sys.Fs.write_atomic(path, view)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Fail { message: "cannot write ${label}: ${path}" },
+    }
+}
+
+priv fn read_owned_regular_text(path: str, label: str) -> str needs { std.os.Libc, std.sys.Fs } fails { Fail } {
+    match path_lstat(path, label)? {
+        .Some(st) => {
+            let mode = std.sys.stat_mode(st)
+            if (mode & 0o170000) != 0o100000 {
+                fail Fail { message: "${label} is not a regular file (refusing symlinks)" }
+            }
+            if std.sys.stat_uid(st) != current_euid()? {
+                fail Fail { message: "${label} is not owned by the current user" }
+            }
+        },
+        .None => fail Fail { message: "${label} does not exist: ${path}" },
+    }
+    read_text_file(path, label)?
+}
+
+priv fn require_existing_file(path: str, label: str, need_exec: bool) needs { std.os.Libc } fails { Fail } {
+    match path_lstat(path, label)? {
+        .Some(st) => {
+            let mode = std.sys.stat_mode(st)
+            let kind = mode & 0o170000
+            if kind == 0o040000 || kind == 0o010000 || kind == 0o020000 || kind == 0o060000 || kind == 0o140000 {
+                fail Fail { message: "${label} is not a regular file: ${path}" }
+            }
+            if need_exec && kind == 0o100000 && (mode & 0o111) == 0 {
+                fail Fail { message: "${label} is not executable: ${path}" }
+            }
+        },
+        .None => fail Fail { message: "${label} not found: ${path}" },
+    }
+}
+
+priv fn require_owned_regular_file(path: str, label: str) needs { std.os.Libc } fails { Fail } {
+    match path_lstat(path, label)? {
+        .Some(st) => {
+            let mode = std.sys.stat_mode(st)
+            if (mode & 0o170000) != 0o100000 {
+                fail Fail { message: "${label} is not a regular file: ${path}" }
+            }
+            if std.sys.stat_uid(st) != current_euid()? {
+                fail Fail { message: "${label} is not owned by the current user: ${path}" }
+            }
+            if std.sys.stat_size(st) <= 0 {
+                fail Fail { message: "${label} is empty: ${path}" }
+            }
+        },
+        .None => fail Fail { message: "${label} not found: ${path}" },
+    }
+}
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            if v.len() == 0 {
+                fallback
+            } else {
+                v
+            }
+        },
+        .None => fallback,
+    }
+}
+
+priv fn load_config() -> Config needs { std.os.Libc, std.sys.Env, std.sys.FsSys, std.sys.Process } fails { Fail } {
+    let home_default = match std.sys.Env.var("HOME") {
+        .Some(h) => {
+            if h.len() == 0 {
+                fail Fail { message: "HOME is not set; set MICROVM_HOME to an absolute private path" }
+            } else {
+                let d = h.clone()
+                d.push("/.local/state/microvm")
+                d
+            }
+        },
+        .None => fail Fail { message: "HOME is not set; set MICROVM_HOME to an absolute private path" },
+    }
+    let home_raw = match std.sys.Env.var("MICROVM_HOME") {
+        .Some(v) => {
+            if v.len() == 0 {
+                home_default
+            } else {
+                v
+            }
+        },
+        .None => home_default,
+    }
+    let home = abs_path(home_raw, "MICROVM_HOME")?
+    if home == "/" {
+        fail Fail { message: "MICROVM_HOME must not be /" }
+    }
+    let sandboxes = std.path.join(home, "sandboxes")
+
+    let exe = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Fail { message: "cannot determine running binary path for default assets" },
+    }
+    let repo_root = dirname(dirname(dirname(dirname(exe))))
+    // Support both source layouts without relying on MICROVM_* overrides:
+    // blood/runtime/bin/microvm and installed blood/bin/biodome-host.
+    let probe = dirname(exe)
+    let depth: u64 = 0
+    while depth < 8 {
+        let probe_guest_bin = std.path.join(std.path.join(std.path.join(probe, "blood"), "guest"), "bin")
+        let probe_guest_ready =
+            path_is_nonempty_file_quiet(std.path.join(probe_guest_bin, "rootfs-base.ext4")) &&
+            path_is_nonempty_file_quiet(std.path.join(probe_guest_bin, "vmlinux-6.1.102"))
+        let probe_blood_dir = std.path.join(probe, "blood")
+        let candidate_assets = std.path.join(std.path.join(probe, "packages"), "core/runtime/microvm/assets")
+        if probe_guest_ready || path_is_dir_quiet(probe_blood_dir) || path_is_dir_quiet(candidate_assets) {
+            repo_root = probe.clone()
+            break
+        }
+        if probe == "/" || probe == "." {
+            break
+        }
+        probe = dirname(probe)
+        depth += 1
+    }
+    // Blood guest is the required default. Never fall back to the legacy Go
+    // rootfs under packages/core/runtime/microvm/assets.
+    let default_assets = std.path.join(std.path.join(std.path.join(repo_root, "blood"), "guest"), "bin")
+    let default_firecracker = std.path.join(std.path.join(std.path.join(std.path.join(repo_root, "packages"), "core"), "runtime"), "microvm/bin/firecracker")
+
+    let (assets_raw, assets_default) = match std.sys.Env.var("MICROVM_ASSETS") {
+        .Some(v) => {
+            if v.len() == 0 {
+                (default_assets.clone(), true)
+            } else {
+                (v, false)
+            }
+        },
+        .None => (default_assets.clone(), true),
+    }
+    let firecracker_raw = env_or("MICROVM_FIRECRACKER", default_firecracker)
+    let assets = abs_path(assets_raw, "MICROVM_ASSETS")?
+    let firecracker = abs_path(firecracker_raw, "MICROVM_FIRECRACKER")?
+    Config {
+        home,
+        sandboxes,
+        assets: assets.clone(),
+        assets_default,
+        firecracker,
+        kernel: std.path.join(assets, "vmlinux-6.1.102"),
+        rootfs: std.path.join(assets, "rootfs-base.ext4"),
+    }
+}
+
+priv fn validate_runtime_home(cfg: Config) -> bool needs { std.os.Libc } fails { Fail } {
+    match path_lstat(cfg.home, "MICROVM_HOME")? {
+        .None => return false,
+        .Some(st) => check_private_dir_stat(st, "MICROVM_HOME")?,
+    }
+    match path_lstat(cfg.sandboxes, "sandboxes directory")? {
+        .Some(st) => check_private_dir_stat(st, "sandboxes directory")?,
+        .None => {},
+    }
+    true
+}
+
+priv fn ensure_runtime_home(cfg: Config) needs { std.os.Libc, std.sys.Fs } fails { Fail } {
+    ensure_private_dir(cfg.home, "MICROVM_HOME")?
+    ensure_private_dir(cfg.sandboxes, "sandboxes directory")?
+}
+
+priv fn validate_assets(cfg: Config, need_rootfs: bool) needs { std.os.Libc } fails { Fail } {
+    if need_rootfs && cfg.assets_default {
+        let kernel_missing = match path_lstat(cfg.kernel, "guest kernel")? {
+            .None => true,
+            .Some(_) => false,
+        }
+        let rootfs_missing = match path_lstat(cfg.rootfs, "rootfs image")? {
+            .None => true,
+            .Some(_) => false,
+        }
+        if kernel_missing || rootfs_missing {
+            fail Fail { message: "Blood guest assets are missing in ${cfg.assets} (required: rootfs-base.ext4 and vmlinux-6.1.102). Run `npm run microvm:rootfs` from the repository root to build them, or set MICROVM_ASSETS to an explicit guest asset directory." }
+        }
+    }
+    require_existing_file(cfg.firecracker, "firecracker binary (MICROVM_FIRECRACKER)", true)?
+    if need_rootfs {
+        require_existing_file(cfg.kernel, "guest kernel", false)?
+        require_existing_file(cfg.rootfs, "rootfs image", false)?
+    }
+}
+
+// ---------------------------------------------------------------- JSON
+
+priv fn push_hex_byte(mut out: std.bytes.Bytes, d: u8) {
+    if d < 10 {
+        out.push_byte('0' + d)
+    } else {
+        out.push_byte('a' + d - 10)
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == 8 {
+            out.push_str("\\b")
+        } else if b == 12 {
+            out.push_str("\\f")
+        } else if b < 32 {
+            out.push_str("\\u00")
+            push_hex_byte(mut out, (b >> 4) & 15)
+            push_hex_byte(mut out, b & 15)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn push_kv_str(mut out: std.bytes.Bytes, first: bool, key: str, value: str) {
+    if !first {
+        out.push_byte(',')
+    }
+    push_json_str(mut out, key)
+    out.push_byte(':')
+    push_json_str(mut out, value)
+}
+
+priv fn push_kv_u64(mut out: std.bytes.Bytes, first: bool, key: str, value: u64) {
+    if !first {
+        out.push_byte(',')
+    }
+    push_json_str(mut out, key)
+    out.push_byte(':')
+    out.push_u64(value)
+}
+
+priv fn push_ingress_array(mut out: std.bytes.Bytes, xs: Vec<IngressInfo>) {
+    out.push_byte('[')
+    let first = true
+    for ing in xs {
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        out.push_byte('{')
+        push_kv_u64(mut out, true, "guest_port", ing.guest_port)
+        push_kv_u64(mut out, false, "host_port", ing.host_port)
+        push_kv_str(mut out, false, "bind", ing.bind)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+priv fn parse_ingress_array(text: str) -> Vec<IngressInfo> {
+    let out: Vec<IngressInfo> = []
+    let raw = std.bytes.of_str(text)
+    let view = raw.view_of()
+    let arr_opt = try {
+        std.json.Cursor.new(view).get_field("ingress")?
+    } catch {
+        std.json.Bad { at: _, field: _, expected: _, found: _ } => return out,
+    }
+    let arr = match arr_opt {
+        .Some(c) => c,
+        .None => return out,
+    }
+    loop {
+        let next = try {
+            arr.next_elem()?
+        } catch {
+            std.json.Bad { at: _, field: _, expected: _, found: _ } => break,
+        }
+        match next {
+            .Some(elem) => {
+                let parsed: Option<IngressInfo> = try {
+                    Option.Some(IngressInfo {
+                        guest_port: elem.u64_or("guest_port", 0)?,
+                        host_port: elem.u64_or("host_port", 0)?,
+                        bind: elem.str_or("bind", "127.0.0.1")?,
+                    })
+                } catch {
+                    std.json.Bad { at: _, field: _, expected: _, found: _ } => Option.None,
+                }
+                match parsed {
+                    .Some(info) => out.push(info),
+                    .None => {},
+                }
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn read_netd_ingress(cfg: Config, name: str) -> Vec<IngressInfo> needs { std.os.Libc, std.sys.Fs } {
+    let empty: Vec<IngressInfo> = []
+    let path = std.path.join(vmdir(cfg, name), "netd.json")
+    let maybe = try {
+        path_lstat(path, "network state")?
+    } catch {
+        Fail { message: _ } => return empty,
+    }
+    let euid = match std.os.current_euid() {
+        .Some(v) => v,
+        .None => return empty,
+    }
+    match maybe {
+        .None => return empty,
+        .Some(st) => {
+            let mode = std.sys.stat_mode(st)
+            if (mode & 0o170000) != 0o100000 || std.sys.stat_uid(st) != euid {
+                return empty
+            }
+        },
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return empty,
+        std.Malformed { at: _ } => return empty,
+    }
+    parse_ingress_array(text)
+}
+
+priv fn meta_to_json(m: Meta) -> str fails { Fail } {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('{')
+    push_kv_str(mut out, true, "name", m.name)
+    push_kv_u64(mut out, false, "pid", m.pid)
+    push_kv_str(mut out, false, "vsock", m.vsock)
+    push_kv_str(mut out, false, "api", m.api)
+    push_kv_u64(mut out, false, "mem_mib", m.mem_mib)
+    push_kv_u64(mut out, false, "vcpus", m.vcpus)
+    push_kv_str(mut out, false, "image", m.image)
+    push_kv_str(mut out, false, "rootfs", m.rootfs)
+    push_kv_str(mut out, false, "snapshot", m.snapshot)
+    push_kv_u64(mut out, false, "ready_ms", m.ready_ms)
+    push_kv_str(mut out, false, "created_at", m.created_at)
+    out.push_str(",\"ingress\":")
+    push_ingress_array(mut out, m.ingress)
+    out.push_byte('}')
+    bytes_to_str(out, "metadata")?
+}
+
+priv fn parse_meta(text: str) -> Meta fails { Fail } {
+    let raw = std.bytes.of_str(text)
+    let view = raw.view_of()
+    try {
+        let name: str = std.json.Cursor.new(view).str_or("name", "")?
+        let pid: u64 = std.json.Cursor.new(view).u64_or("pid", 0)?
+        let vsock: str = std.json.Cursor.new(view).str_or("vsock", "")?
+        let api: str = std.json.Cursor.new(view).str_or("api", "")?
+        let mem_mib: u64 = std.json.Cursor.new(view).u64_or("mem_mib", 0)?
+        let vcpus: u64 = std.json.Cursor.new(view).u64_or("vcpus", 0)?
+        let image: str = std.json.Cursor.new(view).str_or("image", "")?
+        let rootfs: str = std.json.Cursor.new(view).str_or("rootfs", "")?
+        let snapshot: str = std.json.Cursor.new(view).str_or("snapshot", "")?
+        let ready_ms: u64 = std.json.Cursor.new(view).u64_or("ready_ms", 0)?
+        let created_at: str = std.json.Cursor.new(view).str_or("created_at", "")?
+        let ingress = parse_ingress_array(text)
+        Meta { name, pid, vsock, api, mem_mib, vcpus, image, rootfs, snapshot, ready_ms, created_at, ingress }
+    } catch {
+        std.json.Bad { at: _, field: _, expected: _, found: _ } => fail Fail { message: "invalid sandbox metadata (vm.json)" },
+    }
+}
+
+priv fn save_meta(cfg: Config, m: Meta) needs { std.sys.Fs } fails { Fail } {
+    let text = meta_to_json(m)?
+    let path = std.path.join(vmdir(cfg, m.name), "vm.json")
+    write_text_atomic(path, text, "sandbox metadata")?
+}
+
+priv fn load_meta(cfg: Config, name: str) -> Meta needs { std.os.Libc, std.sys.Fs } fails { Fail } {
+    let dir = vmdir(cfg, name)
+    let path = std.path.join(dir, "vm.json")
+    let text = read_owned_regular_text(path, "sandbox metadata")?
+    let m = parse_meta(text)?
+    if m.name != name {
+        fail Fail { message: "sandbox metadata name mismatch for '${name}'" }
+    }
+    m
+}
+
+priv fn result_create_json(r: CreateResult) -> str fails { Fail } {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_byte('{')
+    push_kv_str(mut out, true, "name", r.name)
+    push_kv_u64(mut out, false, "ready_ms", r.ready_ms)
+    push_kv_u64(mut out, false, "pid", r.pid)
+    out.push_str(",\"ingress\":[]}\n")
+    bytes_to_str(out, "result")?
+}
+
+priv fn result_fork_json(r: ForkResult) -> str fails { Fail } {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_byte('{')
+    push_kv_str(mut out, true, "name", r.name)
+    push_kv_u64(mut out, false, "ready_ms", r.ready_ms)
+    push_kv_u64(mut out, false, "pid", r.pid)
+    out.push_str("}\n")
+    bytes_to_str(out, "result")?
+}
+
+priv fn result_snapshot_json(r: SnapshotResult) -> str fails { Fail } {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_byte('{')
+    push_kv_str(mut out, true, "name", r.name)
+    push_kv_str(mut out, false, "snapshot", r.snapshot)
+    push_kv_u64(mut out, false, "snapshot_ms", r.snapshot_ms)
+    out.push_str("}\n")
+    bytes_to_str(out, "result")?
+}
+
+priv fn ls_json(rows: Vec<SandboxInfo>) -> str fails { Fail } {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_byte('[')
+    let first = true
+    for r in rows {
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        out.push_byte('{')
+        push_kv_str(mut out, true, "name", r.name)
+        push_kv_str(mut out, false, "status", r.status)
+        push_kv_u64(mut out, false, "pid", r.pid)
+        push_kv_u64(mut out, false, "mem_mib", r.mem_mib)
+        push_kv_u64(mut out, false, "vcpus", r.vcpus)
+        push_kv_u64(mut out, false, "ready_ms", r.ready_ms)
+        push_kv_str(mut out, false, "image", r.image)
+        push_kv_str(mut out, false, "created_at", r.created_at)
+        out.push_str(",\"ingress\":")
+        push_ingress_array(mut out, r.ingress)
+        out.push_byte('}')
+    }
+    out.push_str("]\n")
+    bytes_to_str(out, "sandbox list")?
+}
+
+priv fn now_rfc3339() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+// ---------------------------------------------------------------- process validation and cleanup
+
+priv fn proc_state(pid: u64) -> Option<u8> needs { std.sys.Fs } {
+    let path = "/proc/${pid}/stat"
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return .None,
+        std.Malformed { at: _ } => return .None,
+    }
+    let i = text.len()
+    while i > 0 {
+        let idx = i - 1
+        if text.byte(idx) == ')' && idx + 2 < text.len() {
+            return .Some(text.byte(idx + 2))
+        }
+        i -= 1
+    }
+    .None
+}
+
+priv fn process_running(pid: u64) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if pid <= 1 || pid > std.sys.PID_MAX {
+        return false
+    }
+    let exists = try {
+        std.sys.Process.kill(pid, 0)?
+        true
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ESRCH {
+                false
+            } else {
+                true
+            }
+        },
+    }
+    if !exists {
+        return false
+    }
+    if proc_state(pid) is .Some(state) {
+        if state == 'Z' || state == 'X' || state == 'x' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pid_ours(pid: u64, api: str, name: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if !process_running(pid) {
+        return false
+    }
+    let cmd_path = "/proc/${pid}/cmdline"
+    let cmd = try {
+        std.sys.Fs.read(cmd_path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return false,
+    }
+    let needle_api = std.bytes.Bytes.with_capacity(64)
+    needle_api.push_str("--api-sock")
+    needle_api.push_byte(0)
+    needle_api.push_str(api)
+    needle_api.push_byte(0)
+    if !contains_bytes(cmd.view_of(), needle_api.view_of()) {
+        return false
+    }
+    let needle_id = std.bytes.Bytes.with_capacity(32)
+    needle_id.push_str("--id")
+    needle_id.push_byte(0)
+    needle_id.push_str(name)
+    needle_id.push_byte(0)
+    contains_bytes(cmd.view_of(), needle_id.view_of())
+}
+
+priv fn pidfd_open_raw(pid: u64) -> i32 needs { LinuxSys } {
+    let raw = try {
+        LinuxSys.syscall6(434, pid.to_i64(), 0, 0, 0, 0, 0)?
+    } catch {
+        std.os.Errno { code: _ } => return -1,
+    }
+    if raw < 0 || raw > 2147483647 {
+        return -1
+    }
+    raw.to_i32()
+}
+
+// 0 = signal queued, 1 = target already gone (ESRCH), -1 = pidfd path
+// unavailable or refused; callers may fall back to PID signaling only after
+// revalidating process identity.
+priv fn pidfd_send_signal_status(fd: std.os.Fd, sig: i64) -> i32 needs { LinuxSys } {
+    let raw = try {
+        LinuxSys.syscall6(424, fd.borrow().raw_fd().to_i64(), sig, 0, 0, 0, 0)?
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ESRCH {
+                return 1
+            }
+            return -1
+        },
+    }
+    if raw == 0 {
+        0
+    } else if raw < 0 {
+        -1
+    } else {
+        0
+    }
+}
+
+priv fn wait_pidfd_exit(fd: std.os.Fd, pid: u64, timeout_ms: u64) -> bool needs { std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let delay_ms: u64 = 1
+    loop {
+        // A zombie is already past execution; on Linux pidfd poll wakes when
+        // the task is reaped, which a slow reaper can delay. Check the state
+        // after each bounded poll timeout so teardown stays prompt without a
+        // fixed sleep or a busy spin.
+        if !process_running(pid) {
+            return true
+        }
+        let elapsed = timer.elapsed_ms()
+        if elapsed >= timeout_ms {
+            return false
+        }
+        let remaining = timeout_ms - elapsed
+        let poll_ms = if delay_ms < remaining { delay_ms } else { remaining }
+        let timeout_i32 = if poll_ms > 2_000_000_000u64 {
+            2_000_000_000u64.to_i32()
+        } else {
+            poll_ms.to_i32()
+        }
+        let batch = std.os.poll_batch_fd(fd.borrow(), std.os.POLLIN)
+        let ready = try {
+            std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), timeout_i32)?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR {
+                    continue
+                }
+                return false
+            },
+        }
+        if ready > 0 {
+            return true
+        }
+        if ready < 0 {
+            return false
+        }
+        if delay_ms < 4 {
+            delay_ms = delay_ms * 2
+        }
+    }
+    false
+}
+
+priv fn stop_pid(pid: u64, api: str, name: str) -> bool needs { LinuxSys, std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if !pid_ours(pid, api, name) {
+        return true
+    }
+    let raw_fd = pidfd_open_raw(pid)
+    if raw_fd >= 0 {
+        let pfd = std.os.from_raw(raw_fd)
+        defer std.os.close_quiet(move pfd)
+        // Revalidate after opening the pidfd so a recycled PID is never
+        // signaled through the pidfd or the fallback path.
+        if !pid_ours(pid, api, name) {
+            return true
+        }
+        let signal_status = pidfd_send_signal_status(pfd, 9)
+        if signal_status < 0 {
+            if !pid_ours(pid, api, name) {
+                return true
+            }
+            let sent = try {
+                std.sys.Process.kill(pid, 9)?
+                true
+            } catch {
+                std.os.Errno { code } => code == std.os.ESRCH,
+            }
+            if !sent {
+                return false
+            }
+        }
+        if wait_pidfd_exit(pfd, pid, 2000) {
+            return true
+        }
+        return !process_running(pid)
+    }
+    // Kernels without pidfd_open (or resources exhausted): bounded adaptive
+    // backoff instead of a fixed teardown sleep. No busy spin.
+    let sent = try {
+        std.sys.Process.kill(pid, 9)?
+        true
+    } catch {
+        std.os.Errno { code } => code == std.os.ESRCH,
+    }
+    if !sent {
+        return false
+    }
+    let timer = std.time.Timer.start()
+    let delay_ms: u64 = 1
+    while timer.elapsed_ms() < 2000 {
+        if !process_running(pid) {
+            return true
+        }
+        let elapsed = timer.elapsed_ms()
+        if elapsed >= 2000 {
+            break
+        }
+        let remaining = 2000 - elapsed
+        let sleep_ms = if delay_ms < remaining { delay_ms } else { remaining }
+        if sleep_ms > 0 {
+            std.sys.Clock.sleep(std.time.millis(sleep_ms.to_i64()))
+        }
+        if delay_ms < 8 {
+            delay_ms = delay_ms * 2
+        }
+    }
+    !process_running(pid)
+}
+
+priv fn stop_owned_pid_quiet(pid: u64, api: str, name: str) needs { LinuxSys, std.os.Libc, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let _ = stop_pid(pid, api, name)
+}
+
+// ---------------------------------------------------------------- Firecracker API over Unix socket
+
+priv fn poll_readable(fd: std.os.Fd, timeout_ms: i32) -> bool needs { std.os.Libc } {
+    let batch = std.os.poll_batch_fd(fd.borrow(), std.os.POLLIN)
+    let n = try {
+        std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), timeout_ms)?
+    } catch {
+        std.os.Errno { code: _ } => return false,
+    }
+    n > 0
+}
+
+priv fn parse_http_status(text: str) -> u64 fails { Fail } {
+    let line_end = text.find("\r\n") ?? text.len()
+    let line = text[0..line_end].clone()
+    if !line.starts_with("HTTP/") {
+        fail Fail { message: "malformed Firecracker API response" }
+    }
+    let parts = line.split(" ")
+    if parts.len() < 2 {
+        fail Fail { message: "malformed Firecracker API status line" }
+    }
+    let code = parts[1]
+    if code.len() != 3 {
+        fail Fail { message: "malformed Firecracker API status code" }
+    }
+    for i in 0..3 {
+        let b = code.byte(i)
+        if b < '0' || b > '9' {
+            fail Fail { message: "malformed Firecracker API status code" }
+        }
+    }
+    (code.byte(0) - '0').to_u64() * 100 + (code.byte(1) - '0').to_u64() * 10 + (code.byte(2) - '0').to_u64()
+}
+
+priv fn parse_content_length(header_text: str, context: str) -> u64 fails { Fail } {
+    let lines = header_text.split("\r\n")
+    let cl: u64 = 0
+    let found = false
+    let chunked = false
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let colon = line.find(":") ?? 0
+        if colon > 0 && line.len() > 0 {
+            let key = line[0..colon].trim()
+            let val = line[(colon + 1)..].trim()
+            if starts_with_ci(key, "content-length") && key.len() == 14 {
+                cl = parse_decimal(val, "Content-Length")?
+                found = true
+            } else if starts_with_ci(key, "transfer-encoding") && val.contains("chunked") {
+                chunked = true
+            }
+        }
+    }
+    if chunked {
+        fail Fail { message: "${context}: chunked Firecracker API response is unsupported" }
+    }
+    if found {
+        cl
+    } else {
+        0
+    }
+}
+
+priv fn api_call(api: str, method: str, path: str, body: str, context: str) needs { std.os.Libc, std.sys.Clock } fails { Fail } {
+    let fd = try {
+        std.os.unix_connect(api)?
+    } catch {
+        std.os.Errno { code } => fail Fail { message: "cannot connect to Firecracker API for ${context} (errno ${code})" },
+    }
+    defer std.os.close_quiet(move fd)
+
+    let req = std.bytes.Bytes.with_capacity(256)
+    req.push_str(method)
+    req.push_str(" ")
+    req.push_str(path)
+    req.push_str(" HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n")
+    if body.len() > 0 {
+        req.push_str("Content-Type: application/json\r\nContent-Length: ")
+        req.push_u64(body.len())
+        req.push_str("\r\n")
+    }
+    req.push_str("\r\n")
+    if body.len() > 0 {
+        req.push_str(body)
+    }
+    let req_view = req.view_of()
+    try {
+        std.os.write_all(fd, req_view)?
+    } catch {
+        std.os.Errno { code } => fail Fail { message: "Firecracker API write failed for ${context} (errno ${code})" },
+    }
+
+    let resp = std.bytes.Bytes.with_capacity(256)
+    let buf: [u8; 4096] = [0; 4096]
+    let headers_done = false
+    let header_end: u64 = 0
+    let body_len: u64 = 0
+    loop {
+        if !poll_readable(fd, 60000) {
+            fail Fail { message: "timed out reading Firecracker API response for ${context}" }
+        }
+        let n = try {
+            std.os.read(fd, mut buf)?
+        } catch {
+            std.os.Errno { code } => fail Fail { message: "Firecracker API read failed for ${context} (errno ${code})" },
+        }
+        if n == 0 {
+            break
+        }
+        resp.push_bytes(buf[0..n])
+        if !headers_done {
+            let hdr_sep = find_bytes(resp.view_of(), [13, 10, 13, 10])
+            if hdr_sep is .Some(idx) {
+                headers_done = true
+                header_end = idx + 4
+                let header_bytes = resp.view_of()[0..header_end]
+                let header_text = try {
+                    std.text.from_utf8_slice(header_bytes)?
+                } catch {
+                    std.Malformed { at: _ } => fail Fail { message: "malformed Firecracker API headers for ${context}" },
+                }
+                let status = parse_http_status(header_text)?
+                if status == 204 || status == 304 || (status >= 100 && status < 200) {
+                    body_len = 0
+                } else {
+                    body_len = parse_content_length(header_text, context)?
+                }
+                if body_len == 0 {
+                    break
+                }
+            }
+        }
+        if headers_done && resp.len() >= header_end + body_len {
+            break
+        }
+    }
+    let text = bytes_to_str(resp, "Firecracker API response")?
+    let status = parse_http_status(text)?
+    if status >= 300 {
+        let detail = text.trim()
+        fail Fail { message: "${context} failed (HTTP ${status}): ${detail}" }
+    }
+}
+
+// ---------------------------------------------------------------- Firecracker bodies
+
+priv fn boot_source_body(kernel: str) -> str fails { Fail } {
+    let out = std.bytes.Bytes.with_capacity(320)
+    out.push_byte('{')
+    push_kv_str(mut out, true, "kernel_image_path", kernel)
+    push_kv_str(mut out, false, "boot_args", "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda ro init=/sbx-init")
+    out.push_byte('}')
+    bytes_to_str(out, "boot source")?
+}
+
+priv fn drive_body(rootfs: str) -> str fails { Fail } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    push_kv_str(mut out, true, "drive_id", "rootfs")
+    push_kv_str(mut out, false, "path_on_host", rootfs)
+    out.push_str(",\"is_root_device\":true,\"is_read_only\":true")
+    push_kv_str(mut out, false, "cache_type", "Unsafe")
+    out.push_byte('}')
+    bytes_to_str(out, "rootfs drive")?
+}
+
+priv fn machine_body(mem_mib: u64, vcpus: u64) -> str fails { Fail } {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_byte('{')
+    push_kv_u64(mut out, true, "vcpu_count", vcpus)
+    push_kv_u64(mut out, false, "mem_size_mib", mem_mib)
+    out.push_str(",\"smt\":false,\"track_dirty_pages\":true}")
+    bytes_to_str(out, "machine config")?
+}
+
+priv fn vsock_body(vsock: str) -> str fails { Fail } {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_byte('{')
+    push_kv_u64(mut out, true, "guest_cid", 3)
+    push_kv_str(mut out, false, "uds_path", vsock)
+    out.push_byte('}')
+    bytes_to_str(out, "vsock config")?
+}
+
+priv fn snapshot_load_body(vmstate: str, memfile: str, vsock: str) -> str fails { Fail } {
+    let out = std.bytes.Bytes.with_capacity(384)
+    out.push_byte('{')
+    push_kv_str(mut out, true, "snapshot_path", vmstate)
+    out.push_str(",\"mem_backend\":{")
+    push_kv_str(mut out, true, "backend_path", memfile)
+    push_kv_str(mut out, false, "backend_type", "File")
+    out.push_str("},\"vsock_override\":{")
+    push_kv_str(mut out, true, "uds_path", vsock)
+    out.push_str("},\"resume_vm\":true}")
+    bytes_to_str(out, "snapshot load")?
+}
+
+priv fn snapshot_create_body(vmstate: str, memfile: str) -> str fails { Fail } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    push_kv_str(mut out, true, "snapshot_type", "Full")
+    push_kv_str(mut out, false, "snapshot_path", vmstate)
+    push_kv_str(mut out, false, "mem_file_path", memfile)
+    out.push_byte('}')
+    bytes_to_str(out, "snapshot create")?
+}
+
+// ---------------------------------------------------------------- Firecracker lifecycle
+
+priv fn spawn_firecracker(cfg: Config, name: str, vmdir: str) -> u64 needs { std.sys.Process, std.sys.Clock } fails { Fail } {
+    let api = std.path.join(vmdir, "api.sock")
+    let serial = std.path.join(vmdir, "serial.log")
+    let log_path = std.path.join(vmdir, "firecracker.log")
+
+    let cmd = std.sys.command(cfg.firecracker)
+    // Never pass the host's ambient environment (which may contain action
+    // secrets) to Firecracker. Supply only a fixed PATH for child tooling.
+    let fc_env: Vec<str> = ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]
+    cmd.env = .Some(fc_env)
+    std.sys.arg(mut cmd, "--api-sock")
+    std.sys.arg(mut cmd, api)
+    std.sys.arg(mut cmd, "--id")
+    std.sys.arg(mut cmd, name)
+    std.sys.arg(mut cmd, "--log-path")
+    std.sys.arg(mut cmd, log_path)
+    std.sys.arg(mut cmd, "--level")
+    std.sys.arg(mut cmd, "Warning")
+
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .File { path: serial, append: false },
+            stderr: .MergeStdout,
+            own_group: true,
+            reset_sigpipe: false,
+            detached: true,
+        })?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Fail { message: "failed to start Firecracker: ${cfg.firecracker}" },
+    }
+    let pid = match move child.detach() {
+        .Ok(p) => p.to_u64(),
+        .Err(std.sys.IoDetachError { child: c, error: _ }) => {
+            std.sys.IoChild.abort(move c)
+            fail Fail { message: "failed to detach Firecracker process" }
+        },
+    }
+    if pid <= 1 || pid > std.sys.PID_MAX {
+        fail Fail { message: "Firecracker returned an invalid pid" }
+    }
+    pid
+}
+
+priv fn wait_api(api: str, timeout_ms: u64) needs { std.os.Libc, std.sys.Clock } fails { Fail } {
+    let timer = std.time.Timer.start()
+    let delay_ms: u64 = 1
+    while timer.elapsed_ms() < timeout_ms {
+        let maybe: Option<std.os.Fd> = try {
+            .Some(std.os.unix_connect(api)?)
+        } catch {
+            std.os.Errno { code: _ } => .None,
+        }
+        match maybe {
+            .Some(fd) => {
+                std.os.close_quiet(move fd)
+                return
+            },
+            .None => {
+                let elapsed = timer.elapsed_ms()
+                if elapsed >= timeout_ms {
+                    break
+                }
+                let remaining = timeout_ms - elapsed
+                let sleep_ms = if delay_ms < remaining { delay_ms } else { remaining }
+                if sleep_ms > 0 {
+                    std.sys.Clock.sleep(std.time.millis(sleep_ms.to_i64()))
+                }
+                if delay_ms < 4 {
+                    delay_ms = delay_ms * 2
+                }
+            },
+        }
+    }
+    fail Fail { message: "Firecracker API socket did not appear: ${api}" }
+}
+
+priv fn boot_vm(cfg: Config, api: str, vsock: str, mem_mib: u64, vcpus: u64) needs { std.os.Libc, std.sys.Clock } fails { Fail } {
+    api_call(api, "PUT", "/boot-source", boot_source_body(cfg.kernel)?, "boot-source setup")?
+    api_call(api, "PUT", "/drives/rootfs", drive_body(cfg.rootfs)?, "rootfs setup")?
+    api_call(api, "PUT", "/machine-config", machine_body(mem_mib, vcpus)?, "machine configuration")?
+    api_call(api, "PUT", "/vsock", vsock_body(vsock)?, "vsock setup")?
+    api_call(api, "PUT", "/actions", "{\"action_type\":\"InstanceStart\"}", "VM start")?
+}
+
+priv fn restore_vm(api: str, vsock: str, snap_dir: str) needs { std.os.Libc, std.sys.Clock } fails { Fail } {
+    let vmstate = std.path.join(snap_dir, "snapshot.vmstate")
+    let memfile = std.path.join(snap_dir, "snapshot.mem")
+    api_call(api, "PUT", "/snapshot/load", snapshot_load_body(vmstate, memfile, vsock)?, "snapshot restore")?
+}
+
+// ---------------------------------------------------------------- vsock readiness probe
+
+priv fn read_line_timeout(fd: std.os.Fd, timeout_ms: u64) -> Option<str> needs { std.os.Libc, std.sys.Clock } {
+    let acc = std.bytes.Bytes.with_capacity(128)
+    let buf: [u8; 512] = [0; 512]
+    let timer = std.time.Timer.start()
+    loop {
+        if timer.elapsed_ms() >= timeout_ms {
+            return .None
+        }
+        if !poll_readable(fd, 100) {
+            continue
+        }
+        let n = try {
+            std.os.read(fd, mut buf)?
+        } catch {
+            std.os.Errno { code: _ } => return .None,
+        }
+        if n == 0 {
+            return .None
+        }
+        acc.push_bytes(buf[0..n])
+        if has_byte(acc.view_of(), '\n') {
+            return try {
+                .Some(acc.to_str()?)
+            } catch {
+                std.Malformed { at: _ } => .None,
+            }
+        }
+    }
+    .None
+}
+
+priv fn vsock_probe_once(vsock: str) -> bool needs { std.os.Libc, std.sys.Clock } {
+    let fd = try {
+        std.os.unix_connect(vsock)?
+    } catch {
+        std.os.Errno { code: _ } => return false,
+    }
+    defer std.os.close_quiet(move fd)
+
+    let connect_req = "CONNECT 5000\n"
+    try {
+        std.os.write_all(fd, connect_req)?
+    } catch {
+        std.os.Errno { code: _ } => return false,
+    }
+    let hello = read_line_timeout(fd, 100) ?? ""
+    if !hello.starts_with("OK ") {
+        return false
+    }
+    let exec_req = "{\"id\":1,\"cmd\":[\"true\"],\"timeout_ms\":5000}\n"
+    try {
+        std.os.write_all(fd, exec_req)?
+    } catch {
+        std.os.Errno { code: _ } => return false,
+    }
+    let reply = read_line_timeout(fd, 2000) ?? ""
+    reply.starts_with("{") && reply.contains("\"exit\":0") && !reply.contains("\"err\":")
+}
+
+priv fn wait_guest_ready(vsock: str) needs { std.os.Libc, std.sys.Clock } fails { Fail } {
+    let timer = std.time.Timer.start()
+    let delay_ms: u64 = 1
+    while timer.elapsed_ms() < 10000 {
+        if vsock_probe_once(vsock) {
+            return
+        }
+        let elapsed = timer.elapsed_ms()
+        if elapsed >= 10000 {
+            break
+        }
+        let remaining = 10000 - elapsed
+        let sleep_ms = if delay_ms < remaining { delay_ms } else { remaining }
+        if sleep_ms > 0 {
+            std.sys.Clock.sleep(std.time.millis(sleep_ms.to_i64()))
+        }
+        if delay_ms < 5 {
+            delay_ms = delay_ms * 2
+        }
+    }
+    fail Fail { message: "guest agent did not answer on ${vsock} within 10s" }
+}
+
+// ---------------------------------------------------------------- commands
+
+priv fn cmd_create(cfg: Config, name: str, mem_arg: Option<u64>, vcpu_arg: Option<u64>) -> CreateResult needs { LinuxSys, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fail } {
+    validate_name(name)?
+    validate_assets(cfg, true)?
+    let mem = match mem_arg {
+        .Some(v) => {
+            if v > 1_048_576 {
+                fail Fail { message: "--mem is unreasonably large" }
+            }
+            v
+        },
+        .None => 256,
+    }
+    let vcus = match vcpu_arg {
+        .Some(v) => {
+            if v > 255 {
+                fail Fail { message: "--vcpu must be at most 255" }
+            }
+            v
+        },
+        .None => 2,
+    }
+    ensure_runtime_home(cfg)?
+    let dir = vmdir(cfg, name)
+    match path_lstat(dir, "sandbox directory")? {
+        .Some(_) => fail Fail { message: "sandbox '${name}' already exists" },
+        .None => {},
+    }
+    let api = std.path.join(dir, "api.sock")
+    let vsock = std.path.join(dir, "vsock.sock")
+    check_socket_path(api, "Firecracker API socket")?
+    check_socket_path(vsock, "vsock socket")?
+    create_private_dir_new(dir, "sandbox directory")?
+    errdefer remove_tree_quiet(dir)
+    let timer = std.time.Timer.start()
+    let pid = spawn_firecracker(cfg, name, dir)?
+    errdefer stop_owned_pid_quiet(pid, api, name)
+    let created = now_rfc3339()
+    let initial = Meta {
+        name: name.clone(),
+        pid,
+        vsock: vsock.clone(),
+        api: api.clone(),
+        mem_mib: mem,
+        vcpus: vcus,
+        image: "",
+        rootfs: cfg.rootfs.clone(),
+        snapshot: "",
+        ready_ms: 0,
+        created_at: created.clone(),
+        ingress: [],
+    }
+    save_meta(cfg, initial)?
+    wait_api(api, 5000)?
+    boot_vm(cfg, api, vsock, mem, vcus)?
+    wait_guest_ready(vsock)?
+    let ready_ms = timer.elapsed_ms()
+    let final = Meta {
+        name: name.clone(),
+        pid,
+        vsock: vsock.clone(),
+        api: api.clone(),
+        mem_mib: mem,
+        vcpus: vcus,
+        image: "",
+        rootfs: cfg.rootfs.clone(),
+        snapshot: "",
+        ready_ms,
+        created_at: created,
+        ingress: [],
+    }
+    save_meta(cfg, final)?
+    CreateResult { name: name.clone(), ready_ms, pid }
+}
+
+priv fn lock_managed_template(snap: str) -> std.os.Fd needs { std.os.Libc, std.sys.Fs } fails { Fail } {
+    let template = dirname(snap)
+    let before = match path_lstat(template, "managed template directory")? {
+        .Some(st) => {
+            check_private_dir_stat(st, "managed template directory")?
+            st
+        },
+        .None => fail Fail { message: "managed template directory is missing: ${template}" },
+    }
+    let open_flags: i32 = std.os.O_RDONLY | 0o200000 | 0o400000 | std.os.O_CLOEXEC
+    let fd = try {
+        std.os.open(template, open_flags, 0u32)?
+    } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT || code == std.os.ENOTDIR {
+                fail Fail { message: "managed template directory is missing or not a directory: ${template}" }
+            } else if code == std.os.ELOOP {
+                fail Fail { message: "managed template directory was replaced by a symlink: ${template}" }
+            } else {
+                fail Fail { message: "cannot open managed template directory ${template} (errno ${code})" }
+            }
+        },
+    }
+    errdefer std.os.close_quiet(move fd)
+    let opened = try {
+        fd.borrow().fstat()?
+    } catch {
+        std.os.Errno { code } => fail Fail { message: "cannot inspect managed template directory ${template} (errno ${code})" },
+    }
+    check_private_dir_stat(opened, "managed template directory")?
+    if !same_file_id(before, opened) {
+        fail Fail { message: "managed template directory was replaced while opening: ${template}" }
+    }
+    try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.SharedNonBlocking)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            if kind is .WouldBlock {
+                fail Fail { message: "managed template directory is busy: ${template}" }
+            }
+            fail Fail { message: "cannot lock managed template directory ${template}: ${kind.message()}" }
+        },
+    }
+    let after = match path_lstat(template, "managed template directory")? {
+        .Some(st) => st,
+        .None => fail Fail { message: "managed template directory disappeared while locking: ${template}" },
+    }
+    if !same_file_id(opened, after) {
+        fail Fail { message: "managed template directory was replaced while locking: ${template}" }
+    }
+    fd
+}
+
+priv fn cmd_fork(cfg: Config, name: str, snap_raw: str) -> ForkResult needs { LinuxSys, std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Process } fails { Fail } {
+    validate_name(name)?
+    validate_assets(cfg, false)?
+    let snap = abs_path(snap_raw, "--snapshot")?
+    match image_dir_for_snapshot(cfg, snap) {
+        .Some(image_dir) => {
+            let dir_fd = lock_image_dir(image_dir.clone())?
+            defer std.os.close_quiet(move dir_fd)
+            let images_root = std.path.join(cfg.home, "images")
+            match path_lstat(images_root, "images directory")? {
+                .Some(st) => check_owned_dir_stat(st, "images directory")?,
+                .None => fail Fail { message: "images directory is missing: ${images_root}" },
+            }
+            let lock_dir = std.path.join(images_root, ".locks")
+            ensure_owned_dir(lock_dir, "image lock directory")?
+            let image_name = basename(image_dir)
+            let go_lock = std.path.join(lock_dir, "${sha256_hex(image_name)}.lock")
+            let go_fd = lock_regular_file_shared(go_lock, "image lock")?
+            defer std.os.close_quiet(move go_fd)
+            let template_hash = sha256_hex(image_dir)
+            let prep_lock = std.path.join(images_root, ".biodome-images-lock-${template_hash[0..16]}")
+            let prep_fd = lock_regular_file_shared(prep_lock, "image prepare lock")?
+            defer std.os.close_quiet(move prep_fd)
+            cmd_fork_locked(cfg, name, snap)?
+        },
+        .None => {
+            if is_managed_template_snapshot(snap) {
+                let lock_fd = lock_managed_template(snap)?
+                defer std.os.close_quiet(move lock_fd)
+                cmd_fork_locked(cfg, name, snap)?
+            } else {
+                cmd_fork_locked(cfg, name, snap)?
+            }
+        },
+    }
+}
+
+priv fn cmd_fork_locked(cfg: Config, name: str, snap: str) -> ForkResult needs { LinuxSys, std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Process } fails { Fail } {
+    let snap = validate_snapshot_dir(cfg, snap)?
+    let image_fields = fork_image_fields(cfg, snap)?
+    let image_name = image_fields.0
+    let image_mem = image_fields.1
+    let image_vcpus = image_fields.2
+    ensure_runtime_home(cfg)?
+    let dir = vmdir(cfg, name)
+    match path_lstat(dir, "sandbox directory")? {
+        .Some(_) => fail Fail { message: "sandbox '${name}' already exists" },
+        .None => {},
+    }
+    let api = std.path.join(dir, "api.sock")
+    let vsock = std.path.join(dir, "vsock.sock")
+    check_socket_path(api, "Firecracker API socket")?
+    check_socket_path(vsock, "vsock socket")?
+    create_private_dir_new(dir, "sandbox directory")?
+    errdefer remove_tree_quiet(dir)
+    let timer = std.time.Timer.start()
+    let pid = spawn_firecracker(cfg, name, dir)?
+    errdefer stop_owned_pid_quiet(pid, api, name)
+    let created = now_rfc3339()
+    let initial = Meta {
+        name: name.clone(),
+        pid,
+        vsock: vsock.clone(),
+        api: api.clone(),
+        mem_mib: image_mem,
+        vcpus: image_vcpus,
+        image: image_name.clone(),
+        rootfs: "",
+        snapshot: snap.clone(),
+        ready_ms: 0,
+        created_at: created.clone(),
+        ingress: [],
+    }
+    save_meta(cfg, initial)?
+    wait_api(api, 5000)?
+    restore_vm(api, vsock, snap)?
+    wait_guest_ready(vsock)?
+    let ready_ms = timer.elapsed_ms()
+    let final = Meta {
+        name: name.clone(),
+        pid,
+        vsock: vsock.clone(),
+        api: api.clone(),
+        mem_mib: image_mem,
+        vcpus: image_vcpus,
+        image: image_name,
+        rootfs: "",
+        snapshot: snap,
+        ready_ms,
+        created_at: created,
+        ingress: [],
+    }
+    save_meta(cfg, final)?
+    ForkResult { name: name.clone(), ready_ms, pid }
+}
+
+priv fn ensure_snapshot_out_dir(out: str, cfg: Config, dir: str) needs { std.os.Libc, std.sys.Fs, std.sys.FsSys } fails { Fail } {
+    if out == "/" || out == cfg.home || out == cfg.sandboxes || out == dir {
+        fail Fail { message: "refusing unsafe snapshot output directory: ${out}" }
+    }
+    match path_lstat(out, "snapshot output directory")? {
+        .Some(st) => check_private_dir_stat(st, "snapshot output directory")?,
+        .None => {
+            try {
+                std.sys.Fs.create_dir_mode(out, 0o700)?
+            } catch {
+                std.sys.IoError { kind: _, path: _ } => fail Fail { message: "cannot create snapshot output directory: ${out}" },
+            }
+            validate_private_dir(out, "snapshot output directory")?
+        },
+    }
+}
+
+priv fn cmd_snapshot(cfg: Config, name: str, out_arg: Option<str>) -> SnapshotResult needs { LinuxSys, std.os.Libc, std.sys.Fs, std.sys.FsSys, std.sys.Clock, std.sys.Process } fails { Fail } {
+    validate_name(name)?
+    if !validate_runtime_home(cfg)? {
+        fail Fail { message: "runtime home does not exist" }
+    }
+    let dir = vmdir(cfg, name)
+    validate_private_dir(dir, "sandbox directory")?
+    let meta = load_meta(cfg, name)?
+    let out = match out_arg {
+        .Some(v) => abs_path(v, "--out")?,
+        .None => std.path.join(dir, "snapshot"),
+    }
+    ensure_snapshot_out_dir(out, cfg, dir)?
+    let vmstate = std.path.join(out, "snapshot.vmstate")
+    let memfile = std.path.join(out, "snapshot.mem")
+    match path_lstat(vmstate, "snapshot.vmstate")? {
+        .Some(_) => fail Fail { message: "snapshot output already contains snapshot.vmstate: ${out}" },
+        .None => {},
+    }
+    match path_lstat(memfile, "snapshot.mem")? {
+        .Some(_) => fail Fail { message: "snapshot output already contains snapshot.mem: ${out}" },
+        .None => {},
+    }
+    if !pid_ours(meta.pid, meta.api, meta.name) {
+        fail Fail { message: "sandbox '${name}' is not running" }
+    }
+    let timer = std.time.Timer.start()
+    api_call(meta.api, "PATCH", "/vm", "{\"state\":\"Paused\"}", "pause sandbox")?
+    api_call(meta.api, "PUT", "/snapshot/create", snapshot_create_body(vmstate, memfile)?, "snapshot create")?
+    let snapshot_ms = timer.elapsed_ms()
+    if !stop_pid(meta.pid, meta.api, meta.name) {
+        fail Fail { message: "snapshot created but Firecracker process ${meta.pid} could not be stopped" }
+    }
+    SnapshotResult { name: name.clone(), snapshot: out, snapshot_ms }
+}
+
+priv fn validate_snapshot_dir(cfg: Config, raw: str) -> str needs { std.os.Libc, std.sys.FsSys } fails { Fail } {
+    let snap = abs_path(raw, "--snapshot")?
+    let is_image = image_dir_for_snapshot(cfg, snap).is_some()
+    match path_lstat(snap, "snapshot directory")? {
+        .Some(st) => {
+            if is_image {
+                check_owned_dir_stat(st, "snapshot directory")?
+            } else {
+                check_private_dir_stat(st, "snapshot directory")?
+            }
+        },
+        .None => fail Fail { message: "snapshot directory not found: ${snap}" },
+    }
+    require_owned_regular_file(std.path.join(snap, "snapshot.vmstate"), "snapshot.vmstate")?
+    require_owned_regular_file(std.path.join(snap, "snapshot.mem"), "snapshot.mem")?
+    snap
+}
+
+priv fn safe_offline_sandbox_entry(name: str) -> bool {
+    name == "vm.json" ||
+    name == "api.sock" ||
+    name == "vsock.sock" ||
+    name == "serial.log" ||
+    name == "firecracker.log" ||
+    name == "snapshot"
+}
+
+priv fn meta_has_network_info(text: str) -> bool {
+    let raw = std.bytes.of_str(text)
+    let view = raw.view_of()
+    let network_field = try {
+        std.json.Cursor.new(view).get_field("network")?
+    } catch {
+        std.json.Bad { at: _, field: _, expected: _, found: _ } => return true,
+    }
+    match network_field {
+        .Some(_) => return true,
+        .None => {},
+    }
+    for key in ["ingress", "egress"] {
+        let field = try {
+            std.json.Cursor.new(view).get_field(key)?
+        } catch {
+            std.json.Bad { at: _, field: _, expected: _, found: _ } => return true,
+        }
+        match move field {
+            .Some(cursor) => {
+                let cur = cursor
+                let first = try {
+                    cur.next_elem()?
+                } catch {
+                    std.json.Bad { at: _, field: _, expected: _, found: _ } => return true,
+                }
+                match first {
+                    .Some(_) => return true,
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    false
+}
+
+priv fn can_skip_network_stop(cfg: Config, name: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let dir = vmdir(cfg, name)
+    let st_opt = try {
+        path_lstat(dir, "sandbox directory")?
+    } catch {
+        Fail { message: _ } => return false,
+    }
+    match st_opt {
+        .None => return false,
+        .Some(st) => {
+            try {
+                check_private_dir_stat(st, "sandbox directory")?
+            } catch {
+                Fail { message: _ } => return false,
+            }
+        },
+    }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return false,
+    }
+    for entry in entries {
+        if entry.kind is .Symlink {
+            return false
+        }
+        if !safe_offline_sandbox_entry(entry.name) {
+            return false
+        }
+    }
+    let meta_path = std.path.join(dir, "vm.json")
+    let meta_st = try {
+        path_lstat(meta_path, "sandbox metadata")?
+    } catch {
+        Fail { message: _ } => return false,
+    }
+    match meta_st {
+        .None => return false,
+        .Some(st) => {
+            if (std.sys.stat_mode(st) & 0o170000) != 0o100000 {
+                return false
+            }
+            let euid = match std.os.current_euid() {
+                .Some(v) => v,
+                .None => return false,
+            }
+            if std.sys.stat_uid(st) != euid {
+                return false
+            }
+        },
+    }
+    let text = try {
+        std.sys.Fs.read_text(meta_path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => return false,
+        std.Malformed { at: _ } => return false,
+    }
+    let meta = try {
+        parse_meta(text)?
+    } catch {
+        Fail { message: _ } => return false,
+    }
+    if meta.name != name || meta.ingress.len() > 0 {
+        return false
+    }
+    !meta_has_network_info(text)
+}
+
+priv fn stop_sibling_network(name: str) needs { std.os.Libc, std.sys.Process } fails { Fail } {
+    let exe = try {
+        std.sys.Process.self_path()?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Fail { message: "cannot determine executable path for network helper" },
+    }
+    let helper = std.path.join(dirname(exe), "biodome-network")
+    match path_lstat(helper, "network helper")? {
+        .None => return,
+        .Some(st) => {
+            let mode = std.sys.stat_mode(st)
+            if (mode & 0o170000) != 0o100000 {
+                fail Fail { message: "network helper is not a regular file: ${helper}" }
+            }
+            if std.sys.stat_uid(st) != current_euid()? {
+                fail Fail { message: "network helper is not owned by the current user: ${helper}" }
+            }
+            if (mode & 0o111) == 0 {
+                fail Fail { message: "network helper is not executable: ${helper}" }
+            }
+        },
+    }
+    let cmd = std.sys.command(helper)
+    std.sys.arg(mut cmd, "stop")
+    std.sys.arg(mut cmd, name)
+    let output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => fail Fail { message: "cannot execute biodome-network stop for '${name}': ${kind.message()}" },
+    }
+    match output.status {
+        .Code { code } => {
+            if code != 0 {
+                let detail = output.stderr.trim()
+                if detail.len() > 0 {
+                    fail Fail { message: "biodome-network stop '${name}' failed (exit ${code}): ${detail}" }
+                }
+                fail Fail { message: "biodome-network stop '${name}' failed (exit ${code})" }
+            }
+        },
+        .Signal { number } => fail Fail { message: "biodome-network stop '${name}' was terminated by signal ${number}" },
+        .Unknown => fail Fail { message: "biodome-network stop '${name}' ended with an unknown status" },
+    }
+}
+
+priv fn cmd_rm(cfg: Config, name: str) needs { LinuxSys, std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fail } {
+    validate_name(name)?
+    if !can_skip_network_stop(cfg, name) {
+        stop_sibling_network(name)?
+    }
+    if !validate_runtime_home(cfg)? {
+        return
+    }
+    let dir = vmdir(cfg, name)
+    match path_lstat(dir, "sandbox directory")? {
+        .None => return,
+        .Some(st) => check_private_dir_stat(st, "sandbox directory")?,
+    }
+    let meta_path = std.path.join(dir, "vm.json")
+    match path_lstat(meta_path, "sandbox metadata")? {
+        .Some(_) => {
+            let meta = load_meta(cfg, name)?
+            if !stop_pid(meta.pid, meta.api, meta.name) {
+                fail Fail { message: "failed to stop Firecracker process ${meta.pid} for sandbox '${name}'" }
+            }
+        },
+        .None => {},
+    }
+    try {
+        std.sys.Fs.remove_tree(dir)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Fail { message: "failed to remove sandbox directory: ${dir}" },
+    }
+}
+
+priv fn cmd_ls(cfg: Config, as_json: bool) needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { Fail } {
+    if !validate_runtime_home(cfg)? {
+        let empty = if as_json { "[]\n" } else { "" }
+        if empty.len() > 0 {
+            write_stdout(empty)?
+        }
+        return
+    }
+    let sandboxes_exists = match path_lstat(cfg.sandboxes, "sandboxes directory")? {
+        .Some(st) => {
+            check_private_dir_stat(st, "sandboxes directory")?
+            true
+        },
+        .None => false,
+    }
+    let rows: Vec<SandboxInfo> = []
+    if sandboxes_exists {
+        let entries = try {
+            std.sys.Fs.list(cfg.sandboxes)?
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => fail Fail { message: "cannot list sandboxes directory: ${cfg.sandboxes}" },
+        }
+        for entry in entries {
+            if entry.kind is .Dir && valid_name(entry.name) {
+                let maybe: Option<Meta> = try {
+                    .Some(load_meta(cfg, entry.name)?)
+                } catch {
+                    Fail { message: _ } => .None,
+                }
+                if maybe is .Some(m) {
+                    let status = if pid_ours(m.pid, m.api, m.name) { "running" } else { "stopped" }
+                    let ingress = if m.ingress.len() > 0 {
+                        m.ingress.clone()
+                    } else {
+                        read_netd_ingress(cfg, m.name.clone())
+                    }
+                    rows.push(SandboxInfo {
+                        name: m.name,
+                        status,
+                        pid: m.pid,
+                        mem_mib: m.mem_mib,
+                        vcpus: m.vcpus,
+                        ready_ms: m.ready_ms,
+                        image: m.image,
+                        created_at: m.created_at,
+                        ingress,
+                    })
+                }
+            }
+        }
+    }
+    if as_json {
+        let text = ls_json(rows)?
+        write_stdout(text)?
+    } else {
+        for r in rows {
+            let line = "${r.name} ${r.status} ${r.mem_mib} MiB ${r.vcpus} vcpu ready=${r.ready_ms}ms ${r.image}\n"
+            write_stdout(line)?
+        }
+    }
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } fails { Fail } {
+    let raw = std.bytes.of_str(text)
+    let view = raw.view_of()
+    try {
+        std.sys.Stdio.write_out(view)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail Fail { message: "cannot write standard output" },
+    }
+}
+
+// ---------------------------------------------------------------- CLI
+
+priv fn run(args: Vec<str>) -> u8 needs { LinuxSys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { Fail } {
+    if args.len() < 1 {
+        fail Fail { message: usage() }
+    }
+    let cmd = args[0]
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        write_stdout(usage())?
+        return 0
+    }
+    if cmd == "version" || cmd == "--version" {
+        write_stdout("microvm 0.1.0\n")?
+        return 0
+    }
+    let cfg = load_config()?
+    if cmd == "create" {
+        let name = ""
+        let has_name = false
+        let mem_opt: Option<u64> = .None
+        let vcpu_opt: Option<u64> = .None
+        let i = 1
+        while i < args.len() {
+            let arg = args[i]
+            if arg == "--mem" {
+                if i + 1 >= args.len() {
+                    fail Fail { message: "--mem requires a value" }
+                }
+                if mem_opt is .Some(_) {
+                    fail Fail { message: "duplicate --mem option" }
+                }
+                let v = parse_u64_arg(args[i + 1], "--mem")?
+                mem_opt = .Some(v)
+                i += 2
+            } else if arg.starts_with("--mem=") {
+                if mem_opt is .Some(_) {
+                    fail Fail { message: "duplicate --mem option" }
+                }
+                let v = parse_u64_arg(arg[6..].trim(), "--mem")?
+                mem_opt = .Some(v)
+                i += 1
+            } else if arg == "--vcpu" {
+                if i + 1 >= args.len() {
+                    fail Fail { message: "--vcpu requires a value" }
+                }
+                if vcpu_opt is .Some(_) {
+                    fail Fail { message: "duplicate --vcpu option" }
+                }
+                let v = parse_u64_arg(args[i + 1], "--vcpu")?
+                vcpu_opt = .Some(v)
+                i += 2
+            } else if arg.starts_with("--vcpu=") {
+                if vcpu_opt is .Some(_) {
+                    fail Fail { message: "duplicate --vcpu option" }
+                }
+                let v = parse_u64_arg(arg[7..].trim(), "--vcpu")?
+                vcpu_opt = .Some(v)
+                i += 1
+            } else if arg.starts_with("-") {
+                fail Fail { message: "unknown option '${arg}'" }
+            } else {
+                if has_name {
+                    fail Fail { message: "unexpected argument '${arg}'" }
+                }
+                name = arg.clone()
+                has_name = true
+                i += 1
+            }
+        }
+        if !has_name {
+            fail Fail { message: "create requires a sandbox NAME" }
+        }
+        let result = cmd_create(cfg, name, mem_opt, vcpu_opt)?
+        write_stdout(result_create_json(result)?)?
+        return 0
+    }
+    if cmd == "snapshot" {
+        let name = ""
+        let has_name = false
+        let out_opt: Option<str> = .None
+        let i = 1
+        while i < args.len() {
+            let arg = args[i]
+            if arg == "--out" {
+                if i + 1 >= args.len() {
+                    fail Fail { message: "--out requires a value" }
+                }
+                if out_opt is .Some(_) {
+                    fail Fail { message: "duplicate --out option" }
+                }
+                out_opt = .Some(args[i + 1].clone())
+                i += 2
+            } else if arg.starts_with("--out=") {
+                if out_opt is .Some(_) {
+                    fail Fail { message: "duplicate --out option" }
+                }
+                let v = arg[6..].trim()
+                if v.len() == 0 {
+                    fail Fail { message: "--out requires a non-empty value" }
+                }
+                out_opt = .Some(v.clone())
+                i += 1
+            } else if arg.starts_with("-") {
+                fail Fail { message: "unknown option '${arg}'" }
+            } else {
+                if has_name {
+                    fail Fail { message: "unexpected argument '${arg}'" }
+                }
+                name = arg.clone()
+                has_name = true
+                i += 1
+            }
+        }
+        if !has_name {
+            fail Fail { message: "snapshot requires a sandbox NAME" }
+        }
+        let result = cmd_snapshot(cfg, name, out_opt)?
+        write_stdout(result_snapshot_json(result)?)?
+        return 0
+    }
+    if cmd == "fork" {
+        let name = ""
+        let has_name = false
+        let snap_opt: Option<str> = .None
+        let i = 1
+        while i < args.len() {
+            let arg = args[i]
+            if arg == "--snapshot" {
+                if i + 1 >= args.len() {
+                    fail Fail { message: "--snapshot requires a value" }
+                }
+                if snap_opt is .Some(_) {
+                    fail Fail { message: "duplicate --snapshot option" }
+                }
+                snap_opt = .Some(args[i + 1].clone())
+                i += 2
+            } else if arg.starts_with("--snapshot=") {
+                if snap_opt is .Some(_) {
+                    fail Fail { message: "duplicate --snapshot option" }
+                }
+                let v = arg[11..].trim()
+                if v.len() == 0 {
+                    fail Fail { message: "--snapshot requires a non-empty value" }
+                }
+                snap_opt = .Some(v.clone())
+                i += 1
+            } else if arg.starts_with("-") {
+                fail Fail { message: "unknown option '${arg}'" }
+            } else {
+                if has_name {
+                    fail Fail { message: "unexpected argument '${arg}'" }
+                }
+                name = arg.clone()
+                has_name = true
+                i += 1
+            }
+        }
+        if !has_name {
+            fail Fail { message: "fork requires a sandbox NAME" }
+        }
+        let snap = match snap_opt {
+            .Some(v) => v,
+            .None => fail Fail { message: "fork requires --snapshot DIR" },
+        }
+        let result = cmd_fork(cfg, name, snap)?
+        write_stdout(result_fork_json(result)?)?
+        return 0
+    }
+    if cmd == "rm" {
+        if args.len() != 2 {
+            fail Fail { message: "rm requires exactly one sandbox NAME" }
+        }
+        if args[1].starts_with("-") {
+            fail Fail { message: "unknown option '${args[1]}'" }
+        }
+        cmd_rm(cfg, args[1])?
+        return 0
+    }
+    if cmd == "ls" {
+        let as_json = false
+        let i = 1
+        while i < args.len() {
+            let arg = args[i]
+            if arg == "--json" {
+                as_json = true
+                i += 1
+            } else {
+                fail Fail { message: "unknown option or argument '${arg}'" }
+            }
+        }
+        cmd_ls(cfg, as_json)?
+        return 0
+    }
+    fail Fail { message: "unknown command '${cmd}'\n${usage()}" }
+}
+
+pub fn main() -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    std.sys.Process.ignore_sigpipe()
+    let args = std.os.args()
+    provide { std.Unsafe, LinuxSys } {
+        try {
+            run(args)?
+        } catch {
+            Fail { message } => {
+                std.sys.Stdio.eprintln("error: ${message}")
+                1
+            },
+        }
+    }
+}

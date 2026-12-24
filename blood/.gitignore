@@ -1,0 +1,10 @@
+# Local compiler binaries, compiler stores, and build outputs.
+/bin/
+/.toolchain/
+.blood/
+.build/
+*/bin/
+
+# Python test bytecode.
+__pycache__/
+*.pyc
