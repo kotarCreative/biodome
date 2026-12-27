@@ -15,6 +15,9 @@ npx @kotarcreative/biodome down
 If a check fails, run `npx @kotarcreative/biodome doctor --fix` in your
 terminal to review suggested repairs before applying them.
 
+`biodome gc` previews unused caches across local projects.
+Use `biodome gc --older-than 30d --apply` to delete eligible caches older than 30 days.
+
 See the [documentation](https://github.com/kotarCreative/biodome/blob/main/docs/index.md)
 for more targets and configuration options. For programmatic use, install
 `@kotarcreative/biodome-core`. This package continues to export the existing

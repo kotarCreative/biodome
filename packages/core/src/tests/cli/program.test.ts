@@ -22,6 +22,79 @@ function testProgram(workflows: NonNullable<ProgramDependencies["workflows"]>) {
 }
 
 describe("CLI program parsing", () => {
+  it("previews cross-project GC by default without creating project events", async () => {
+    const gc = vi.fn(() => Effect.succeed({ items: [], warnings: [], errors: [] }));
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+    try {
+      await testProgram({ gc }).program.parseAsync(["node", "biodome", "gc", "--json"]);
+      expect(gc).toHaveBeenCalledWith(
+        expect.objectContaining({
+          apply: false,
+          cutoffMs: Date.now() - 7 * 86_400_000,
+        }),
+      );
+      expect(log).toHaveBeenCalledOnce();
+      expect(JSON.parse(log.mock.calls[0][0])).toMatchObject({ dryRun: true, removed: 0 });
+    } finally {
+      now.mockRestore();
+      log.mockRestore();
+    }
+  });
+
+  it("limits custom state collection to microVM caches and reports partial failures", async () => {
+    const gc = vi.fn(() =>
+      Effect.succeed({
+        items: [],
+        warnings: [],
+        errors: ["Unable to inspect state"],
+      }),
+    );
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const { program } = testProgram({ gc });
+      await expect(
+        program.parseAsync([
+          "node",
+          "biodome",
+          "gc",
+          "--apply",
+          "--older-than",
+          "48h",
+          "--state-dir",
+          "/tmp/state",
+        ]),
+      ).rejects.toThrow("Garbage collection incomplete");
+      expect(gc).toHaveBeenCalledWith(
+        expect.objectContaining({
+          apply: true,
+          only: "microvm",
+          stateDir: "/tmp/state",
+        }),
+      );
+      expect(log).toHaveBeenCalledWith(expect.stringContaining("Unable to inspect state"));
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it.each([
+    ["--dry-run", "--apply"],
+    ["--older-than", "0d"],
+    ["--older-than", "-1h"],
+    ["--older-than", "7days"],
+    ["--only", "all"],
+    ["--profile", "qa"],
+    ["--state-dir", "/tmp/state", "--only", "docker"],
+  ])("rejects unsafe gc arguments %s %s before scanning", async (...args) => {
+    const gc = vi.fn(() => Effect.succeed({ items: [], warnings: [], errors: [] }));
+    const { program } = testProgram({ gc });
+    await expect(
+      exitOverrides(program).parseAsync(["node", "biodome", "gc", ...args]),
+    ).rejects.toThrow();
+    expect(gc).not.toHaveBeenCalled();
+  });
+
   it("forwards complete executable names and argument arrays to exec", async () => {
     const exec = vi.fn(() => Effect.succeed({ message: "completed" }));
     const { program } = testProgram({ exec });

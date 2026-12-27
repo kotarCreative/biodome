@@ -25,6 +25,11 @@ use `biodome status` to check health, `biodome shell` to open a Compose shell,
 and `biodome down` to stop it. To work with another target, name it explicitly
 in each command, for example `biodome up dev` and `biodome status dev`.
 
+## Reclaim disk space
+
+Run `biodome gc --dry-run` from any directory to preview old local caches.
+See [garbage collection](gc.md) for runtime filters and deletion safeguards.
+
 ## Troubleshooting
 
 From the root of a trusted checkout, run `biodome doctor` before your first

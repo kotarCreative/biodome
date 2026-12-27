@@ -29,8 +29,7 @@ export function initializeCliEnvironment(
   loadBiodomeEnv(rootDir);
 }
 
-/** Commands that must not create project files before parsing arguments. */
-export function isReadOnlyInvocation(argv: readonly string[]): boolean {
+export function invocationCommand(argv: readonly string[]): string | undefined {
   for (let index = 0; index < argv.length; index++) {
     const argument = argv[index];
     if (argument === "--profile") {
@@ -38,7 +37,13 @@ export function isReadOnlyInvocation(argv: readonly string[]): boolean {
       continue;
     }
     if (argument === "--no-events" || argument.startsWith("-")) continue;
-    return argument === "doctor";
+    return argument;
   }
-  return false;
+  return undefined;
+}
+
+/** Commands that must not create project files before parsing arguments. */
+export function isReadOnlyInvocation(argv: readonly string[]): boolean {
+  const command = invocationCommand(argv);
+  return command === "doctor" || command === "gc";
 }

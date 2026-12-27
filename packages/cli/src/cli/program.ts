@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { Command, InvalidArgumentError } from "commander";
+import { Command, InvalidArgumentError, Option } from "commander";
 import { Effect, Layer } from "effect";
 import * as ChildProcessSpawner from "effect/unstable/process/ChildProcessSpawner";
 import { listProfiles } from "@kotarcreative/biodome-core";
@@ -11,6 +11,7 @@ import {
   NoOpEventStoreLive,
   NodeRuntime,
   ProfileSelection,
+  RuntimeError,
   VERSION,
   eventLogPath,
   profileTargetName,
@@ -18,7 +19,7 @@ import {
   readRunRecordEffect,
   validateProfileName,
 } from "@kotarcreative/biodome-core/operations";
-import type { SandboxError } from "@kotarcreative/biodome-core/operations";
+import type { CollectionOptions, SandboxError } from "@kotarcreative/biodome-core/operations";
 import { runSafe } from "./helpers.js";
 import {
   buildWorkflow,
@@ -33,6 +34,7 @@ import {
 } from "./workflows/target.js";
 import { configValidateWorkflow, targetValidateWorkflow } from "./workflows/config.js";
 import { doctorWorkflow, formatDoctorReport } from "./workflows/doctor.js";
+import { formatGc, gcWorkflow, parseAge } from "./workflows/gc.js";
 import { envConfigWorkflow } from "./workflows/env.js";
 import { eventQuery, eventsWorkflow, eventPageWorkflow } from "./workflows/events.js";
 import {
@@ -125,6 +127,7 @@ export interface ProgramDependencies {
   readonly workflows?: {
     readonly init?: typeof initWorkflow;
     readonly doctor?: typeof doctorWorkflow;
+    readonly gc?: typeof gcWorkflow;
     readonly build?: typeof buildWorkflow;
     readonly up?: typeof upWorkflow;
     readonly down?: typeof downWorkflow;
@@ -231,6 +234,49 @@ export function createProgram(dependencies: ProgramDependencies = {}): Command {
   const logMessage = (value: { message: string }) => {
     console.log(value.message);
   };
+
+  program
+    .command("gc")
+    .description("Preview unused Biodome caches across local projects")
+    .option("--dry-run", "Preview without deleting (default)")
+    .addOption(new Option("--apply", "Delete eligible caches").conflicts("dryRun"))
+    .addOption(
+      new Option("--older-than <age>", "Minimum age in hours or days")
+        .argParser(parseAge)
+        .default(7 * 86_400_000, "7d"),
+    )
+    .addOption(
+      new Option("--only <runtime>", "Limit collection to one runtime").choices([
+        "docker",
+        "microvm",
+      ]),
+    )
+    .option("--state-dir <path>", "Scan a custom microVM state directory only")
+    .option("--json", "Print the collection report as JSON")
+    .action((options) => {
+      if (program.opts().profile !== undefined)
+        program.error("gc is global; --profile is not supported");
+      if (
+        options.stateDir !== undefined &&
+        (!options.stateDir.trim() || options.only === "docker")
+      ) {
+        program.error("--state-dir requires a nonempty microVM state directory");
+      }
+      const request: CollectionOptions = {
+        apply: options.apply === true,
+        cutoffMs: Date.now() - options.olderThan,
+        only: options.stateDir ? "microvm" : options.only,
+        stateDir: options.stateDir,
+      };
+      return executePlain(
+        (workflows.gc ?? gcWorkflow)(request),
+        (result) => console.log(formatGc(result, request, options.json)),
+        (result) =>
+          result.errors.length
+            ? new RuntimeError({ message: "Garbage collection incomplete" })
+            : undefined,
+      );
+    });
 
   program
     .command("profiles")

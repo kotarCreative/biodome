@@ -53,7 +53,7 @@ through `exec --env-from-host` is readable by guest code.
 | `exec`, `probe`, `ping`, `ready`, `push`, `pull` | `biodome-client` |
 | `ports`, `egress` | `biodome-network` |
 | `image import` | `biodome-images prepare` |
-| `image ls`, `image rm`, `policy`, `agent-hash`, `version`, `help` | this executable |
+| `image ls`, `image rm`, `image check-unused`, `policy`, `agent-hash`, `version`, `help` | this executable |
 | `shell`, `stat`, `bench-exec`, `netd` | not implemented (see Limitations) |
 
 All routed helpers receive the original arguments in order, inherit stdin,
@@ -133,6 +133,14 @@ network start behavior.
   refused.
 - It removes only validated managed entries one by one rather than recursively
   deleting an arbitrary tree.
+
+`image check-unused NAME` is the non-mutating eligibility probe for GC. It
+requires the image to exist and passes the same managed-identity, active
+process, sandbox, and prepared-snapshot checks as `image rm`. It takes the
+exclusive directory lock and checks an existing prepare lock without creating
+one; if no prepare lock file exists, the real `image rm` exclusive lock remains
+the authoritative race check. It never deletes or creates files and exits
+nonzero when the image is missing or unsafe.
 
 ## Other contracts
 

@@ -1557,6 +1557,57 @@ fn lock_prepare_file_exclusive(path: str, label: str) -> std.os.Fd needs { std.o
     fd
 }
 
+fn lock_existing_prepare_file_exclusive(path: str, label: str) -> std.os.Fd needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    let before = match path_lstat(path, label)? {
+        .Some(st) => st,
+        .None => fail Failure { message: "${label} disappeared before locking: ${path}" },
+    }
+    if kind_of(before) != 0o100000u16 {
+        fail Failure { message: "${label} is not a regular file: ${path}" }
+    }
+    if uid_of(before) != current_euid_or_fail()? {
+        fail Failure { message: "${label} is not owned by the current user: ${path}" }
+    }
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteNoFollow)?
+    } catch {
+        std.sys.IoError { kind, path: p } => fail Failure { message: "cannot open ${label} ${p}: ${kind.message()}" },
+    }
+    errdefer std.os.close_quiet(move fd)
+    let opened = try {
+        fd.borrow().fstat()?
+    } catch {
+        std.os.Errno { code } => fail Failure { message: "cannot inspect ${label} ${path} (errno ${code})" },
+    }
+    if kind_of(opened) != 0o100000u16 {
+        fail Failure { message: "${label} is not a regular file: ${path}" }
+    }
+    if uid_of(opened) != current_euid_or_fail()? {
+        fail Failure { message: "${label} is not owned by the current user: ${path}" }
+    }
+    if !same_file_id(opened, before) {
+        fail Failure { message: "${label} was replaced while opening: ${path}" }
+    }
+    try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+    } catch {
+        std.sys.IoError { kind, path: _ } => {
+            if kind is .WouldBlock {
+                fail Failure { message: "image is busy (prepare or fork lock): ${path}" }
+            }
+            fail Failure { message: "cannot lock ${label} ${path}: ${kind.message()}" }
+        },
+    }
+    let after = match path_lstat(path, label)? {
+        .Some(st) => st,
+        .None => fail Failure { message: "${label} disappeared while locking: ${path}" },
+    }
+    if !same_file_id(opened, after) {
+        fail Failure { message: "${label} was replaced while locking: ${path}" }
+    }
+    fd
+}
+
 fn image_prepare_lock_path(target: str) -> str {
     let parent = parent_of(target)
     let raw = std.bytes.of_str(target)
@@ -1917,6 +1968,193 @@ fn scan_prepared_for_image(home: str, target: str, canonical: str, ids: ManagedI
     }
 }
 
+fn verify_image_unused_under_locks(
+    home: str,
+    name: str,
+    target: str,
+    opened_dev: u64,
+    opened_ino: u64,
+    prep_path: str,
+    has_prep: bool,
+    prep_dev: u64,
+    prep_ino: u64,
+) -> ManagedImage needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    // Reverify the directory and prepare lock inodes after both locks.
+    let dir_after = match path_lstat(target.clone(), "image directory")? {
+        .Some(st) => st,
+        .None => fail Failure { message: "image directory disappeared while locking: ${target}" },
+    }
+    if std.sys.stat_dev(dir_after) != opened_dev || std.sys.stat_ino(dir_after) != opened_ino {
+        fail Failure { message: "image directory was replaced while locking: ${target}" }
+    }
+    if has_prep {
+        let prep_after = match path_lstat(prep_path.clone(), "image prepare lock")? {
+            .Some(st) => st,
+            .None => fail Failure { message: "image prepare lock disappeared while locking: ${prep_path}" },
+        }
+        if std.sys.stat_dev(prep_after) != prep_dev || std.sys.stat_ino(prep_after) != prep_ino {
+            fail Failure { message: "image prepare lock was replaced while locking: ${prep_path}" }
+        }
+    } else {
+        match path_lstat(prep_path.clone(), "image prepare lock")? {
+            .None => {},
+            .Some(_) => fail Failure { message: "image prepare lock appeared while checking: ${prep_path}" },
+        }
+    }
+
+    // Revalidate managed state under both locks.
+    let managed = validate_managed_image(target.clone())?
+    let canonical = try {
+        std.sys.Fs.resolve(target.clone())?
+    } catch {
+        std.sys.IoError { kind, path: _ } => fail Failure { message: "cannot resolve image directory ${target}; refusing image removal" },
+    }
+
+    scan_sandboxes_for_image(home.clone(), name.clone(), target.clone(), canonical.clone(), managed)?
+    scan_prepared_for_image(home.clone(), target.clone(), canonical.clone(), managed)?
+    scan_proc_for_image(target.clone(), canonical.clone(), managed)?
+
+    if !has_prep {
+        match path_lstat(prep_path, "image prepare lock")? {
+            .None => {},
+            .Some(_) => fail Failure { message: "image prepare lock appeared while checking: ${prep_path}" },
+        }
+    }
+    managed
+}
+
+fn verify_probe_target_unchanged(target: str, opened_dev: u64, opened_ino: u64) needs { std.os.Libc, std.sys.Fs } fails { Failure } {
+    // Probe is non-mutating, but still confirm the target was not swapped.
+    let final_dir = match path_lstat(target.clone(), "image directory")? {
+        .Some(st) => st,
+        .None => fail Failure { message: "image directory disappeared during validation: ${target}" },
+    }
+    if std.sys.stat_dev(final_dir) != opened_dev || std.sys.stat_ino(final_dir) != opened_ino {
+        fail Failure { message: "image directory was replaced during validation: ${target}" }
+    }
+    let _ = validate_managed_image(target)?
+}
+
+fn process_managed_image(home: str, name: str, target: str, remove: bool) -> u8 needs {
+    std.os.Libc,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.FsSys,
+} fails { Failure } {
+    // Refuse unrecognized trees before taking locks (and creating a lock file).
+    let preflight = validate_managed_image(target.clone())?
+    let _ = preflight
+
+    let dir_fd = lock_image_dir_exclusive(target.clone())?
+    errdefer std.sys.Fs.close_quiet(move dir_fd)
+    let opened = try {
+        dir_fd.borrow().fstat()?
+    } catch {
+        std.os.Errno { code } => fail Failure { message: "cannot inspect locked image directory (errno ${code})" },
+    }
+    let opened_dev = std.sys.stat_dev(opened)
+    let opened_ino = std.sys.stat_ino(opened)
+    let prep_path = image_prepare_lock_path(target.clone())
+
+    if remove {
+        let prep_fd = lock_prepare_file_exclusive(prep_path.clone(), "image prepare lock")?
+        errdefer std.os.close_quiet(move prep_fd)
+        let prep_opened = try {
+            prep_fd.borrow().fstat()?
+        } catch {
+            std.os.Errno { code } => fail Failure { message: "cannot inspect image prepare lock (errno ${code})" },
+        }
+        let prep_dev = std.sys.stat_dev(prep_opened)
+        let prep_ino = std.sys.stat_ino(prep_opened)
+
+        let _ = verify_image_unused_under_locks(
+            home.clone(),
+            name.clone(),
+            target.clone(),
+            opened_dev,
+            opened_ino,
+            prep_path.clone(),
+            true,
+            prep_dev,
+            prep_ino,
+        )?
+
+        // Reverify the target inode and identity immediately before deletion.
+        let final_dir = match path_lstat(target.clone(), "image directory")? {
+            .Some(st) => st,
+            .None => fail Failure { message: "image directory disappeared during validation: ${target}" },
+        }
+        if std.sys.stat_dev(final_dir) != opened_dev || std.sys.stat_ino(final_dir) != opened_ino {
+            fail Failure { message: "image directory was replaced during validation: ${target}" }
+        }
+        let final_managed = validate_managed_image(target.clone())?
+
+        delete_managed_image(target.clone(), final_managed)?
+        std.os.close_quiet(move prep_fd)
+        std.sys.Fs.close_quiet(move dir_fd)
+        return 0u8
+    }
+
+    // Never create the prepare lock while probing; only inspect an existing one.
+    let prep_present = match path_lstat(prep_path.clone(), "image prepare lock")? {
+        .None => false,
+        .Some(st) => {
+            if kind_of(st) != 0o100000u16 {
+                fail Failure { message: "image prepare lock is not a regular file: ${prep_path}" }
+            }
+            if uid_of(st) != current_euid_or_fail()? {
+                fail Failure { message: "image prepare lock is not owned by the current user: ${prep_path}" }
+            }
+            true
+        },
+    }
+    if prep_present {
+        let prep_fd = lock_existing_prepare_file_exclusive(prep_path.clone(), "image prepare lock")?
+        errdefer std.os.close_quiet(move prep_fd)
+        let prep_opened = try {
+            prep_fd.borrow().fstat()?
+        } catch {
+            std.os.Errno { code } => fail Failure { message: "cannot inspect image prepare lock (errno ${code})" },
+        }
+        let prep_dev = std.sys.stat_dev(prep_opened)
+        let prep_ino = std.sys.stat_ino(prep_opened)
+        let _ = verify_image_unused_under_locks(
+            home.clone(),
+            name.clone(),
+            target.clone(),
+            opened_dev,
+            opened_ino,
+            prep_path.clone(),
+            true,
+            prep_dev,
+            prep_ino,
+        )?
+        verify_probe_target_unchanged(target.clone(), opened_dev, opened_ino)?
+        std.os.close_quiet(move prep_fd)
+        std.sys.Fs.close_quiet(move dir_fd)
+        return 0u8
+    }
+
+    let _ = verify_image_unused_under_locks(
+        home.clone(),
+        name.clone(),
+        target.clone(),
+        opened_dev,
+        opened_ino,
+        prep_path.clone(),
+        false,
+        0u64,
+        0u64,
+    )?
+    verify_probe_target_unchanged(target.clone(), opened_dev, opened_ino)?
+    match path_lstat(prep_path, "image prepare lock")? {
+        .None => {},
+        .Some(_) => fail Failure { message: "image prepare lock appeared while checking: ${prep_path}" },
+    }
+    std.sys.Fs.close_quiet(move dir_fd)
+    0u8
+}
+
 fn remove_regular_strict(path: str, label: str) needs { std.os.Libc, std.sys.Fs } fails { Failure } {
     match path_lstat(path, label)? {
         .Some(st) => {
@@ -2010,74 +2248,35 @@ fn cmd_image_rm(args: Vec<str>) -> u8 needs {
         .None => return 0u8,
         .Some(st) => check_owned_dir_stat(st, "image directory")?,
     }
+    process_managed_image(home, name, target, true)?
+}
 
-    // Refuse unrecognized trees before taking locks (and creating a lock file).
-    let preflight = validate_managed_image(target)?
-    let _ = preflight
-
-    let dir_fd = lock_image_dir_exclusive(target)?
-    errdefer std.os.close_quiet(move dir_fd)
-    let opened = try {
-        dir_fd.borrow().fstat()?
-    } catch {
-        std.os.Errno { code } => fail Failure { message: "cannot inspect locked image directory (errno ${code})" },
+fn cmd_image_check_unused(args: Vec<str>) -> u8 needs {
+    std.os.Libc,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.FsSys,
+} fails { Failure } {
+    if args.len() != 1u64 {
+        fail Failure { message: "image check-unused requires a name" }
     }
-    let opened_dev = std.sys.stat_dev(opened)
-    let opened_ino = std.sys.stat_ino(opened)
-
-    let prep_path = image_prepare_lock_path(target)
-    let prep_fd = lock_prepare_file_exclusive(prep_path.clone(), "image prepare lock")?
-    errdefer std.os.close_quiet(move prep_fd)
-    let prep_opened = try {
-        prep_fd.borrow().fstat()?
-    } catch {
-        std.os.Errno { code } => fail Failure { message: "cannot inspect image prepare lock (errno ${code})" },
+    if args[0].starts_with("-") {
+        fail Failure { message: "unknown option '${args[0]}'" }
     }
-    let prep_dev = std.sys.stat_dev(prep_opened)
-    let prep_ino = std.sys.stat_ino(prep_opened)
-
-    // Reverify the directory and prepare lock inodes after both locks.
-    let dir_after = match path_lstat(target, "image directory")? {
-        .Some(st) => st,
-        .None => fail Failure { message: "image directory disappeared while locking: ${target}" },
+    let name = args[0]
+    validate_image_name(name)?
+    let home = home_path()?
+    let images = join_path(home, "images")
+    match path_lstat(images, "images directory")? {
+        .None => fail Failure { message: "images directory is missing: ${images}" },
+        .Some(st) => check_owned_dir_stat(st, "images directory")?,
     }
-    if std.sys.stat_dev(dir_after) != opened_dev || std.sys.stat_ino(dir_after) != opened_ino {
-        fail Failure { message: "image directory was replaced while locking: ${target}" }
+    let target = join_path(images, name)
+    match path_lstat(target, "image directory")? {
+        .None => fail Failure { message: "image directory is missing: ${target}" },
+        .Some(st) => check_owned_dir_stat(st, "image directory")?,
     }
-    let prep_after = match path_lstat(prep_path, "image prepare lock")? {
-        .Some(st) => st,
-        .None => fail Failure { message: "image prepare lock disappeared while locking: ${prep_path}" },
-    }
-    if std.sys.stat_dev(prep_after) != prep_dev || std.sys.stat_ino(prep_after) != prep_ino {
-        fail Failure { message: "image prepare lock was replaced while locking: ${prep_path}" }
-    }
-
-    // Revalidate managed state under both locks.
-    let managed = validate_managed_image(target)?
-    let canonical = try {
-        std.sys.Fs.resolve(target)?
-    } catch {
-        std.sys.IoError { kind, path: _ } => fail Failure { message: "cannot resolve image directory ${target}; refusing image removal" },
-    }
-
-    scan_sandboxes_for_image(home.clone(), name.clone(), target.clone(), canonical.clone(), managed)?
-    scan_prepared_for_image(home.clone(), target.clone(), canonical.clone(), managed)?
-    scan_proc_for_image(target.clone(), canonical.clone(), managed)?
-
-    // Reverify the target inode and identity immediately before deletion.
-    let final_dir = match path_lstat(target, "image directory")? {
-        .Some(st) => st,
-        .None => fail Failure { message: "image directory disappeared during validation: ${target}" },
-    }
-    if std.sys.stat_dev(final_dir) != opened_dev || std.sys.stat_ino(final_dir) != opened_ino {
-        fail Failure { message: "image directory was replaced during validation: ${target}" }
-    }
-    let final_managed = validate_managed_image(target)?
-
-    delete_managed_image(target.clone(), final_managed)?
-    std.os.close_quiet(move prep_fd)
-    std.os.close_quiet(move dir_fd)
-    0u8
+    process_managed_image(home, name, target, false)?
 }
 
 fn cmd_image(args: Vec<str>) -> u8 needs {
@@ -2089,7 +2288,7 @@ fn cmd_image(args: Vec<str>) -> u8 needs {
     std.sys.Process,
 } fails { Failure } {
     if args.len() == 0u64 {
-        fail Failure { message: "image requires import, ls, or rm" }
+        fail Failure { message: "image requires import, ls, rm, or check-unused" }
     }
     let rest: Vec<str> = Vec.new<str>()
     let i: u64 = 1u64
@@ -2105,6 +2304,9 @@ fn cmd_image(args: Vec<str>) -> u8 needs {
     }
     if args[0] == "rm" {
         return cmd_image_rm(rest)?
+    }
+    if args[0] == "check-unused" {
+        return cmd_image_check_unused(rest)?
     }
     fail Failure { message: "unknown image subcommand '${args[0]}'" }
 }
@@ -2771,7 +2973,7 @@ fn cmd_policy(args: Vec<str>) -> u8 needs {
 // ---------------------------------------------------------------- CLI
 
 fn usage() -> str {
-    "microvm - Firecracker sandbox runtime (Blood 0.0.19 compatibility CLI)\n\nusage:\n  microvm create <name> [--mem MiB] [--vcpu N] [--network policy.json]\n  microvm create <name> --image <image> [--mem MiB] [--vcpu N] [--network policy.json]\n  microvm exec <name> [--user U] [--cwd DIR] [--env K=V] [--env-from-host K=VAR] [--timeout-ms N] -- <cmd...>\n  microvm probe <name> --port P\n  microvm ping|ready <name> [...]\n  microvm push <name> <localDir> [--dest DIR] [--chown USER] [--exclude PATTERN]...\n  microvm pull <name> <remotePath> <localDir>\n  microvm snapshot <name> [--out DIR]\n  microvm fork <name> --snapshot DIR\n  microvm image import --docker <ref> [--name N] [--mem MiB] [--vcpu N]\n  microvm image ls\n  microvm image rm <name>\n  microvm ports <name> [--json]\n  microvm egress <name>\n  microvm policy <name>\n  microvm agent-hash\n  microvm ls [--json]\n  microvm rm <name>\n  microvm version\n\nRoutes: host=create/snapshot/fork/ls/rm; client=exec/probe/ping/ready/push/pull;\nnetwork=ports/egress; images=prepare. shell/stat/bench-exec/netd are not implemented.\n"
+    "microvm - Firecracker sandbox runtime (Blood 0.0.19 compatibility CLI)\n\nusage:\n  microvm create <name> [--mem MiB] [--vcpu N] [--network policy.json]\n  microvm create <name> --image <image> [--mem MiB] [--vcpu N] [--network policy.json]\n  microvm exec <name> [--user U] [--cwd DIR] [--env K=V] [--env-from-host K=VAR] [--timeout-ms N] -- <cmd...>\n  microvm probe <name> --port P\n  microvm ping|ready <name> [...]\n  microvm push <name> <localDir> [--dest DIR] [--chown USER] [--exclude PATTERN]...\n  microvm pull <name> <remotePath> <localDir>\n  microvm snapshot <name> [--out DIR]\n  microvm fork <name> --snapshot DIR\n  microvm image import --docker <ref> [--name N] [--mem MiB] [--vcpu N]\n  microvm image ls\n  microvm image rm <name>\n  microvm image check-unused <name>\n  microvm ports <name> [--json]\n  microvm egress <name>\n  microvm policy <name>\n  microvm agent-hash\n  microvm ls [--json]\n  microvm rm <name>\n  microvm version\n\nRoutes: host=create/snapshot/fork/ls/rm; client=exec/probe/ping/ready/push/pull;\nnetwork=ports/egress; images=prepare. shell/stat/bench-exec/netd are not implemented.\n"
 }
 
 fn run(args: Vec<str>) -> u8 needs {

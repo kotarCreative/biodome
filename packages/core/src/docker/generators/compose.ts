@@ -4,9 +4,33 @@ import { isSecretArnReference } from "../../core/secrets.js";
 import { formatDuration, generatedRuntimeDir, parseDuration } from "./shell.js";
 import { needsStartupScript } from "./startup.js";
 
+export const BIODOME_DOCKER_LABELS = {
+  managed: "biodome.managed",
+  rebuildable: "biodome.rebuildable",
+  project: "biodome.project",
+  kind: "biodome.kind",
+} as const;
+
+export const BIODOME_DOCKER_RESOURCE_KINDS = {
+  devImage: "dev-image",
+  nodeModulesVolume: "node-modules-volume",
+} as const;
+
+export function biodomeDockerLabels(
+  project: string,
+  kind: (typeof BIODOME_DOCKER_RESOURCE_KINDS)[keyof typeof BIODOME_DOCKER_RESOURCE_KINDS],
+): Record<string, string> {
+  return {
+    [BIODOME_DOCKER_LABELS.managed]: "true",
+    [BIODOME_DOCKER_LABELS.rebuildable]: "true",
+    [BIODOME_DOCKER_LABELS.project]: project,
+    [BIODOME_DOCKER_LABELS.kind]: kind,
+  };
+}
+
 interface ComposeService {
   image?: string;
-  build?: { context: string; dockerfile: string };
+  build?: { context: string; dockerfile: string; labels?: Record<string, string> };
   container_name?: string;
   working_dir?: string;
   volumes?: string[];
@@ -29,9 +53,13 @@ interface ComposeService {
   };
 }
 
+interface ComposeVolume {
+  labels?: Record<string, string>;
+}
+
 interface ComposeFile {
   services: Record<string, ComposeService>;
-  volumes: Record<string, unknown>;
+  volumes: Record<string, ComposeVolume>;
   networks: Record<string, unknown>;
 }
 
@@ -48,7 +76,7 @@ export function generateCompose(plan: Plan, paths: ComposePaths = {}): string {
     dev: devService(plan, paths),
   };
 
-  const volumes: Record<string, unknown> = {};
+  const volumes: Record<string, ComposeVolume> = {};
 
   for (const namedVol of plan.runtime.namedVolumes) {
     volumes[namedVol.name] = {};
@@ -61,7 +89,15 @@ export function generateCompose(plan: Plan, paths: ComposePaths = {}): string {
   }
 
   if (plan.build.nodeModulesVolume) {
-    volumes.node_modules = {};
+    // A user-defined named/source volume called "node_modules" is theirs to
+    // manage; never overwrite it with managed-cache GC labels.
+    if (!Object.hasOwn(volumes, "node_modules")) {
+      // Label managed dependency volumes so cross-project GC can positively
+      // identify rebuildable caches without touching unmanaged volumes.
+      volumes.node_modules = {
+        labels: biodomeDockerLabels(plan.project, BIODOME_DOCKER_RESOURCE_KINDS.nodeModulesVolume),
+      };
+    }
     const dev = services.dev;
     dev.volumes = dev.volumes || [];
     dev.volumes.push("node_modules:/workspace/node_modules");
@@ -104,6 +140,9 @@ function devService(plan: Plan, paths: ComposePaths): ComposeService {
     build: {
       context: paths.buildContext ?? "..",
       dockerfile: paths.dockerfile ?? ".biodome-build/Dockerfile",
+      // The dev image is always rebuildable from the generated build context;
+      // positive labels let GC identify it across projects.
+      labels: biodomeDockerLabels(plan.project, BIODOME_DOCKER_RESOURCE_KINDS.devImage),
     },
     // A build sets this variable to a private staging tag, while start pins it
     // to the immutable image recorded in the build manifest.

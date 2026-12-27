@@ -50,6 +50,10 @@ npx @kotarcreative/biodome shell
 npx @kotarcreative/biodome down
 ```
 
+To preview unused caches across local projects, run `biodome gc`. Review the
+list before running `biodome gc --apply`. See [garbage collection](docs/gc.md)
+for eligibility rules and runtime filters.
+
 ## Building tools with Core
 
 Install Core with Node.js 22 or newer:

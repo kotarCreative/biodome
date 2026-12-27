@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   initializeCliEnvironment,
+  invocationCommand,
   isReadOnlyInvocation,
   loadBiodomeEnv,
 } from "../../../../cli/src/cli/load-env.js";
@@ -70,6 +71,8 @@ describe("initializeCliEnvironment", () => {
   });
 
   it("recognizes doctor invocations with global flags", () => {
+    expect(invocationCommand(["--no-events", "gc", "--dry-run"])).toBe("gc");
+    expect(isReadOnlyInvocation(["gc"])).toBe(true);
     expect(isReadOnlyInvocation(["doctor"])).toBe(true);
     expect(isReadOnlyInvocation(["doctor", "staging", "--json"])).toBe(true);
     expect(isReadOnlyInvocation(["doctor", "--fix"])).toBe(true);

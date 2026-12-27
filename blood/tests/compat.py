@@ -783,6 +783,297 @@ time.sleep(60)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertFalse(image.exists())
 
+    def image_snapshot(self, root):
+        entries = {}
+        for path in sorted(root.rglob("*")):
+            rel = str(path.relative_to(root))
+            st = path.lstat()
+            if stat.S_ISREG(st.st_mode):
+                entries[rel] = ("file", st.st_ino, path.read_bytes())
+            elif stat.S_ISDIR(st.st_mode):
+                entries[rel] = ("dir", st.st_ino)
+            elif stat.S_ISLNK(st.st_mode):
+                entries[rel] = ("link", st.st_ino, os.readlink(path))
+            else:
+                entries[rel] = ("other", st.st_mode)
+        return entries
+
+    def prepare_lock_path(self, image):
+        images = image.parent
+        return images / (
+            ".biodome-images-lock-"
+            + hashlib.sha256(str(image).encode("utf-8")).hexdigest()[:16]
+        )
+
+    def test_image_check_unused_requires_existing_safe_image(self):
+        r = self.run_cli("image", "check-unused", "missing")
+        self.assertNotEqual(r.returncode, 0)
+
+        images = self.home / "images"
+        images.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(images, 0o700)
+        r = self.run_cli("image", "check-unused", "missing")
+        self.assertNotEqual(r.returncode, 0)
+
+        for args in (
+            ("image", "check-unused"),
+            ("image", "check-unused", "a", "b"),
+            ("image", "check-unused", "-x"),
+            ("image", "check-unused", "../escape"),
+            ("image", "check-unused", ".hidden"),
+        ):
+            with self.subTest(args=args):
+                r = self.run_cli(*args)
+                self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(list(images.iterdir()), [])
+
+        # Incomplete/unrecognized image trees are not unused-eligible.
+        bad = images / "bad"
+        bad.mkdir(mode=0o700)
+        r = self.run_cli("image", "check-unused", "bad")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue(bad.is_dir())
+
+        # Symlinked image paths are refused without being followed.
+        image = self.make_image("good")
+        link = images / "linked"
+        link.symlink_to(image, target_is_directory=True)
+        r = self.run_cli("image", "check-unused", "linked")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertTrue(link.is_symlink())
+        self.assertTrue(image.is_dir())
+
+    def test_image_check_unused_is_non_mutating_and_uses_managed_validation(self):
+        images = self.home / "images"
+        images.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(images, 0o700)
+        good = self.make_image("unused", assets=True)
+        before = self.image_snapshot(good)
+        before_entries = sorted(p.name for p in images.iterdir())
+        lock_path = self.prepare_lock_path(good)
+
+        r = self.run_cli("image", "check-unused", "unused")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, b"")
+        self.assertEqual(r.stderr, b"")
+        self.assertEqual(self.image_snapshot(good), before)
+        self.assertEqual(sorted(p.name for p in images.iterdir()), before_entries)
+        self.assertFalse(lock_path.exists(), "probe created a prepare lock file")
+        # Repeated probes remain non-mutating.
+        r = self.run_cli("image", "check-unused", "unused")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.image_snapshot(good), before)
+        self.assertFalse(lock_path.exists())
+
+        # Same manifest/internal-path failures as image rm.
+        noid = images / "noid"
+        (noid / "snapshot").mkdir(parents=True)
+        (noid / "rootfs.ext4").write_bytes(b"rootfs\n")
+        (noid / "snapshot" / "snapshot.vmstate").write_bytes(b"vmstate\n")
+        (noid / "snapshot" / "snapshot.mem").write_bytes(b"mem\n")
+
+        badsum = self.make_image("badsum")
+        doc = json.loads((badsum / "identity.json").read_text())
+        doc["identity_sha256"] = "0" * 64
+        (badsum / "identity.json").write_text(json.dumps(doc), encoding="utf-8")
+
+        extra = self.make_image("extra")
+        (extra / "stray").write_text("x", encoding="utf-8")
+
+        wrong = self.make_image("wrongsize")
+        with (wrong / "snapshot" / "snapshot.mem").open("ab") as handle:
+            handle.write(b"extra")
+
+        symroot = self.make_image("symroot")
+        outside = self.tmp / "outside-rootfs"
+        outside.write_bytes((symroot / "rootfs.ext4").read_bytes())
+        (symroot / "rootfs.ext4").unlink()
+        (symroot / "rootfs.ext4").symlink_to(outside)
+
+        symsnap = self.make_image("symsnap")
+        snap_out = self.tmp / "outside-snap"
+        shutil.move(str(symsnap / "snapshot"), str(snap_out))
+        (symsnap / "snapshot").symlink_to(snap_out, target_is_directory=True)
+
+        symid = self.make_image("symid")
+        id_out = self.tmp / "outside-identity.json"
+        shutil.move(str(symid / "identity.json"), str(id_out))
+        (symid / "identity.json").symlink_to(id_out)
+
+        for name in ("noid", "badsum", "extra", "wrongsize", "symroot", "symsnap", "symid"):
+            with self.subTest(image=name):
+                before_bad = self.image_snapshot(images / name)
+                r = self.run_cli("image", "check-unused", name)
+                self.assertNotEqual(r.returncode, 0, r.stdout)
+                self.assertEqual(self.image_snapshot(images / name), before_bad)
+                self.assertFalse(self.prepare_lock_path(images / name).exists())
+        self.assertEqual(self.image_snapshot(good), before)
+        self.assertFalse(lock_path.exists())
+
+    def test_image_check_unused_refuses_active_references_without_mutating(self):
+        images = self.home / "images"
+        images.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(images, 0o700)
+        image = self.make_image("active")
+        before = self.image_snapshot(image)
+        lock_path = self.prepare_lock_path(image)
+
+        sandbox = self.home / "sandboxes" / "live1"
+        sandbox.mkdir(parents=True, mode=0o700)
+        (sandbox / "vm.json").write_text(json.dumps({
+            "name": "live1",
+            "snapshot": str(image / "snapshot"),
+            "rootfs": "",
+            "image": "active",
+        }), encoding="utf-8")
+        r = self.run_cli("image", "check-unused", "active")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(b"sandbox", r.stderr)
+        self.assertEqual(self.image_snapshot(image), before)
+        shutil.rmtree(sandbox)
+
+        broken = self.home / "sandboxes" / "broken"
+        broken.mkdir(parents=True, mode=0o700)
+        (broken / "vm.json").write_text("{", encoding="utf-8")
+        r = self.run_cli("image", "check-unused", "active")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.image_snapshot(image), before)
+        shutil.rmtree(broken)
+
+        prepared = self.home / "prepared" / "abc"
+        prepared.mkdir(parents=True, mode=0o700)
+        (prepared / "snapshot.vmstate").write_bytes(
+            b"prefix " + str(image / "rootfs.ext4").encode("utf-8") + b" suffix"
+        )
+        r = self.run_cli("image", "check-unused", "active")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(b"prepared", r.stderr)
+        self.assertEqual(self.image_snapshot(image), before)
+        shutil.rmtree(prepared)
+
+        prepared = self.home / "prepared" / "def"
+        prepared.mkdir(parents=True, mode=0o700)
+        os.link(image / "snapshot" / "snapshot.mem", prepared / "held.mem")
+        r = self.run_cli("image", "check-unused", "active")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(b"active backing file", r.stderr)
+        self.assertEqual(self.image_snapshot(image), before)
+        shutil.rmtree(prepared)
+
+        open_script = r"""
+import sys, time
+handle = open(sys.argv[1], "rb")
+print("ready", flush=True)
+time.sleep(60)
+"""
+        proc = subprocess.Popen(
+            [sys.executable, "-c", open_script, str(image / "rootfs.ext4")],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            line = proc.stdout.readline().strip() if proc.stdout else ""
+            self.assertEqual(line, "ready")
+            r = self.run_cli("image", "check-unused", "active")
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(b"process", r.stderr)
+            self.assertEqual(self.image_snapshot(image), before)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+
+        r = self.run_cli("image", "check-unused", "active")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.image_snapshot(image), before)
+        self.assertFalse(lock_path.exists())
+        r = self.run_cli("image", "rm", "active")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(image.exists())
+
+    def test_image_check_unused_coordinates_locks_without_creating_prepare_lock(self):
+        images = self.home / "images"
+        images.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(images, 0o700)
+        image = self.make_image("locked")
+        before = self.image_snapshot(image)
+        lock_path = self.prepare_lock_path(image)
+
+        # Shared directory flock (host fork) makes the probe fail closed.
+        holder = self.spawn_lock_holder(image, "dir", "SH")
+        try:
+            r = self.run_cli("image", "check-unused", "locked")
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(b"busy", r.stderr)
+            self.assertEqual(self.image_snapshot(image), before)
+            self.assertFalse(lock_path.exists())
+        finally:
+            self.stop_lock_holder(holder)
+
+        # Without any prepare lock the probe succeeds and never creates one.
+        r = self.run_cli("image", "check-unused", "locked")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.image_snapshot(image), before)
+        self.assertFalse(lock_path.exists())
+
+        # An existing idle prepare lock is accepted and left untouched.
+        lock_path.write_text("owned-lock\n", encoding="utf-8")
+        os.chmod(lock_path, 0o600)
+        lock_inode = lock_path.stat().st_ino
+        r = self.run_cli("image", "check-unused", "locked")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(lock_path.read_text(encoding="utf-8"), "owned-lock\n")
+        self.assertEqual(lock_path.stat().st_ino, lock_inode)
+        self.assertEqual(self.image_snapshot(image), before)
+
+        # Exclusive prepare lock (biodome-images prepare) fails closed.
+        holder = self.spawn_lock_holder(lock_path, "file", "EX")
+        try:
+            r = self.run_cli("image", "check-unused", "locked")
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(b"busy", r.stderr)
+            self.assertEqual(self.image_snapshot(image), before)
+            self.assertTrue(lock_path.exists())
+        finally:
+            self.stop_lock_holder(holder)
+
+        # Release leaves the lock file usable for later probes and rm.
+        r = self.run_cli("image", "check-unused", "locked")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.run_cli("image", "rm", "locked")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(image.exists())
+        r = self.run_cli("image", "check-unused", "locked")
+        self.assertNotEqual(r.returncode, 0)
+
+        # A symlinked prepare lock path is refused without touching the image.
+        image2 = self.make_image("symlock")
+        before2 = self.image_snapshot(image2)
+        lock2 = self.prepare_lock_path(image2)
+        decoy = self.tmp / "decoy-lock"
+        decoy.write_text("x", encoding="utf-8")
+        lock2.symlink_to(decoy)
+        r = self.run_cli("image", "check-unused", "symlock")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.image_snapshot(image2), before2)
+        self.assertTrue(lock2.is_symlink())
+        self.assertEqual(decoy.read_text(encoding="utf-8"), "x")
+        lock2.unlink()
+        r = self.run_cli("image", "rm", "symlock")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse(image2.exists())
+
     def test_create_image_empty_policy_forks_patches_meta_and_lists(self):
         self.make_image("imgA", mem=256, vcpu=3)
         policy = self.tmp / "policy.json"

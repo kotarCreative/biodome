@@ -8,6 +8,9 @@
 
 export { PlanError, RuntimeError, isSandboxError, sandboxErrorMessage } from "./core/errors.js";
 export type { SandboxError } from "./core/errors.js";
+export { collectGarbage } from "./gc/index.js";
+export type { CollectionOptions } from "./gc/index.js";
+export type { GcItem, GcResult } from "./gc/types.js";
 
 export {
   DEFAULT_EVENT_QUERY_LIMIT,
