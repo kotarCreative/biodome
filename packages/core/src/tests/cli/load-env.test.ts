@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { initializeCliEnvironment, loadBiodomeEnv } from "../../../../cli/src/cli/load-env.js";
+import {
+  initializeCliEnvironment,
+  isReadOnlyInvocation,
+  loadBiodomeEnv,
+} from "../../../../cli/src/cli/load-env.js";
 
 describe("loadBiodomeEnv", () => {
   it("loads .biodome/.env into process.env without overwriting existing values", () => {
@@ -47,5 +51,32 @@ describe("initializeCliEnvironment", () => {
       delete process.env.BIODOME_INITIALIZED;
       rmSync(rootDir, { recursive: true, force: true });
     }
+  });
+
+  it("skips .gitignore updates for read-only invocations while still loading .biodome/.env", () => {
+    const rootDir = mkdtempSync(join(tmpdir(), "initialize-cli-env-readonly-"));
+    try {
+      mkdirSync(join(rootDir, ".biodome"), { recursive: true });
+      writeFileSync(join(rootDir, ".biodome", ".env"), "BIODOME_READONLY_LOADED=value\n");
+
+      initializeCliEnvironment(rootDir, { updateGitignore: false });
+
+      expect(existsSync(join(rootDir, ".gitignore"))).toBe(false);
+      expect(process.env.BIODOME_READONLY_LOADED).toBe("value");
+    } finally {
+      delete process.env.BIODOME_READONLY_LOADED;
+      rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  it("recognizes doctor invocations with global flags", () => {
+    expect(isReadOnlyInvocation(["doctor"])).toBe(true);
+    expect(isReadOnlyInvocation(["doctor", "staging", "--json"])).toBe(true);
+    expect(isReadOnlyInvocation(["doctor", "--fix"])).toBe(true);
+    expect(isReadOnlyInvocation(["doctor", "local", "--fix", "--json"])).toBe(true);
+    expect(isReadOnlyInvocation(["--no-events", "doctor"])).toBe(true);
+    expect(isReadOnlyInvocation(["--profile", "qa", "doctor", "local"])).toBe(true);
+    expect(isReadOnlyInvocation(["build", "local"])).toBe(false);
+    expect(isReadOnlyInvocation(["exec", "local", "doctor"])).toBe(false);
   });
 });

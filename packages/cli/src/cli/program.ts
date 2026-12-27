@@ -32,6 +32,7 @@ import {
   upWorkflow,
 } from "./workflows/target.js";
 import { configValidateWorkflow, targetValidateWorkflow } from "./workflows/config.js";
+import { doctorWorkflow, formatDoctorReport } from "./workflows/doctor.js";
 import { envConfigWorkflow } from "./workflows/env.js";
 import { eventQuery, eventsWorkflow, eventPageWorkflow } from "./workflows/events.js";
 import {
@@ -123,6 +124,7 @@ export interface ProgramDependencies {
   readonly run?: (effect: Effect.Effect<void, SandboxError, never>) => Promise<void>;
   readonly workflows?: {
     readonly init?: typeof initWorkflow;
+    readonly doctor?: typeof doctorWorkflow;
     readonly build?: typeof buildWorkflow;
     readonly up?: typeof upWorkflow;
     readonly down?: typeof downWorkflow;
@@ -257,32 +259,70 @@ export function createProgram(dependencies: ProgramDependencies = {}): Command {
       executePlain((workflows.init ?? initWorkflow)(rootDir(), options.bare), logMessage),
     );
   program
-    .command("build <target>")
-    .description("Prepare a named target development environment")
-    .action((target) =>
-      execute("build", (workflows.build ?? buildWorkflow)(rootDir(), target), target, logMessage),
-    );
+    .command("doctor [target]")
+    .description(
+      "Check project configuration, environment, and runtime prerequisites without building (default target: local)",
+    )
+    .option("--json", "Print the diagnostic report as JSON")
+    .option(
+      "--fix",
+      "Interactively offer safe repairs for missing configuration or required environment variables (diagnostic only with --json or without a terminal)",
+    )
+    .action((target: string | undefined, options: { json?: boolean; fix?: boolean }) => {
+      const targetName = target ?? "local";
+      const doctor = workflows.doctor ?? doctorWorkflow;
+      const result = options.fix
+        ? doctor(rootDir(), targetName, {
+            fix: true,
+            ...(options.json ? { interactive: false } : {}),
+          })
+        : doctor(rootDir(), targetName);
+      return executePlain(result, (value) => {
+        console.log(options.json ? JSON.stringify(value, null, 2) : formatDoctorReport(value));
+        process.exitCode = value.ok ? 0 : 1;
+      });
+    });
+  const resolveTarget = (target: string | undefined) => target ?? "local";
   program
-    .command("up <target>")
-    .description("Start a named target sandbox")
+    .command("build [target]")
+    .description("Prepare a named target development environment (default target: local)")
+    .action((target) => {
+      const targetName = resolveTarget(target);
+      return execute(
+        "build",
+        (workflows.build ?? buildWorkflow)(rootDir(), targetName),
+        targetName,
+        logMessage,
+      );
+    });
+  program
+    .command("up [target]")
+    .description("Start a named target sandbox (default target: local)")
     .option("--build", "Rebuild the image before starting")
     .option("--wait", "Block until Ctrl+C is pressed")
-    .action((target, options) =>
-      execute(
+    .action((target, options) => {
+      const targetName = resolveTarget(target);
+      return execute(
         "up",
-        (workflows.up ?? upWorkflow)(rootDir(), target, {
+        (workflows.up ?? upWorkflow)(rootDir(), targetName, {
           build: options.build,
           wait: options.wait,
         }),
-        target,
-      ),
-    );
+        targetName,
+      );
+    });
   program
-    .command("down <target>")
-    .description("Stop a named target sandbox")
-    .action((target) =>
-      execute("down", (workflows.down ?? downWorkflow)(rootDir(), target), target, logMessage),
-    );
+    .command("down [target]")
+    .description("Stop a named target sandbox (default target: local)")
+    .action((target) => {
+      const targetName = resolveTarget(target);
+      return execute(
+        "down",
+        (workflows.down ?? downWorkflow)(rootDir(), targetName),
+        targetName,
+        logMessage,
+      );
+    });
   program
     .command("exec <target> <command...>")
     .description("Run a command in a target sandbox container")
@@ -302,56 +342,77 @@ export function createProgram(dependencies: ProgramDependencies = {}): Command {
       ),
     );
   program
-    .command("shell <target>")
-    .description("Open an interactive shell in a running environment")
-    .action((target) =>
-      execute("shell", (workflows.shell ?? shellWorkflow)(rootDir(), target), target),
-    );
+    .command("shell [target]")
+    .description("Open an interactive shell in a running environment (default target: local)")
+    .action((target) => {
+      const targetName = resolveTarget(target);
+      return execute(
+        "shell",
+        (workflows.shell ?? shellWorkflow)(rootDir(), targetName),
+        targetName,
+      );
+    });
   program
-    .command("logs <target> [process]")
-    .description("Tail logs from a managed process in a target sandbox")
-    .action((target, process) =>
-      execute("logs", (workflows.logs ?? logsWorkflow)(rootDir(), target, process), target),
-    );
+    .command("logs [target] [process]")
+    .description(
+      "Tail logs from a managed process in a target sandbox (default target: local; a process requires an explicit target)",
+    )
+    .action((target, process) => {
+      const targetName = resolveTarget(target);
+      return execute(
+        "logs",
+        (workflows.logs ?? logsWorkflow)(rootDir(), targetName, process),
+        targetName,
+      );
+    });
   program
-    .command("ps <target>")
-    .description("Show running containers for a target sandbox")
-    .action((target) =>
-      execute("ps", (workflows.ps ?? psWorkflow)(rootDir(), target), target, ({ status }) =>
-        console.log(
-          `Target "${target}" status: ${status.state}${status.message ? ` - ${status.message}` : ""}`,
-        ),
-      ),
-    );
+    .command("ps [target]")
+    .description("Show running containers for a target sandbox (default target: local)")
+    .action((target) => {
+      const targetName = resolveTarget(target);
+      return execute(
+        "ps",
+        (workflows.ps ?? psWorkflow)(rootDir(), targetName),
+        targetName,
+        ({ status }) =>
+          console.log(
+            `Target "${targetName}" status: ${status.state}${status.message ? ` - ${status.message}` : ""}`,
+          ),
+      );
+    });
   program
-    .command("status <target>")
-    .description("Report container health and process status for a target")
-    .action((target) =>
-      execute(
+    .command("status [target]")
+    .description("Report container health and process status for a target (default target: local)")
+    .action((target) => {
+      const targetName = resolveTarget(target);
+      return execute(
         "status",
-        (workflows.status ?? statusWorkflow)(rootDir(), target),
-        target,
+        (workflows.status ?? statusWorkflow)(rootDir(), targetName),
+        targetName,
         ({ status, hasProcessStatus, processStatus }) => {
           console.log("Container status");
           console.log(
-            `Target "${target}" status: ${status.state}${status.message ? ` - ${status.message}` : ""}`,
+            `Target "${targetName}" status: ${status.state}${status.message ? ` - ${status.message}` : ""}`,
           );
           if (hasProcessStatus) console.log("\nProcess status");
           if (processStatus) process.stdout.write(processStatus);
         },
-      ),
-    );
+      );
+    });
   program
-    .command("restart <target> [process]")
-    .description("Restart a managed process or all daemon processes in a target")
-    .action((target, process) =>
-      execute(
+    .command("restart [target] [process]")
+    .description(
+      "Restart a managed process or all daemon processes in a target (default target: local; a process requires an explicit target)",
+    )
+    .action((target, process) => {
+      const targetName = resolveTarget(target);
+      return execute(
         "restart",
-        (workflows.restart ?? restartWorkflow)(rootDir(), target, process),
-        target,
+        (workflows.restart ?? restartWorkflow)(rootDir(), targetName, process),
+        targetName,
         logMessage,
-      ),
-    );
+      );
+    });
 
   program
     .command("info")

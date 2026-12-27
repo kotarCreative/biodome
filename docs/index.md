@@ -13,11 +13,67 @@ Biodome creates development environments from small JavaScript files inside `.bi
 
 ```bash
 npx @kotarcreative/biodome init
-npx @kotarcreative/biodome build local
-npx @kotarcreative/biodome up local
+npx @kotarcreative/biodome doctor
+npx @kotarcreative/biodome build
+npx @kotarcreative/biodome up
 ```
 
 `init` auto-detects languages from project files (`package.json`, `bun.lockb`, `requirements.txt`, `composer.json`, `go.mod`, etc.) and generates a starter `.biodome/features/auto-detect.mjs` feature. To skip this and create a minimal scaffold, pass `--bare`.
+
+The quick start uses the `local` target created by `init`. Once it's running,
+use `biodome status` to check health, `biodome shell` to open a Compose shell,
+and `biodome down` to stop it. To work with another target, name it explicitly
+in each command, for example `biodome up dev` and `biodome status dev`.
+
+## Troubleshooting
+
+From the root of a trusted checkout, run `biodome doctor` before your first
+build or when startup fails. It loads the project's JavaScript configuration
+without building images or starting services.
+
+```bash
+biodome doctor               # check the local target
+biodome doctor --fix         # review and approve repairs
+biodome doctor staging       # check a named target
+biodome doctor local --json  # machine-readable report
+```
+
+`doctor` checks configuration, target compatibility, environment variables,
+and runtime availability. For Docker Compose it also checks the Docker CLI,
+daemon, Compose plugin, and published ports on `127.0.0.1`. Other providers
+skip the port check. AWS ECS checks may contact AWS using your credentials.
+
+The command exits `1` if any check fails and `0` otherwise. Warnings and
+skipped checks don't fail the command. With `--json`, inspect `ok` for the
+overall result and `checks` for individual messages and suggested fixes.
+
+### Guided repairs
+
+Run `biodome doctor --fix` in an interactive terminal. If `.biodome/` is
+missing, first check that you're in the right directory before approving
+initialization. If required environment variables are missing, you can
+supply their values for `.biodome/.env`. Keep that file out of version control.
+
+Doctor reruns checks after repairs. Any remaining failures still produce
+exit code `1`. JSON output and noninteractive runs are diagnostic only.
+
+### Manual fixes
+
+- **Missing configuration:** Check that you're in the directory containing
+  `.biodome/`. Run `biodome init` if the project hasn't been configured yet.
+- **Missing target:** Check the names in `.biodome/targets/`. For example,
+  `dev.mjs` selects `biodome doctor dev`.
+- **Missing environment variables:** Run `biodome config env local` for
+  the local target, or export the listed variables in your shell.
+- **Port in use:** Run `biodome status local` first. An already-running
+  environment may own the port. If another application owns it, choose a
+  different host port or stop that application before starting Biodome.
+- **Docker connection failed:** Run `docker info` in the same terminal.
+  If it fails, check `docker context show` and make sure the selected Docker
+  engine is running and accessible to your user.
+
+After fixing a problem, rerun `doctor`. For an environment that's already
+running, use `biodome status local` to check service health.
 
 ## Concepts
 

@@ -63,7 +63,9 @@ function collectEnvReferencesFromValue(
   }
 }
 
-function envReferencesFromOptions(options: Record<string, unknown>): EnvVariableReference[] {
+export function collectEnvReferencesFromOptions(
+  options: Record<string, unknown>,
+): EnvVariableReference[] {
   const found = new Map<string, { required: boolean }>();
   collectEnvReferencesFromValue(options, found, true);
 
@@ -114,7 +116,7 @@ export async function collectTargetEnvReferences(rootDir: string): Promise<Targe
   for (const fileName of targetFiles(rootDir)) {
     const discovered = await loadTarget(rootDir, fileName);
     if (!discovered) continue;
-    const variables = envReferencesFromOptions(discovered.target.options);
+    const variables = collectEnvReferencesFromOptions(discovered.target.options);
     if (variables.length > 0) {
       profiles.push({
         targetName: discovered.targetName,

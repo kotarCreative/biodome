@@ -25,15 +25,29 @@ The [native Blood runtime](blood/README.md) builds separately from the two
 npm packages. It powers the Firecracker driver. You can use Docker Compose
 without building any native binaries.
 
+## Set up a project with a coding agent
+
+Install the [create-biodome skill](.agents/skills/create-biodome/SKILL.md)
+from the root of the project you want to configure:
+
+```sh
+npx skills add kotarCreative/biodome --skill create-biodome
+```
+
+Then ask your agent: “Create a Biodome for this repo. Use our CI commands,
+include the services we need, and verify that the tests run locally.”
+You can also give the agent the linked `SKILL.md` directly.
+
 ## CLI quick start
 
 ```bash
 npx @kotarcreative/biodome init
-npx @kotarcreative/biodome build local
-npx @kotarcreative/biodome up local
+npx @kotarcreative/biodome doctor
+npx @kotarcreative/biodome build
+npx @kotarcreative/biodome up
 npx @kotarcreative/biodome info
-npx @kotarcreative/biodome shell local
-npx @kotarcreative/biodome down local
+npx @kotarcreative/biodome shell
+npx @kotarcreative/biodome down
 ```
 
 ## Building tools with Core
@@ -115,12 +129,19 @@ for prerequisites, networking, and migration from Go. The experimental
 
 ## Commands
 
+`doctor`, `build`, `up`, `down`, `shell`, `logs`, `ps`, `status`, and `restart`
+default to `local`. If your target has a different
+name, pass it explicitly (for example, `biodome up dev`). For `logs` and
+`restart`, a single argument always names the target. Use `biodome logs local web`
+to see just the `web` process.
+
 - `biodome init [--bare]` — create a `.biodome/` directory with language auto-detection and a default `local` target; `--bare` creates a minimal scaffold.
-- `biodome build <target>` — render and build a named target.
-- `biodome up <target>` — start a named target.
-- `biodome down <target>` — stop a named target.
+- `biodome doctor [target] [--fix] [--json]` — [check prerequisites](docs/index.md#troubleshooting) before building or starting an environment. Use `--fix` in a terminal for guided repairs.
+- `biodome build [target]` — render and build a target.
+- `biodome up [target]` — start a target.
+- `biodome down [target]` — stop a target.
 - `biodome exec <target> <command...>` — run a command as the non-root workload user, returning its output and failing on nonzero exit. Place Biodome options before the target; flags after it belong to the guest command (for example, `biodome --profile qa exec local node --version`). Use `biodome help exec` for command help.
-- `biodome shell <target>` — open an interactive shell in a running Compose environment.
+- `biodome shell [target]` — open an interactive shell in a running Compose environment.
 - `biodome plan <target> <action> [--json]` — inspect an action and preflight provider requirements without starting anything.
 - `biodome profiles [--json]` — list named setups; use `--profile <name>` on environment and action commands.
 - `biodome run <target> <action> [--input <json>] [--intent <text>] [--output <paths...>] [--json]` — run an ordinary command hook and collect its outputs.
@@ -133,10 +154,10 @@ for prerequisites, networking, and migration from Go. The experimental
 - `biodome config env [target]` — interactively collect environment variables required by targets and save them to `.biodome/.env`.
 - `biodome target validate <target>` — validate a named target configuration without building or deploying.
 - `biodome generate agents.md` — create `AGENTS.md` for AI context.
-- `biodome logs <target> [process]` — show logs from a managed process when the target supports log access.
-- `biodome ps <target>` — show the target status.
-- `biodome status <target>` — report target health and, when supported, managed-process status.
-- `biodome restart <target> [process]` — restart a managed process or all daemons when supported by the target.
+- `biodome logs [target] [process]` — show logs from a managed process when the target supports log access.
+- `biodome ps [target]` — show the target status.
+- `biodome status [target]` — report target health and, when supported, managed-process status.
+- `biodome restart [target] [process]` — restart a managed process or all daemons when supported by the target.
 - `biodome events [--run <runId>] [--limit <n>]` — show a bounded set of captured structured events from previous runs.
 
 Every lifecycle command captures a structured event stream by default. Target-scoped commands write to `.biodome-build/targets/<target>/logs/events-<runId>.jsonl`; target-less commands write to `.biodome-build/logs/events-<runId>.jsonl`. Pass `--no-events` to disable. Event files rotate before exceeding 10 MB and retain the newest 100 files per log directory. `biodome events` returns up to 100 valid events by default (at most 1,000); malformed JSONL lines are reported with their filename and line number while other events remain available.

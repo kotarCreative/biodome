@@ -25,8 +25,11 @@ export { ProfileSelection, profileTargetName, validateProfileName } from "./core
 
 export { readDotenv, mergeDotenv, writeDotenv } from "./core/dotenv.js";
 export { ensureGitignoreEntries } from "./core/gitignore.js";
-export { collectTargetEnvReferences } from "./core/env-collector.js";
-export type { TargetEnvProfile } from "./core/env-collector.js";
+export {
+  collectEnvReferencesFromOptions,
+  collectTargetEnvReferences,
+} from "./core/env-collector.js";
+export type { EnvVariableReference, TargetEnvProfile } from "./core/env-collector.js";
 export { formatAgentsMd, formatInfo } from "./core/info.js";
 export { TaskContextImpl } from "./core/task-context.js";
 export { CommandOutput } from "./core/command-output.js";

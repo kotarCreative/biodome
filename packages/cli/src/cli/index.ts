@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { createProgram } from "./program.js";
-import { initializeCliEnvironment } from "./load-env.js";
+import { initializeCliEnvironment, isReadOnlyInvocation } from "./load-env.js";
 
-initializeCliEnvironment();
+initializeCliEnvironment(process.cwd(), {
+  updateGitignore: !isReadOnlyInvocation(process.argv.slice(2)),
+});
 createProgram().parse();

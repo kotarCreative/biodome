@@ -16,7 +16,29 @@ export function loadBiodomeEnv(rootDir: string = process.cwd()): void {
   }
 }
 
-export function initializeCliEnvironment(rootDir: string = process.cwd()): void {
-  ensureGitignoreEntries(rootDir, [".env"]);
+export interface CliEnvironmentOptions {
+  /** Keep read-only commands from creating or extending `.gitignore`. */
+  readonly updateGitignore?: boolean;
+}
+
+export function initializeCliEnvironment(
+  rootDir: string = process.cwd(),
+  options: CliEnvironmentOptions = {},
+): void {
+  if (options.updateGitignore !== false) ensureGitignoreEntries(rootDir, [".env"]);
   loadBiodomeEnv(rootDir);
+}
+
+/** Commands that must not create project files before parsing arguments. */
+export function isReadOnlyInvocation(argv: readonly string[]): boolean {
+  for (let index = 0; index < argv.length; index++) {
+    const argument = argv[index];
+    if (argument === "--profile") {
+      index += 1;
+      continue;
+    }
+    if (argument === "--no-events" || argument.startsWith("-")) continue;
+    return argument === "doctor";
+  }
+  return false;
 }

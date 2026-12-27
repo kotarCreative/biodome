@@ -306,4 +306,219 @@ describe("CLI program parsing", () => {
     await program.parseAsync(["node", "biodome", "--no-events", "config", "validate"]);
     expect(configValidate).toHaveBeenCalledWith("/project");
   });
+
+  it("defaults build, up, down, shell, logs, ps, status, and restart to local when target is omitted", async () => {
+    const build = vi.fn(() => Effect.succeed({ message: "built" }));
+    const up = vi.fn(() => Effect.succeed({ message: "running", waiting: false }));
+    const down = vi.fn(() => Effect.succeed({ message: "stopped" }));
+    const shell = vi.fn(() => Effect.succeed(undefined));
+    const logs = vi.fn(() => Effect.succeed(undefined));
+    const running = { state: "running" as const };
+    const ps = vi.fn(() => Effect.succeed({ status: running }));
+    const status = vi.fn(() => Effect.succeed({ status: running, hasProcessStatus: false }));
+    const restart = vi.fn(() =>
+      Effect.succeed({ message: 'Restart completed on target "local"', skipped: [] }),
+    );
+    const { program } = testProgram({ build, up, down, shell, logs, ps, status, restart });
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      for (const args of [
+        ["--no-events", "build"],
+        ["--no-events", "up", "--build"],
+        ["--no-events", "down"],
+        ["--no-events", "shell"],
+        ["--no-events", "logs"],
+        ["--no-events", "ps"],
+        ["--no-events", "status"],
+        ["--no-events", "restart"],
+      ]) {
+        await program.parseAsync(["node", "biodome", ...args]);
+      }
+
+      expect(build).toHaveBeenCalledWith("/project", "local");
+      expect(up).toHaveBeenCalledWith("/project", "local", { build: true });
+      expect(down).toHaveBeenCalledWith("/project", "local");
+      expect(shell).toHaveBeenCalledWith("/project", "local");
+      expect(logs).toHaveBeenCalledWith("/project", "local", undefined);
+      expect(ps).toHaveBeenCalledWith("/project", "local");
+      expect(status).toHaveBeenCalledWith("/project", "local");
+      expect(restart).toHaveBeenCalledWith("/project", "local", undefined);
+      expect(log.mock.calls.flat().join("\n")).toContain('Target "local" status: running');
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("preserves explicit targets and treats a single logs or restart argument as the target", async () => {
+    const logs = vi.fn(() => Effect.succeed(undefined));
+    const restart = vi.fn(() =>
+      Effect.succeed({ message: 'Restart completed on target "demo"', skipped: [] }),
+    );
+    const { program } = testProgram({ logs, restart });
+    await program.parseAsync(["node", "biodome", "--no-events", "logs", "web"]);
+    expect(logs).toHaveBeenLastCalledWith("/project", "web", undefined);
+    await program.parseAsync(["node", "biodome", "--no-events", "logs", "demo", "web"]);
+    expect(logs).toHaveBeenLastCalledWith("/project", "demo", "web");
+    await program.parseAsync(["node", "biodome", "--no-events", "restart", "web"]);
+    expect(restart).toHaveBeenLastCalledWith("/project", "web", undefined);
+    await program.parseAsync(["node", "biodome", "--no-events", "restart", "demo", "web"]);
+    expect(restart).toHaveBeenLastCalledWith("/project", "demo", "web");
+  });
+
+  it("exposes optional targets with local defaults in lifecycle help while keeping exec and run explicit", () => {
+    const { program } = testProgram({});
+    for (const name of ["build", "up", "down", "shell", "ps", "status", "logs", "restart"]) {
+      const command = program.commands.find((item) => item.name() === name);
+      expect(command?.description()).toMatch(/default target: local/);
+      expect(command?.helpInformation()).toContain("[target]");
+      if (name === "logs" || name === "restart") {
+        expect(command?.helpInformation()).toContain("[target] [process]");
+      }
+    }
+    for (const name of ["exec", "run"]) {
+      const command = program.commands.find((item) => item.name() === name);
+      expect(command?.usage()).toContain("<target>");
+      expect(command?.usage()).not.toContain("[target]");
+    }
+  });
+
+  it("keeps exec and run requiring an explicit target", async () => {
+    const exec = vi.fn(() => Effect.succeed({ message: "completed" }));
+    const execProgram = testProgram({ exec }).program;
+    await expect(
+      exitOverrides(execProgram).parseAsync(["node", "biodome", "exec"]),
+    ).rejects.toThrow(/missing required argument/);
+    expect(exec).not.toHaveBeenCalled();
+
+    const runTask = vi.fn(() => Effect.fail(new RuntimeError({ message: "unexpected" })));
+    const runProgram = testProgram({ runTask }).program;
+    await expect(exitOverrides(runProgram).parseAsync(["node", "biodome", "run"])).rejects.toThrow(
+      /missing required argument/,
+    );
+    expect(runTask).not.toHaveBeenCalled();
+  });
+
+  it("exposes doctor help with the optional target, --json, and --fix flags", () => {
+    const { program } = testProgram({});
+    const doctor = program.commands.find((command) => command.name() === "doctor");
+    expect(doctor?.description()).toMatch(/default target: local/);
+    expect(doctor?.helpInformation()).toContain("biodome doctor");
+    expect(doctor?.helpInformation()).toContain("[target]");
+    expect(doctor?.helpInformation()).toContain("--json");
+    expect(doctor?.helpInformation()).toContain("--fix");
+    expect(doctor?.helpInformation()).toMatch(/interactively offer safe repairs/i);
+  });
+
+  it("routes doctor to the local target by default and prints a text report", async () => {
+    const doctor = vi.fn(() =>
+      Effect.succeed({
+        ok: true,
+        target: "local",
+        driver: "docker-compose",
+        checks: [
+          { name: "config", status: "pass" as const, message: "Project configuration is valid." },
+        ],
+        summary: { pass: 1, fail: 0, warn: 0, skip: 0 },
+      }),
+    );
+    const { program } = testProgram({ doctor });
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const previousExitCode = process.exitCode;
+    try {
+      await program.parseAsync(["node", "biodome", "--no-events", "doctor"]);
+      expect(doctor).toHaveBeenCalledWith("/project", "local");
+      expect(String(log.mock.calls[0]?.[0])).toContain('Biodome doctor: target "local"');
+      expect(String(log.mock.calls[0]?.[0])).toContain("Result: ready");
+      expect(process.exitCode).toBe(0);
+    } finally {
+      process.exitCode = previousExitCode;
+      log.mockRestore();
+    }
+  });
+
+  it("prints doctor JSON and exits 1 when a check fails", async () => {
+    const report = {
+      ok: false,
+      target: "staging",
+      driver: "aws-ecs",
+      checks: [
+        {
+          name: "environment",
+          status: "fail" as const,
+          message: "Missing required environment variables: ECS_ROLE.",
+        },
+      ],
+      summary: { pass: 0, fail: 1, warn: 0, skip: 0 },
+    };
+    const doctor = vi.fn(() => Effect.succeed(report));
+    const { program } = testProgram({ doctor });
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const previousExitCode = process.exitCode;
+    try {
+      await program.parseAsync(["node", "biodome", "--no-events", "doctor", "staging", "--json"]);
+      expect(doctor).toHaveBeenCalledWith("/project", "staging");
+      expect(JSON.parse(String(log.mock.calls[0]?.[0]))).toEqual(report);
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = previousExitCode;
+      log.mockRestore();
+    }
+  });
+
+  it("forwards --fix to the doctor workflow", async () => {
+    const doctor = vi.fn(() =>
+      Effect.succeed({
+        ok: true,
+        target: "local",
+        checks: [],
+        summary: { pass: 0, fail: 0, warn: 0, skip: 0 },
+      }),
+    );
+    const { program } = testProgram({ doctor });
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const previousExitCode = process.exitCode;
+    try {
+      await program.parseAsync(["node", "biodome", "--no-events", "doctor", "local", "--fix"]);
+      expect(doctor).toHaveBeenCalledWith("/project", "local", { fix: true });
+      expect(doctor).toHaveBeenCalledOnce();
+      expect(process.exitCode).toBe(0);
+    } finally {
+      process.exitCode = previousExitCode;
+      log.mockRestore();
+    }
+  });
+
+  it("disables doctor repair prompts for --fix --json", async () => {
+    const doctor = vi.fn(() =>
+      Effect.succeed({
+        ok: true,
+        target: "local",
+        checks: [],
+        summary: { pass: 0, fail: 0, warn: 0, skip: 0 },
+      }),
+    );
+    const { program } = testProgram({ doctor });
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    const previousExitCode = process.exitCode;
+    try {
+      await program.parseAsync([
+        "node",
+        "biodome",
+        "--no-events",
+        "doctor",
+        "local",
+        "--fix",
+        "--json",
+      ]);
+      expect(doctor).toHaveBeenCalledWith("/project", "local", {
+        fix: true,
+        interactive: false,
+      });
+      expect(JSON.parse(String(log.mock.calls[0]?.[0]))).toMatchObject({ ok: true });
+      expect(process.exitCode).toBe(0);
+    } finally {
+      process.exitCode = previousExitCode;
+      log.mockRestore();
+    }
+  });
 });
